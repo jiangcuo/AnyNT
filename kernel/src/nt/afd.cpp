@@ -1386,8 +1386,17 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
         }
         case 47: return transport_ioctl(io, *ep, in, in_len, out, out_len);
         case 50: {  // AFD_SUPER_DISCONNECT: DisconnectEx
-            ::shutdown(ep->fd, SHUT_WR);
+            if (ep->stream() && !ep->connected) return S_INVALID_CONNECTION;
+            if (::shutdown(ep->fd, SHUT_WR) != 0 && errno != ENOTCONN) return net_status(errno);
             ep->send_closed = true;
+            // On Windows, overlapped DisconnectEx on an IOCP socket without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+            // returns STATUS_PENDING (WSA_IO_PENDING) rather than completing synchronously while also queueing an
+            // IOCP packet — callers like Dart VM free the OVERLAPPED buffer synchronously if DisconnectEx returns TRUE.
+            if (io.f->port && !io.f->synchronous() && !(io.f->port_flags & 1) && io.apc_ctx) {
+                auto r = io.make();
+                finish(*r, st::SUCCESS, 0);
+                return S_PENDING;
+            }
             return done(io, st::SUCCESS);
         }
         case 39: return done(io, st::SUCCESS);
