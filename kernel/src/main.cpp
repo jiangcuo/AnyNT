@@ -1,5 +1,6 @@
 // pocketnt: runs a 64-bit Windows program natively on Linux/Android, with this process
 // standing in for the NT kernel.
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -62,6 +63,12 @@ static bool host_file(const std::string& p) {
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);  // a write to a closed pipe fails with EPIPE (STATUS_PIPE_BROKEN)
+    // Raise soft NOFILE limit so large Windows apps (e.g. Visual Studio MEF/CLR) do not hit 1024 EMFILE.
+    if (rlimit rl{}; getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        constexpr rlim_t kTargetNoFile = 65536;
+        rl.rlim_cur = rl.rlim_max == RLIM_INFINITY ? kTargetNoFile : std::min(rl.rlim_max, kTargetNoFile);
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
     std::string root;
     int i = 1;
     u32 acp = 0;
