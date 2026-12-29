@@ -635,7 +635,12 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
         // An x64 program has its DLLs far from what it allocates, as on Windows. x64 compilers first try addresses of 32 bits
         // relative to the code. .NET's gives that up for good when it fails once, which is to be early: that it fails first
         // in a dynamic method, late, makes .NET crash when the method is freed.
-        u64 low = g_ec && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
+#if defined(POCKETNT_X64_GUEST)
+        const bool x64_high_images = !g_wow;
+#else
+        const bool x64_high_images = g_ec;
+#endif
+        u64 low = x64_high_images && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
         if (g_wow_up && !zero_bits) {  // as in allocate(); the DLLs of ARM64 code are above
             low = type == MEM_IMAGE ? 1ull << 32 : 1ull << 31;
             if (type != MEM_IMAGE) lim = 1ull << 32;
