@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=AnyNT Manager
+Name[zh_CN]=AnyNT 管理器
+GenericName=Windows 11 Compatibility Manager
+GenericName[zh_CN]=Windows 11 兼容层管理器
+Comment=Run unmodified Windows 11 x64 and 32-bit WOW64 applications natively on Linux
+Comment[zh_CN]=在 Linux 上原生运行 Windows 11 x64 与 32 位 WOW64 应用
+Exec=anynt-manager
+Icon=anynt
+Terminal=false
+Categories=System;Emulator;Utility;
+Keywords=Windows;NT;PocketNT;AnyNT;WOW64;
+StartupWMClass=anynt-manager
