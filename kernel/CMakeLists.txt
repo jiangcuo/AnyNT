@@ -9,13 +9,18 @@ endif()
 
 file(GLOB POCKETNT_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.S src/nt/*.cpp src/win32k/*.cpp)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch64|loong64")
-  list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/(trap\\.cpp|enter\\.S|trap_x64_sud\\.cpp|enter_x64\\.S)$")
+  list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/(trap\\.cpp|enter\\.S)$")
+  list(APPEND POCKETNT_SOURCES
+    src/arch/x64_common.cpp
+    src/arch/la64_box64/trap_box64.cpp)
   set(BOX64_EMBED_DIR "/root/pocketnt-la64/box64-embed" CACHE PATH "Box64 embedded CPU header dir")
   set(BOX64_CPU_LIB "/root/pocketnt-la64/build/box64-embed/libbox64_cpu.a" CACHE FILEPATH "Box64 embedded CPU static library")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
-  list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/(trap\\.cpp|enter\\.S|trap_x64\\.cpp)$")
-else()
-  list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/(trap_x64\\.cpp|trap_x64_sud\\.cpp|enter_x64\\.S)$")
+  list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/(trap\\.cpp|enter\\.S)$")
+  list(APPEND POCKETNT_SOURCES
+    src/arch/x64_common.cpp
+    src/arch/x64_sud/trap_sud.cpp
+    src/arch/x64_sud/enter_sud.S)
 endif()
 add_executable(pocketnt ${POCKETNT_SOURCES})
 set_target_properties(pocketnt PROPERTIES OUTPUT_NAME "anynt")
@@ -28,7 +33,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch64|loong64")
   target_link_libraries(pocketnt PRIVATE "${BOX64_CPU_LIB}" pthread dl m rt)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
   target_compile_options(pocketnt PRIVATE
-    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti -mfsgsbase)
   target_link_options(pocketnt PRIVATE -Wl,-z,noexecstack)
   target_link_libraries(pocketnt PRIVATE pthread dl m rt)
 else()

@@ -422,9 +422,66 @@ NTSYS(NtQueryInformationThread) {
             constexpr u32 kSize = 0x2CC;  // WOW64_CONTEXT
             if (!g_wow || th->remote || !th->teb) return st::NOT_SUPPORTED;
             if (len != kSize) return st::INFO_LENGTH_MISMATCH;
+            const u32 flags = *gp<u32>(buf);
+#if defined(POCKETNT_X64_GUEST)
+            // On native x64 WOW64, a thread suspended while executing in 32-bit compatibility mode (CS=0x23)
+            // has its live 32-bit registers in its stopped 64-bit trap frame rather than in WOW64_CPURESERVED.
+            if (th.get() != t_self) {
+                Context live{};
+                live.ContextFlags = CONTEXT_FULL;
+                if (nt_success(thread_context(*th, live)) && live.SegCs == 0x23) {
+                    u8* dst = gp<u8>(buf);
+                    std::memset(dst, 0, kSize);
+                    auto put32 = [&](u32 off, u32 v) { std::memcpy(dst + off, &v, 4); };
+                    put32(0x00, flags);
+                    if (flags & 0x10) {
+                        put32(0x04, static_cast<u32>(live.Dr0));
+                        put32(0x08, static_cast<u32>(live.Dr1));
+                        put32(0x0C, static_cast<u32>(live.Dr2));
+                        put32(0x10, static_cast<u32>(live.Dr3));
+                        put32(0x14, static_cast<u32>(live.Dr6));
+                        put32(0x18, static_cast<u32>(live.Dr7));
+                    }
+                    if (flags & 0x04) {
+                        put32(0x8C, 0x2B);  // SegGs
+                        put32(0x90, 0x53);  // SegFs
+                        put32(0x94, 0x2B);  // SegEs
+                        put32(0x98, 0x2B);  // SegDs
+                    }
+                    if (flags & 0x02) {
+                        put32(0x9C, static_cast<u32>(live.Rdi));
+                        put32(0xA0, static_cast<u32>(live.Rsi));
+                        put32(0xA4, static_cast<u32>(live.Rbx));
+                        put32(0xA8, static_cast<u32>(live.Rdx));
+                        put32(0xAC, static_cast<u32>(live.Rcx));
+                        put32(0xB0, static_cast<u32>(live.Rax));
+                    }
+                    if (flags & 0x01) {
+                        put32(0xB4, static_cast<u32>(live.Rbp));
+                        put32(0xB8, static_cast<u32>(live.Rip));
+                        put32(0xBC, 0x23);  // SegCs
+                        put32(0xC0, live.EFlags);
+                        put32(0xC4, static_cast<u32>(live.Rsp));
+                        put32(0xC8, 0x2B);  // SegSs
+                    }
+                    if (flags & 0x20) {
+                        u8* fx = dst + 0xCC;
+                        std::memcpy(fx + 0, &live.ControlWord, 2);
+                        std::memcpy(fx + 2, &live.StatusWord, 2);
+                        fx[4] = live.TagWord;
+                        std::memcpy(fx + 6, &live.ErrorOpcode, 2);
+                        std::memcpy(fx + 24, &live.MxCsr, 4);
+                        std::memcpy(fx + 28, &live.MxCsr_Mask, 4);
+                        std::memcpy(fx + 32, live.FloatRegisters, sizeof(live.FloatRegisters));
+                        std::memcpy(fx + 160, live.Xmm, 8 * 16);
+                    }
+                    if (ret) *ret = kSize;
+                    return st::SUCCESS;
+                }
+            }
+#endif
             const u64 cpu = *gp<u64>(th->teb + 0x1488);  // TlsSlots[WOW64_TLS_CPURESERVED]
             if (!cpu || !AddressSpace::get().readable(cpu, 4 + kSize)) return st::NOT_SUPPORTED;
-            const u32 flags = *gp<u32>(buf);
             std::memcpy(gp<void>(buf), gp<void>(cpu + 4), kSize);
             *gp<u32>(buf) = flags;
             if (ret) *ret = kSize;
@@ -533,6 +590,51 @@ NTSYS(NtSetInformationThread) {
         for (auto& part : kParts)
             if (*gp<u32>(from) & part.flag) std::memcpy(gp<void>(cpu + 4 + part.at), gp<void>(from + part.at), part.end - part.at);
         *gp<u16>(cpu) |= 1;  // WOW64_CPURESERVED_FLAG_RESET_STATE
+#if defined(POCKETNT_X64_GUEST)
+        if (th.get() != t_self) {
+            Context live{};
+            live.ContextFlags = CONTEXT_FULL;
+            if (nt_success(thread_context(*th, live)) && live.SegCs == 0x23) {
+                const u8* src = gp<const u8>(from);
+                auto get32 = [&](u32 off) { u32 v; std::memcpy(&v, src + off, 4); return v; };
+                const u32 flags = get32(0x00);
+                u32 mask = CONTEXT_AMD64;
+                if (flags & 0x01) {
+                    mask |= CONTEXT_CONTROL;
+                    live.Rbp = get32(0xB4);
+                    live.Rip = get32(0xB8);
+                    live.EFlags = get32(0xC0);
+                    live.Rsp = get32(0xC4);
+                    live.SegCs = 0x23;
+                }
+                if (flags & 0x02) {
+                    mask |= CONTEXT_INTEGER;
+                    live.Rdi = get32(0x9C);
+                    live.Rsi = get32(0xA0);
+                    live.Rbx = get32(0xA4);
+                    live.Rdx = get32(0xA8);
+                    live.Rcx = get32(0xAC);
+                    live.Rax = get32(0xB0);
+                }
+                if (flags & 0x20) {
+                    mask |= CONTEXT_FLOATING_POINT;
+                    const u8* fx = src + 0xCC;
+                    std::memcpy(&live.ControlWord, fx + 0, 2);
+                    std::memcpy(&live.StatusWord, fx + 2, 2);
+                    live.TagWord = fx[4];
+                    std::memcpy(&live.ErrorOpcode, fx + 6, 2);
+                    std::memcpy(&live.MxCsr, fx + 24, 4);
+                    live.FltMxCsr = live.MxCsr;
+                    std::memcpy(live.FloatRegisters, fx + 32, sizeof(live.FloatRegisters));
+                    std::memcpy(live.Xmm, fx + 160, 8 * 16);
+                }
+                if (mask != CONTEXT_AMD64) {
+                    live.ContextFlags = mask;
+                    set_thread_context(*th, live);
+                }
+            }
+        }
+#endif
         return st::SUCCESS;
     }
     if (c.arg32(1) == 0x11) {  // ThreadHideFromDebugger: there is nothing to give, and programs ask later whether it is set

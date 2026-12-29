@@ -80,9 +80,6 @@ bool x64_allowed() {
 }
 bool g_wow = false, g_wow_up = false;
 bool x86_allowed() {
-#if defined(POCKETNT_X64_GUEST)
-    return false;
-#else
     static std::atomic<bool> yes{false};
     if (yes) return true;
     static const bool off = [] {
@@ -91,18 +88,22 @@ bool x86_allowed() {
     }();
     if (off) return false;
     // Only a yes is kept: the app can add these files while programs run, ntdll.dll as the last one.
-    for (const char16_t* f : {u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", u"\\??\\C:\\Windows\\System32\\xtajit.dll"}) {
+#if defined(POCKETNT_X64_GUEST)
+    static constexpr const char16_t* kFiles[] = {u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", u"\\??\\C:\\Windows\\System32\\wow64cpu.dll"};
+#else
+    static constexpr const char16_t* kFiles[] = {u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", u"\\??\\C:\\Windows\\System32\\xtajit.dll"};
+#endif
+    for (const char16_t* f : kFiles) {
         ResolvedPath rp;
         if (!nt_success(resolve_nt_path(f, rp)) || !rp.exists) return false;
     }
     return yes = true;
-#endif
 }
 bool ImageInfo::runs() const {
+    if (g_wow && machine == IMAGE_FILE_MACHINE_I386) return true;
 #if defined(POCKETNT_X64_GUEST)
     return il_only || machine == IMAGE_FILE_MACHINE_AMD64;
 #else
-    if (g_wow && machine == IMAGE_FILE_MACHINE_I386) return true;
     return il_only || (g_ec ? machine == IMAGE_FILE_MACHINE_AMD64 : machine == IMAGE_FILE_MACHINE_ARM64);
 #endif
 }

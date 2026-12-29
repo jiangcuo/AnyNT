@@ -490,7 +490,7 @@ NTSYS(NtQuerySystemInformationEx) {
             if (auto o = handles().get(h); o && o->type == ObjType::Process && o.get() != &process())
                 wow = runs_x86(static_cast<Process*>(o.get())->image);
 #if defined(POCKETNT_X64_GUEST)
-        u32 all[4] = {0x000F8664u, 0, 0, 0}, n = 2;
+        u32 all[4] = {wow ? 0x00078664u : 0x000F8664u, 0, 0, 0}, n = 2;
         if (x86_allowed()) all[1] = wow ? 0x1A014Cu : 0x12014Cu, n = 3;
 #else
         u32 all[4] = {wow ? 0x7AA64u : 0xFAA64u, 0x28664}, n = 3;

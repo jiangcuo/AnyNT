@@ -381,7 +381,11 @@ static void wow_process(u64 p, u64 pp) {
     put(0x10, q);
     const u64 info = w + 0x800;  // WOW64INFO: page size, flags of the processor and of the process, machines
     *gp<u32>(info) = kPage;
+#if defined(POCKETNT_X64_GUEST)
+    *gp<u16>(info + 0x10) = IMAGE_FILE_MACHINE_AMD64, *gp<u16>(info + 0x12) = IMAGE_FILE_MACHINE_I386;
+#else
     *gp<u16>(info + 0x10) = IMAGE_FILE_MACHINE_ARM64, *gp<u16>(info + 0x12) = IMAGE_FILE_MACHINE_I386;
+#endif
     // PS_SYSTEM_DLL_INIT_BLOCK
     const u64 block = g_ntdll.LdrSystemDllInitBlock;
     u64 b = align_down(block, kPage), n = 2 * kPage;

@@ -1647,6 +1647,16 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
     if (!sec) return s;
     u64 base = base_ptr ? *gp<u64>(base_ptr) : 0;
     if (sec->image) {
+#if defined(POCKETNT_X64_GUEST)
+        // On x64 WOW64, wow64cpu.dll hosts the 32->64 far-jump thunks (WOW64SVC / W64SVC) referenced by
+        // 32-bit TEB32.WOW32Reserved (FS:[0xC0]) and relocated via DIR64 into a 32-bit target + CS=0x33.
+        // It must be mapped below 4 GiB (prefer < 2 GiB for non-LAA 32-bit processes).
+        if (g_wow && !base && !zero_bits) {
+            std::u16string up = upcase(sec->nt_path);
+            if (up.size() >= 13 && up.compare(up.size() - 13, 13, u"\\WOW64CPU.DLL") == 0)
+                zero_bits = 0x7FFFFFFF;
+        }
+#endif
         s = map_image(sec, base, zero_bits);
         if (!nt_success(s)) return s;
         *gp<u64>(base_ptr) = base;
