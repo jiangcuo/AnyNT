@@ -65,6 +65,8 @@ public:
     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
     NTSTATUS unmap_view(u64 base, bool leave_placeholder = false);
+    void extend_section(const Section& sec, u64 new_size);
+    bool commit_extended_view(u64 addr);
     std::shared_ptr<Section> section_at(u64 addr);
     std::vector<std::shared_ptr<Section>> sections();  // of all views
 

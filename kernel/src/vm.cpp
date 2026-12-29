@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 
 #include "image.hpp"
 #include "log.hpp"
@@ -699,6 +700,68 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
     ec_mark(ab, a->second.size, false);
     allocs_.erase(a);
     return st::SUCCESS;
+}
+
+void AddressSpace::extend_section(const Section& sec, u64 new_size) {
+    if (sec.host_path.empty() || sec.image || sec.fd < 0) return;
+    struct stat sec_sb{};
+    const bool have_stat = fstat(sec.fd, &sec_sb) == 0;
+    const u64 file_end = align_up(new_size, kPage);
+    std::lock_guard lk(mu_);
+    for (auto& [ab, a] : allocs_) {
+        if (a.type != MEM_MAPPED || a.placeholder || !a.section || a.section->image || a.section->host_path.empty())
+            continue;
+        bool same = a.section.get() == &sec;
+        if (!same && have_stat && a.section->fd >= 0) {
+            struct stat vsb{};
+            same = fstat(a.section->fd, &vsb) == 0 && vsb.st_dev == sec_sb.st_dev && vsb.st_ino == sec_sb.st_ino;
+        }
+        if (!same || file_end <= a.offset) continue;
+        a.section->size = std::max(a.section->size, new_size);
+        const u64 commit_end = std::min(ab + a.size, ab + (file_end - a.offset));
+        std::vector<std::tuple<u64, u64, u32>> to_commit;
+        for (auto it = regions_.lower_bound(ab); it != regions_.end() && it->first < commit_end; ++it) {
+            if (it->second.alloc_base != ab || it->second.state != MEM_RESERVE) continue;
+            const u64 rs = it->first, re = std::min(it->second.end, commit_end);
+            if (rs < re) to_commit.emplace_back(rs, re, it->second.alloc_prot);
+        }
+        for (auto [rs, re, p] : to_commit) {
+            if (mprotect(reinterpret_cast<void*>(rs), re - rs, host_prot(p)) != 0) continue;
+#if defined(POCKETNT_X64_GUEST)
+            vm_notify_protect(rs, re - rs, host_prot(p));
+#endif
+            apply(rs, re, MEM_COMMIT, p);
+        }
+    }
+}
+
+bool AddressSpace::commit_extended_view(u64 addr) {
+    const u64 page = align_down(addr, kPage);
+    std::lock_guard lk(mu_);
+    auto it = regions_.upper_bound(page);
+    if (it == regions_.begin()) return false;
+    --it;
+    if (it->second.end <= page || it->second.type != MEM_MAPPED || it->second.state != MEM_RESERVE) return false;
+    const u64 ab = it->second.alloc_base;
+    auto ait = allocs_.find(ab);
+    if (ait == allocs_.end() || ait->second.placeholder) return false;
+    const Alloc& a = ait->second;
+    if (!a.section || a.section->host_path.empty() || a.section->image || a.section->fd < 0) return false;
+    struct stat sb{};
+    if (fstat(a.section->fd, &sb) != 0) return false;
+    const u64 cur_size = std::max<u64>(a.section->size, static_cast<u64>(sb.st_size));
+    const u64 file_end = align_up(cur_size, kPage);
+    if (a.offset + (page - ab) >= file_end) return false;
+    const u64 rs = it->first;
+    const u64 re = std::min(it->second.end, ab + (file_end - a.offset));
+    const u32 p = it->second.alloc_prot;
+    if (rs >= re || mprotect(reinterpret_cast<void*>(rs), re - rs, host_prot(p)) != 0) return false;
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_protect(rs, re - rs, host_prot(p));
+#endif
+    a.section->size = cur_size;
+    apply(rs, re, MEM_COMMIT, p);
+    return true;
 }
 
 std::shared_ptr<Section> AddressSpace::section_at(u64 addr) {

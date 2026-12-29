@@ -25,20 +25,25 @@ constexpr u32 kUserEFlagsMask = 0x00240DD5u;  // CF, PF, AF, ZF, SF, TF, DF, OF,
 constexpr u32 kDefaultMxCsr = 0x1F80u;
 constexpr u16 kDefaultFpCw = 0x027Fu;
 
-// KiUserExceptionDispatcher: RSP%16==0, CONTEXT @ +0x000 (0x4D0), EXCEPTION_RECORD @ +0x4F0 (0x98).
+// KiUserExceptionDispatcher: RSP%16==0, CONTEXT @ +0x000 (0x4D0), EXCEPTION_RECORD @ +0x4F0 (0x98),
+// MACHINE_FRAME {Rip, SegCs, EFlags, Rsp, SegSs} @ +0x590 (per ntdll UNWIND_INFO alloc 0x590 + UWOP_PUSH_MACHFRAME).
 constexpr u64 kExcRecordOffset = 0x4F0;
+constexpr u64 kExcMachineFrameOffset = 0x590;
 constexpr u64 kExcFrameSize = 0x600;
 
 // KiUserApcDispatcher: RSP%16==0, CONTEXT @ +0x000 (P1..P4Home = args/routine),
-// KCONTINUE_ARGUMENT {Type=1, Flags=1, 0, 0} @ +0x4F0 -> ZwContinueEx(RSP, RSP + 0x4F0).
+// KCONTINUE_ARGUMENT {Type=1, Flags=1, 0, 0} @ +0x4F0, MACHINE_FRAME @ +0x530 (per ntdll UNWIND_INFO).
 constexpr u64 kApcContinueArgOffset = 0x4F0;
-constexpr u64 kApcFrameSize = 0x540;
+constexpr u64 kApcMachineFrameOffset = 0x530;
+constexpr u64 kApcFrameSize = 0x580;
 
-// KiUserCallbackDispatcher: RSP%16==0, [RSP+0x20]=InputBuffer, [RSP+0x28]=InputLength, [RSP+0x2C]=ApiNumber.
+// KiUserCallbackDispatcher: RSP%16==0, [RSP+0x20]=InputBuffer, [RSP+0x28]=InputLength, [RSP+0x2C]=ApiNumber,
+// MACHINE_FRAME @ +0x30 (per ntdll UNWIND_INFO alloc 0x30 + UWOP_PUSH_MACHFRAME); payload starts at +0x60.
 constexpr u64 kCbInputBufferOffset = 0x20;
 constexpr u64 kCbInputLengthOffset = 0x28;
 constexpr u64 kCbApiNumberOffset = 0x2C;
-constexpr u64 kCbPayloadOffset = 0x40;
+constexpr u64 kCbMachineFrameOffset = 0x30;
+constexpr u64 kCbPayloadOffset = 0x60;
 }  // namespace x64abi
 
 // ---- Shared context & stack frame builders --------------------------------------------------
@@ -52,8 +57,10 @@ bool x64_write_exception_frame(const Context& ctx, const ExceptionRecord& rec, u
 // Prepares a KiUserApcDispatcher stack frame; returns false if no pending APC or stack unwritable.
 bool x64_prepare_apc_frame(Context& ctx, u32 status_for_rax, u64& out_sp);
 
-// Prepares a KiUserCallbackDispatcher stack frame; returns st::SUCCESS or st::STACK_OVERFLOW.
-NTSTATUS x64_write_callback_frame(u64 cur_rsp, u32 api, const void* in, u32 len, u64& out_sp);
+// Prepares a KiUserCallbackDispatcher stack frame (including MACHINE_FRAME at +0x30);
+// returns st::SUCCESS or st::STACK_OVERFLOW.
+NTSTATUS x64_write_callback_frame(u64 cur_rip, u16 cur_cs, u64 cur_rflags, u64 cur_rsp, u16 cur_ss,
+                                  u32 api, const void* in, u32 len, u64& out_sp);
 
 // Places initial CONTEXT on guest stack for LdrInitializeThunk(PCONTEXT, NtdllBase).
 void x64_write_initial_context(const Context& ctx, u64& out_ctx_addr, u64& out_entry_rsp);

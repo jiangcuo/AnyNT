@@ -62,9 +62,9 @@ Each x64 host backend only implements:
   4. Execute `rt_sigreturn` (`syscall 15`) which restores `CS=0x23` or `CS=0x33` atomically; Linux 6.x preserves `FS=0x2B` + `FS.base=TEB32` across signals and context switches.
 - **`wow64cpu.dll` `mov fs, 0x53` `#GP` Emulation**: With `KUSER_SHARED_DATA.ProcessorFeatures[22]` (`PF_RDWRFSGSBASE_AVAILABLE`) kept `0`, `wow64cpu.dll`'s slow-reset path executes `mov gs, 0x2b` followed by `41 8E E0` (`mov fs, r8d` with `0x53`), raising `#GP`. `trap_sud.cpp`'s `match_mov_fs_insn()` skips the instruction, and `enter_sud.S` heals both `GS.base = TEB64` and `FS=0x2B / FS.base = TEB32` before returning to guest.
 
-## 4. Integration Notes for LoongArch64 Box64 32-bit
+## 4. LoongArch64 Box64 32-bit WOW64 (`kernel/src/arch/la64_box64/`)
 
-Because all shared WOW64 policy lives in `kernel/src/{image,boot,nt/file,nt/process,nt/system}.cpp` and `kernel/src/arch/x64_common.cpp`, enabling 32-bit WOW64 on LoongArch64 only touches `kernel/src/arch/la64_box64/trap_box64.cpp` + `box64-embed`:
-- Support `CS=0x23` (32-bit compat execution) and `jmp far 0x23:...` / `jmp far 0x33:...` transitions in `box64-embed`.
-- Ensure `mov fs, 0x53` maps `fs_base` to `TEB32` (`th->teb + kWowTeb`) and `mov gs, 0x2b` keeps `gs_base = TEB64` (or heals on trap).
-- Ensure `box64_cpu_get_regs` reports `seg_cs = 0x23` when paused/faulted in 32-bit mode so `raise_exception` and `ThreadWow64Context` work identically to x86_64 SUD.
+Because all shared WOW64 policy lives in `kernel/src/{image,boot,sxs,nt/file,nt/process,nt/system}.cpp` and `kernel/src/arch/x64_common.cpp`, 32-bit WOW64 on LoongArch64 only requires the Box64 embedded CPU hooks in `trap_box64.cpp` + `box64-embed` (see [la64_box64.md](la64_box64.md)):
+- **Mode-Safe Heaven's Gate (`CS=0x33 <-> CS=0x23`)**: `FF /5` (`jmp far`), `FF /3` (`call far`), `0xCA`/`0xCB` (`retf`), and `iret_to_next` switch `emu->segs[_CS]` cleanly between `0x33` (64-bit) and `0x23` (32-bit) in both the Box64 interpreter and LA64 DynaRec, with `fastDBGetBlock_embed` guarding `is32bits` on block lookup.
+- **TEB32 Segment Mapping**: `trap_box64.cpp` initializes `fs_base = th->teb + kWowTeb` for WOW64 threads; `mov fs, 0x53` preserves `fs_base = TEB32` and `mov gs, 0x2b` preserves `gs_base = TEB64`.
+- **Exception, Callback, and Context Parity**: `box64_cpu_get_regs` reports `seg_cs = 0x23` while executing 32-bit code, `context_to_uc` preserves `CS=0x23` when `g_wow` is active, and `raise_exception` / `deliver_apc` / `user_callback` / `guest_call` force `CS=0x33` when entering 64-bit `ntdll.dll` dispatchers. Both `SysWOW64` utilities and 32-bit installers (such as NSIS) run end-to-end under DynaRec + LBT.

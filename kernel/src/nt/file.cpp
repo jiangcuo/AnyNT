@@ -1733,6 +1733,7 @@ NTSYS(NtExtendSection) {  // handle, size (in and out)
     if (fstat(sec->fd, &sb) != 0) return errno_status(errno);
     if (size > static_cast<u64>(sb.st_size) && ftruncate(sec->fd, size) != 0) return st::SECTION_NOT_EXTENDED;
     sec->size = std::max(sec->size, size);
+    AddressSpace::get().extend_section(*sec, sec->size);
     *gp<u64>(c.arg(1)) = sec->size;
     return st::SUCCESS;
 }

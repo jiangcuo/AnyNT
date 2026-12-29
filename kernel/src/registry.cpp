@@ -9,6 +9,9 @@
 #include <asm/hwcap.h>
 #endif
 #include <fcntl.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -52,6 +55,7 @@ public:
         void* p = mmap(nullptr, sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
         if (p == MAP_FAILED) return nullptr;
+        madvise(p, sb.st_size, MADV_RANDOM);
         auto h = std::unique_ptr<Hive>(new Hive());
         h->base_ = static_cast<const u8*>(p);
         h->size_ = static_cast<u64>(sb.st_size);
@@ -134,7 +138,8 @@ std::u16string cell_name(const u8* p, u32 len, bool compressed) {
 // Key node ("nk") fields.
 namespace nk {
 constexpr u32 Flags = 0x02, LastWrite = 0x04, SubKeyCount = 0x14, SubKeyList = 0x1C, ValueCount = 0x24,
-              ValueList = 0x28, ClassName = 0x30, NameLength = 0x48, ClassLength = 0x4A, Name = 0x4C;
+              ValueList = 0x28, ClassName = 0x30, MaxNameLen = 0x34, MaxClassLen = 0x38,
+              NameLength = 0x48, ClassLength = 0x4A, Name = 0x4C;
 constexpr u16 CompName = 0x20, SymLink = 0x10;
 }  // namespace nk
 
@@ -155,6 +160,111 @@ void collect_subkeys(const Hive& h, u32 list, std::vector<u32>& out, int depth =
     } else if (p[0] == 'r' && p[1] == 'i') {
         for (u32 i = 0; i < count && 4 + 4 * i + 4 <= len; ++i) collect_subkeys(h, rd<u32>(p, 4 + 4 * i), out, depth + 1);
     }
+}
+
+u32 lh_hash_ascii(std::u16string_view name) {
+    u32 h = 0;
+    for (char16_t c : name) {
+        u32 u = (c >= u'a' && c <= u'z') ? static_cast<u32>(c - 32) : static_cast<u32>(c);
+        h = h * 37u + u;
+    }
+    return h;
+}
+
+bool nk_name_matches(const Hive& h, u32 off, std::u16string_view want, std::u16string* out_name = nullptr) {
+    u32 sl;
+    const u8* sp = h.cell(off, &sl);
+    if (!sp || sl < nk::Name || sp[0] != 'n' || sp[1] != 'k') return false;
+    u16 nl = rd<u16>(sp, nk::NameLength);
+    if (nk::Name + nl > sl) return false;
+    bool comp = (rd<u16>(sp, nk::Flags) & nk::CompName) != 0;
+    size_t chars = comp ? nl : (nl / 2);
+    if (chars != want.size()) return false;
+    auto up = [](char16_t c) -> char16_t { return c >= u'a' && c <= u'z' ? static_cast<char16_t>(c - 32) : c; };
+    const u8* np = sp + nk::Name;
+    if (comp) {
+        for (size_t i = 0; i < chars; ++i)
+            if (up(static_cast<char16_t>(np[i])) != up(want[i])) return false;
+    } else {
+        for (size_t i = 0; i < chars; ++i) {
+            char16_t c = rd<u16>(np, static_cast<u32>(i * 2));
+            if (up(c) != up(want[i])) return false;
+        }
+    }
+    if (out_name) *out_name = cell_name(np, nl, comp);
+    return true;
+}
+
+u32 find_subkey_in_list(const Hive& h, u32 list, std::u16string_view want, bool ascii, u32 want_hash, std::u16string* out_name, int depth = 0) {
+    u32 len;
+    const u8* p = h.cell(list, &len);
+    if (!p || len < 4 || depth > 4) return 0xFFFFFFFF;
+    u16 count = rd<u16>(p, 2);
+    if (p[0] == 'l' && p[1] == 'h') {
+        for (u32 i = 0; i < count && 4 + 8 * i + 8 <= len; ++i) {
+            if (ascii && rd<u32>(p, 4 + 8 * i + 4) != want_hash) continue;
+            u32 off = rd<u32>(p, 4 + 8 * i);
+            if (nk_name_matches(h, off, want, out_name)) return off;
+        }
+    } else if (p[0] == 'l' && p[1] == 'f') {
+        auto up = [](u8 c) -> u8 { return (c >= 'a' && c <= 'z') ? static_cast<u8>(c - 32) : c; };
+        for (u32 i = 0; i < count && 4 + 8 * i + 8 <= len; ++i) {
+            if (ascii) {
+                bool ok = true;
+                const u8* hint = p + 4 + 8 * i + 4;
+                size_t chk = std::min<size_t>(want.size(), 4);
+                for (size_t k = 0; k < chk; ++k)
+                    if (hint[k] && up(hint[k]) != up(static_cast<u8>(want[k]))) { ok = false; break; }
+                if (!ok) continue;
+            }
+            u32 off = rd<u32>(p, 4 + 8 * i);
+            if (nk_name_matches(h, off, want, out_name)) return off;
+        }
+    } else if (p[0] == 'l' && p[1] == 'i') {
+        for (u32 i = 0; i < count && 4 + 4 * i + 4 <= len; ++i) {
+            u32 off = rd<u32>(p, 4 + 4 * i);
+            if (nk_name_matches(h, off, want, out_name)) return off;
+        }
+    } else if (p[0] == 'r' && p[1] == 'i') {
+        for (u32 i = 0; i < count && 4 + 4 * i + 4 <= len; ++i) {
+            u32 r = find_subkey_in_list(h, rd<u32>(p, 4 + 4 * i), want, ascii, want_hash, out_name, depth + 1);
+            if (r != 0xFFFFFFFF) return r;
+        }
+    }
+    return 0xFFFFFFFF;
+}
+
+u32 find_hive_subkey(const RegNode& parent, std::u16string_view want, std::u16string* out_name = nullptr) {
+    if (!parent.hive) return 0xFFFFFFFF;
+    u32 len;
+    const u8* p = parent.hive->cell(parent.nk, &len);
+    if (!p || len < nk::Name || p[0] != 'n' || p[1] != 'k' || !rd<u32>(p, nk::SubKeyCount)) return 0xFFFFFFFF;
+    bool ascii = true;
+    for (char16_t c : want)
+        if (c >= 128) { ascii = false; break; }
+    u32 hval = ascii ? lh_hash_ascii(want) : 0;
+    return find_subkey_in_list(*parent.hive, rd<u32>(p, nk::SubKeyList), want, ascii, hval, out_name);
+}
+
+bool is_deleted_hive_kid(const RegNode& n, std::u16string_view name) {
+    if (!n.deleted_hive_kids) return false;
+    std::u16string u = upcase(std::u16string(name));
+    return std::find(n.deleted_hive_kids->begin(), n.deleted_hive_kids->end(), u) != n.deleted_hive_kids->end();
+}
+
+void unmark_deleted_hive_kid(RegNode& n, std::u16string_view name) {
+    if (!n.deleted_hive_kids) return;
+    std::u16string u = upcase(std::u16string(name));
+    std::erase(*n.deleted_hive_kids, u);
+}
+
+void mark_deleted_hive_kid(RegNode& n, std::u16string_view name) {
+    if (n.loaded || !n.hive) return;
+    if (find_hive_subkey(n, name) == 0xFFFFFFFF) return;
+    std::u16string u = upcase(std::u16string(name));
+    if (!n.deleted_hive_kids) n.deleted_hive_kids = std::make_unique<std::vector<std::u16string>>();
+    if (std::find(n.deleted_hive_kids->begin(), n.deleted_hive_kids->end(), u) == n.deleted_hive_kids->end())
+        n.deleted_hive_kids->push_back(std::move(u));
 }
 
 bool read_value(const Hive& h, u32 off, RegValue& v) {
@@ -310,6 +420,7 @@ bool same_name(std::u16string_view a, std::u16string_view b) { return a.size() =
 bool name_less(const std::shared_ptr<RegNode>& a, std::u16string_view name) { return compare_names(a->name, name) < 0; }
 
 void insert_kid(RegNode& parent, std::shared_ptr<RegNode> kid) {
+    unmark_deleted_hive_kid(parent, kid->name);
     kid->parent = &parent;
     auto it = std::lower_bound(parent.kids.begin(), parent.kids.end(), std::u16string_view(kid->name), name_less);
     parent.kids.insert(it, std::move(kid));
@@ -318,6 +429,7 @@ void insert_kid(RegNode& parent, std::shared_ptr<RegNode> kid) {
 std::shared_ptr<RegNode> make_node(const std::u16string& name, bool is_volatile) {
     auto n = std::make_shared<RegNode>();
     n->name = name;
+    n->meta_loaded = true;
     n->loaded = true;
     n->is_volatile = is_volatile;
     n->last_write = system_time_100ns();
@@ -659,7 +771,10 @@ void mend_journal(const std::string& path) {
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     std::vector<u8> in, out;
-    if (fstat(fd, &sb) == 0) in.resize(static_cast<size_t>(sb.st_size));
+    if (fstat(fd, &sb) == 0) {
+        in.resize(static_cast<size_t>(sb.st_size));
+        out.reserve(in.size());
+    }
     size_t got = 0;
     for (ssize_t r; got < in.size() && (r = pread(fd, &in[got], in.size() - got, static_cast<off_t>(got))) > 0;) got += static_cast<size_t>(r);
     ::close(fd);
@@ -809,7 +924,9 @@ void compact_journal(const std::string& path, const std::u16string& user_sid) {
     };
     if (auto top = much.find(u"\\REGISTRY"); top != much.end()) look(look, top->first, top->second);
 
-    std::vector<u8> out(24);
+    std::vector<u8> out;
+    out.reserve(in.size() + 256);
+    out.resize(24);
     auto add = [&](const Record& r) { out.insert(out.end(), in.begin() + static_cast<long>(r.at), in.begin() + static_cast<long>(r.at + r.size)); };
     std::vector<std::vector<const Record*>> waiting(later.size());
     std::vector<const Record*> after(later.size());  // where the key itself was deleted last, to be made again
@@ -856,13 +973,14 @@ void set_sz(RegNode& n, const std::u16string& name, const std::u16string& s, u32
 }
 
 void drop_value(RegNode& n, const std::u16string& name) {
-    reg_load(n);
+    reg_load_meta(n);
     std::erase_if(n.values, [&](auto& v) { return upcase(v.name) == upcase(name); });
 }
 
 void drop_key(RegNode& n, const std::u16string& name) {
-    reg_load(n);
+    reg_load_meta(n);
     std::erase_if(n.kids, [&](auto& k) { return upcase(k->name) == upcase(name); });
+    mark_deleted_hive_kid(n, name);
 }
 
 std::u16string sz_of(RegNode& n, const std::u16string& name) {
@@ -1173,6 +1291,7 @@ static void fix_service(RegNode& n) {
     }
     // Without its triggers a service no longer starts because of a device, a network, a policy...
     std::erase_if(n.kids, [](auto& k) { return upcase(k->name) == u"TRIGGERINFO"; });
+    mark_deleted_hive_kid(n, u"TRIGGERINFO");
     u32 value;
     std::memcpy(&value, start->data.data(), 4);
     // services.exe starts the first ones by itself, whatever the registry says about when. They look
@@ -1193,20 +1312,20 @@ static void fix_service(RegNode& n) {
     }
 }
 
-static void load_hive(RegNode& n);
-
-void reg_load(RegNode& n) {
-    if (!n.loaded) load_hive(n);
-    if (!n.later.empty()) apply_later(n);
-}
-
-static void load_hive(RegNode& n) {
-    n.loaded = true;
-    if (!n.hive) return;
+static void load_hive_meta(RegNode& n) {
+    n.meta_loaded = true;
+    if (!n.hive) {
+        n.loaded = true;
+        return;
+    }
     const Hive& h = *n.hive;
     u32 len;
     const u8* p = h.cell(n.nk, &len);
-    if (!p || len < nk::Name || p[0] != 'n' || p[1] != 'k') return;
+    if (!p || len < nk::Name || p[0] != 'n' || p[1] != 'k') {
+        n.loaded = true;
+        return;
+    }
+    if (!rd<u32>(p, nk::SubKeyCount)) n.loaded = true;
     u16 flags = rd<u16>(p, nk::Flags);
     n.last_write = rd<u64>(p, nk::LastWrite);
     // Class name.
@@ -1214,28 +1333,6 @@ static void load_hive(RegNode& n) {
     if (clen) {
         u32 cl;
         if (const u8* cp = h.cell(rd<u32>(p, nk::ClassName), &cl)) n.cls = cell_name(cp, std::min<u32>(clen, cl), false);
-    }
-    // Subkeys: stubs that load themselves when touched.
-    if (rd<u32>(p, nk::SubKeyCount)) {
-        std::vector<u32> subs;
-        collect_subkeys(h, rd<u32>(p, nk::SubKeyList), subs);
-        n.kids.reserve(subs.size());
-        for (u32 s : subs) {
-            u32 sl;
-            const u8* sp = h.cell(s, &sl);
-            if (!sp || sl < nk::Name || sp[0] != 'n' || sp[1] != 'k') continue;
-            u16 nl = rd<u16>(sp, nk::NameLength);
-            if (nk::Name + nl > sl) continue;
-            auto kid = std::make_shared<RegNode>();
-            kid->name = cell_name(sp + nk::Name, nl, rd<u16>(sp, nk::Flags) & nk::CompName);
-            kid->hive = n.hive;
-            kid->nk = s;
-            kid->parent = &n;
-            n.kids.push_back(std::move(kid));
-        }
-        // Windows keeps them sorted, too, but by its own table of capital letters.
-        auto less = [](const auto& a, const auto& b) { return compare_names(a->name, b->name) < 0; };
-        if (!std::is_sorted(n.kids.begin(), n.kids.end(), less)) std::sort(n.kids.begin(), n.kids.end(), less);
     }
     // Values.
     u32 vcount = rd<u32>(p, nk::ValueCount);
@@ -1268,6 +1365,68 @@ static void load_hive(RegNode& n) {
     }
 }
 
+static void load_hive_kids(RegNode& n) {
+    if (n.loaded) return;
+    n.loaded = true;
+    if (!n.hive) return;
+    const Hive& h = *n.hive;
+    u32 len;
+    const u8* p = h.cell(n.nk, &len);
+    if (!p || len < nk::Name || p[0] != 'n' || p[1] != 'k') return;
+    if (rd<u32>(p, nk::SubKeyCount)) {
+        std::unordered_set<std::u16string> skip;
+        if (!n.kids.empty() || n.deleted_hive_kids) {
+            skip.reserve(n.kids.size() + (n.deleted_hive_kids ? n.deleted_hive_kids->size() : 0));
+            for (auto& k : n.kids) skip.insert(upcase(k->name));
+            if (n.deleted_hive_kids)
+                for (auto& d : *n.deleted_hive_kids) skip.insert(d);
+        }
+        std::vector<u32> subs;
+        collect_subkeys(h, rd<u32>(p, nk::SubKeyList), subs);
+        n.kids.reserve(n.kids.size() + subs.size());
+        for (u32 s : subs) {
+            u32 sl;
+            const u8* sp = h.cell(s, &sl);
+            if (!sp || sl < nk::Name || sp[0] != 'n' || sp[1] != 'k') continue;
+            u16 nl = rd<u16>(sp, nk::NameLength);
+            if (nk::Name + nl > sl) continue;
+            std::u16string nm = cell_name(sp + nk::Name, nl, rd<u16>(sp, nk::Flags) & nk::CompName);
+            if (!skip.empty() && skip.count(upcase(nm))) continue;
+            auto kid = std::make_shared<RegNode>();
+            kid->name = std::move(nm);
+            kid->hive = n.hive;
+            kid->nk = s;
+            kid->parent = &n;
+            n.kids.push_back(std::move(kid));
+        }
+        // Windows keeps them sorted, too, but by its own table of capital letters.
+        auto less = [](const auto& a, const auto& b) { return compare_names(a->name, b->name) < 0; };
+        if (!std::is_sorted(n.kids.begin(), n.kids.end(), less)) std::sort(n.kids.begin(), n.kids.end(), less);
+    }
+    n.deleted_hive_kids.reset();
+}
+
+void reg_load_meta(RegNode& n) {
+    if (!n.meta_loaded) load_hive_meta(n);
+    if (!n.later.empty()) apply_later(n);
+}
+
+void reg_load(RegNode& n) {
+    reg_load_meta(n);
+    if (!n.loaded) load_hive_kids(n);
+}
+
+bool reg_hive_subkey_stats(const RegNode& n, u32& subkeys, u32& max_name, u32& max_class) {
+    if (!n.hive) return false;
+    u32 len;
+    const u8* p = n.hive->cell(n.nk, &len);
+    if (!p || len < nk::Name || p[0] != 'n' || p[1] != 'k') return false;
+    subkeys = rd<u32>(p, nk::SubKeyCount);
+    max_name = rd<u32>(p, nk::MaxNameLen);
+    max_class = rd<u32>(p, nk::MaxClassLen);
+    return true;
+}
+
 std::u16string reg_path(const RegNode& n) {
     std::vector<const RegNode*> chain;
     for (const RegNode* p = &n; p; p = p->parent) chain.push_back(p);
@@ -1280,7 +1439,7 @@ std::u16string reg_path(const RegNode& n) {
 }
 
 RegNode* reg_child(RegNode& n, const std::u16string& name) {
-    reg_load(n);
+    reg_load_meta(n);
     if (name.find(u'\\') != std::u16string::npos) {  // a relative path, for internal callers
         RegNode* cur = &n;
         for (auto& part : split(name)) {
@@ -1291,6 +1450,19 @@ RegNode* reg_child(RegNode& n, const std::u16string& name) {
     }
     auto it = std::lower_bound(n.kids.begin(), n.kids.end(), std::u16string_view(name), name_less);
     if (it != n.kids.end() && same_name((*it)->name, name)) return it->get();
+    if (!n.loaded && n.hive && !is_deleted_hive_kid(n, name)) {
+        std::u16string exact;
+        u32 off = find_hive_subkey(n, name, &exact);
+        if (off != 0xFFFFFFFF) {
+            auto kid = std::make_shared<RegNode>();
+            kid->name = std::move(exact);
+            kid->hive = n.hive;
+            kid->nk = off;
+            RegNode* raw = kid.get();
+            insert_kid(n, std::move(kid));
+            return raw;
+        }
+    }
     return nullptr;
 }
 
@@ -1348,7 +1520,7 @@ static NTSTATUS walk(const std::vector<std::u16string>& parts, size_t count, boo
     for (size_t i = 1; i < count; ++i) {
         RegNode* next = reg_child(*cur, parts[i]);
         if (!next) return 0xC0000034;
-        reg_load(*next);
+        reg_load_meta(*next);
         bool last = i + 1 == count;
         if (!next->link.empty() && !(last && open_link)) {
             auto target = split(next->link);
@@ -1426,11 +1598,16 @@ NTSTATUS reg_create(const std::u16string& path, u32 options, const std::u16strin
 
 NTSTATUS reg_delete(RegNode& n) {
     RegistryLock lk;
-    reg_load(n);
+    reg_load_meta(n);
     if (n.deleted) return reg::KEY_DELETED;
     if (!n.parent) return st::ACCESS_DENIED;
     for (auto& k : n.kids)
         if (!k->deleted) return st::CANNOT_DELETE;
+    if (!n.loaded && n.hive) {
+        u32 subkeys = 0, mn = 0, mc = 0;
+        size_t del = n.deleted_hive_kids ? n.deleted_hive_kids->size() : 0;
+        if (reg_hive_subkey_stats(n, subkeys, mn, mc) && subkeys > del) return st::CANNOT_DELETE;
+    }
     journal(kDeleteKey, n, u"", 0, nullptr, 0);
     n.deleted = true;
     auto& sib = n.parent->kids;
@@ -1440,6 +1617,7 @@ NTSTATUS reg_delete(RegNode& n) {
             break;
         }
     }
+    mark_deleted_hive_kid(*n.parent, n.name);
     return st::SUCCESS;
 }
 
@@ -1462,15 +1640,17 @@ NTSTATUS reg_rename(RegNode& n, const std::u16string& name) {
     }
     journal(kRenameKey, n, name, 0, nullptr, 0);
     auto self = shared_of(&n);
+    std::u16string old_name = n.name;
     auto& sib = n.parent->kids;
     sib.erase(std::find(sib.begin(), sib.end(), self));
+    mark_deleted_hive_kid(*n.parent, old_name);
     n.name = name;
     insert_kid(*n.parent, self);
     return st::SUCCESS;
 }
 
 const RegValue* reg_value(RegNode& n, const std::u16string& name) {
-    reg_load(n);
+    reg_load_meta(n);
     for (auto& v : n.values)
         if (same_name(v.name, name)) return &v;
     return nullptr;
@@ -1478,7 +1658,7 @@ const RegValue* reg_value(RegNode& n, const std::u16string& name) {
 
 NTSTATUS reg_set_value(RegNode& n, const std::u16string& name, u32 type, const u8* data, size_t size) {
     RegistryLock lk;
-    reg_load(n);
+    reg_load_meta(n);
     if (n.deleted) return reg::KEY_DELETED;
     RegValue* v = const_cast<RegValue*>(reg_value(n, name));
     if (!v) {
@@ -1498,7 +1678,7 @@ NTSTATUS reg_set_value(RegNode& n, const std::u16string& name, u32 type, const u
 
 NTSTATUS reg_delete_value(RegNode& n, const std::u16string& name) {
     RegistryLock lk;
-    reg_load(n);
+    reg_load_meta(n);
     if (n.deleted) return reg::KEY_DELETED;
     for (auto it = n.values.begin(); it != n.values.end(); ++it) {
         if (same_name(it->name, name)) {
@@ -1657,15 +1837,17 @@ NTSTATUS reg_load_hive(const std::u16string& target_path, const std::u16string& 
     if (ah->backing) {
         node->hive = ah->backing.get();
         node->nk = ah->backing->root();
+        node->meta_loaded = false;
         node->loaded = false;
     } else {
+        node->meta_loaded = true;
         node->loaded = true;
     }
     insert_kid(*parent, node);
     std::erase_if(g_app_mounts, [](const std::weak_ptr<RegNode>& w) { return w.expired(); });
     g_app_mounts.push_back(node);
 
-    reg_load(*node);
+    reg_load_meta(*node);
     if (ah->journal_fd >= 0) {
         flock(ah->journal_fd, LOCK_SH);
         replay_app_hive(*node);
@@ -1745,6 +1927,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     if (RegNode* c = reg_child(their, u"Classes")) {
         mine->hive = c->hive;
         mine->nk = c->nk;
+        mine->meta_loaded = !c->hive;
         mine->loaded = !c->hive;
         drop_key(their, u"Classes");
     }
@@ -1937,7 +2120,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     RegNode& settings = ensure(*classes, u"ms-settings", false);
     set_sz(settings, u"URL Protocol", u"");
     RegNode& link = ensure(ensure(settings, u"shell", false), u"open", false);
-    reg_load(link);
+    reg_load_meta(link);
     link.values.clear();
     command(link, u"settings");
     for (const char16_t* v : {u"Display", u"Personalize"}) {
@@ -2096,6 +2279,9 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     if (first) {
         mend_journal(jpath);
         compact_journal(jpath, user_sid);
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
     }
     g_journal = ::open(jpath.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (g_journal < 0) {

@@ -22,6 +22,7 @@
 
 #include "boot.hpp"
 #include "fs.hpp"
+#include "image.hpp"
 #include "log.hpp"
 #include "vm.hpp"
 
@@ -43,6 +44,9 @@ constexpr char16_t kVersion[] = u"6.0.28000.1643!";
 constexpr char16_t kDll[] = u"comctl32.dll";
 constexpr char16_t kIdentity[] =
     u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"amd64\","
+    u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.28000.1643\"";
+constexpr char16_t kIdentityWow[] =
+    u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"x86\","
     u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.28000.1643\"";
 #else
 constexpr char16_t kVersion[] = u"6.0.26100.4202!";
@@ -259,6 +263,28 @@ u32 parse_threading_model(const std::string& s) {
     return 3;  // Single / default
 }
 
+std::u16string expand_manifest_env(std::u16string s) {
+    for (char16_t& c : s)
+        if (c == u'/') c = u'\\';
+    const std::pair<const char16_t*, const char16_t*> vars[] = {
+        {u"%SYSTEMROOT%", u"C:\\Windows"},
+        {u"%WINDIR%", u"C:\\Windows"},
+        {u"%PROGRAMFILES%", g_wow ? u"C:\\Program Files (x86)" : u"C:\\Program Files"},
+        {u"%PROGRAMFILES(X86)%", u"C:\\Program Files (x86)"},
+        {u"%PROGRAMW6432%", u"C:\\Program Files"},
+    };
+    for (const auto& [var, val] : vars) {
+        const std::u16string v(var);
+        for (;;) {
+            const std::u16string up = upcase(s);
+            const size_t at = up.find(v);
+            if (at == std::u16string::npos) break;
+            s.replace(at, v.size(), val);
+        }
+    }
+    return s;
+}
+
 void parse_manifest_tree(const std::string& raw_xml, const std::u16string& cur_dir, const std::u16string& exe_dir,
                          std::set<std::string>& visited, ManifestData& out) {
     const std::string xml = strip_xml_comments(raw_xml);
@@ -299,7 +325,22 @@ void parse_manifest_tree(const std::string& raw_xml, const std::u16string& cur_d
             file_dir += wfile.substr(0, slash + 1);
             base_name = wfile.substr(slash + 1);
         }
-        if (!base_name.empty() && out.seen_dll_hashes.insert(hash_x65599(base_name)).second)
+        bool add_redirect = true;
+        std::string load_from;
+        if (tag_attr(tag, "loadFrom", load_from) && !load_from.empty()) {
+            std::u16string lf = expand_manifest_env(widen(load_from));
+            if (lf.find(u'%') != std::u16string::npos) {
+                add_redirect = false;  // unexpanded env var: let Windows use default DLL search order
+            } else {
+                const size_t lslash = lf.rfind(u'\\');
+                if (lslash != std::u16string::npos) {
+                    std::u16string dir = lf.substr(0, lslash + 1);
+                    if (dir.size() >= 2 && dir[1] == u':') file_dir = std::move(dir);
+                    else file_dir = dos_dir + dir;
+                }
+            }
+        }
+        if (add_redirect && !base_name.empty() && out.seen_dll_hashes.insert(hash_x65599(base_name)).second)
             out.dlls.push_back({base_name, file_dir});
 
         if (self_closing) return;
@@ -554,7 +595,11 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
     // Section 1: what is known of each assembly.
     u32 info = o.reserve(0x2C), info_list = o.reserve(2 * 0x18);
     for (u32 i = 0; i < 2; ++i) {
+#if defined(POCKETNT_X64_GUEST)
+        std::u16string id = i ? (g_wow ? kIdentityWow : kIdentity) : u"PocketNT.Program,type=\"win32\",version=\"1.0.0.0\"";
+#else
         std::u16string id = i ? kIdentity : u"PocketNT.Program,type=\"win32\",version=\"1.0.0.0\"";
+#endif
         u32 name = o.str(id), bytes = static_cast<u32>(id.size() * 2);
         u32 d = o.reserve(0x78);
         o.put(d, {0x78, i ? 0u : 1u, bytes, name - info});

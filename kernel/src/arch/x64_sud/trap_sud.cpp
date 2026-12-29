@@ -468,8 +468,12 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
         th->callout_stacks.push_back(slot);
     }
 
+    const u64 cur_rip = c.uc ? static_cast<u64>(c.uc->uc_mcontext.gregs[REG_RIP]) : 0;
+    const u16 cur_cs = c.uc ? uc_cs(c.uc) : x64abi::kSegCs;
+    const u64 cur_rflags = c.uc ? static_cast<u64>(c.uc->uc_mcontext.gregs[REG_EFL]) : x64abi::kDefaultEFlags;
     u64 sp = 0;
-    NTSTATUS s = x64_write_callback_frame(c.sp(), api, in, len, sp);
+    NTSTATUS s = x64_write_callback_frame(cur_rip, cur_cs, cur_rflags, c.sp(), x64abi::kSegSs,
+                                          api, in, len, sp);
     if (!nt_success(s)) return s;
 
     Thread::Callout co;
@@ -616,6 +620,7 @@ extern "C" void anynt_cpp_fault(int sig, siginfo_t* si, ucontext_t* uc, pn::u64 
         if (sig == SIGSEGV) {
             const StackGrowth grown = grow_stack(fault_addr);
             if (grown == StackGrowth::Done || grown == StackGrowth::Overflow) return;
+            if (AddressSpace::get().commit_extended_view(fault_addr)) return;
         }
         const u64 base = reinterpret_cast<u64>(&__executable_start);
         logf("[crash] host %s (si_code=%d trap=%llu err=%llx) addr=%llx rip=%llx (off %llx) rsp=%llx cs=%x on thread %d",
@@ -671,6 +676,8 @@ extern "C" void anynt_cpp_fault(int sig, siginfo_t* si, ucontext_t* uc, pn::u64 
                                   ? grow_stack(fault_addr)
                                   : StackGrowth::None;
     if (grown == StackGrowth::Done) return;
+    if (sig == SIGSEGV && grown == StackGrowth::None && AddressSpace::get().commit_extended_view(fault_addr))
+        return;
 
     ExceptionRecord rec{};
     rec.ExceptionAddress = rip;

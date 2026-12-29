@@ -14,6 +14,7 @@
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "disc.hpp"
+#include "token.hpp"
 
 namespace pn {
 
@@ -562,7 +563,7 @@ NTSYS(NtSetInformationThread) {
     if (c.arg32(1) == 5) {  // ThreadImpersonationToken
         auto t = *gp<u64>(c.arg(2)) ? handles().get(*gp<u64>(c.arg(2))) : nullptr;
         if (t && t->type != ObjType::Token) return st::OBJECT_TYPE_MISMATCH;
-        th->token = t;
+        set_thread_token(*th, std::move(t));
     }
     if (c.arg32(1) == 10) {  // ThreadZeroTlsCell: a slot is given to somebody new, who expects 0 in every thread
         u32 i = *gp<u32>(c.arg(2));

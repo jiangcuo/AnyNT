@@ -2,7 +2,7 @@
 //
 // Shared x64 ABI, WOW64 dual-stack growth, thread registry, and thread-control logic live in
 // arch/x64_common.{hpp,cpp}. This file contains ONLY the Box64-specific execution engine hooks.
-#include "../arch/x64_common.hpp"
+#include "../x64_common.hpp"
 
 #include <pthread.h>
 #include <signal.h>
@@ -16,13 +16,13 @@
 
 #include "box64_cpu.h"
 
-#include "../boot.hpp"
-#include "../debug.hpp"
-#include "../ke.hpp"
-#include "../log.hpp"
-#include "../syscall.hpp"
-#include "../vm.hpp"
-#include "../win32k/session.hpp"
+#include "../../boot.hpp"
+#include "../../debug.hpp"
+#include "../../ke.hpp"
+#include "../../log.hpp"
+#include "../../syscall.hpp"
+#include "../../vm.hpp"
+#include "../../win32k/session.hpp"
 
 namespace pn {
 
@@ -176,6 +176,8 @@ void context_to_uc(const Context& c, TrapContext* uc) {
         r.rflags = (r.rflags & ~u64{x64abi::kUserEFlagsMask}) |
                    (c.EFlags & x64abi::kUserEFlagsMask) | x64abi::kDefaultEFlags;
         r.seg_cs = (g_wow && c.SegCs == x64abi::kSegCs32) ? x64abi::kSegCs32 : x64abi::kSegCs;
+    } else {
+        r.seg_cs = (g_wow && r.seg_cs == x64abi::kSegCs32) ? x64abi::kSegCs32 : x64abi::kSegCs;
     }
     if ((fl & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
         for (int i = 0; i < 16; ++i) {
@@ -257,7 +259,9 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     box64_cpu_get_regs(emu, &saved);
 
     u64 sp = 0;
-    NTSTATUS s = x64_write_callback_frame(saved.gpr[BOX64_REG_RSP], api, in, len, sp);
+    NTSTATUS s = x64_write_callback_frame(saved.rip, saved.seg_cs, saved.rflags,
+                                          saved.gpr[BOX64_REG_RSP], saved.seg_ss,
+                                          api, in, len, sp);
     if (!nt_success(s)) return s;
 
     Thread::Callout co;
@@ -269,6 +273,7 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     cb.gpr[BOX64_REG_RSP] = sp;
     cb.rip = g_ntdll.KiUserCallbackDispatcher;
     cb.rflags = (cb.rflags & ~0x400ull) | x64abi::kDefaultEFlags;
+    cb.seg_cs = x64abi::kSegCs;
     box64_cpu_set_regs(emu, &cb);
 
     box64_cpu_run(emu);
@@ -304,6 +309,7 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
     gc.gpr[BOX64_REG_RSP] = sp;
     gc.rip = fn;
     gc.rflags = (gc.rflags & ~0x400ull) | x64abi::kDefaultEFlags;
+    gc.seg_cs = x64abi::kSegCs;
 
     size_t idx = 0;
     for (u64 a : args) {
@@ -378,6 +384,8 @@ static int on_box64_fault(void* emu, int sig, void* siginfo_v, void* ucontext,
             const StackGrowth grown = grow_stack(fault_addr);
             if (grown == StackGrowth::Done || grown == StackGrowth::Overflow)
                 return BOX64_FAULT_RETRY;
+            if (AddressSpace::get().commit_extended_view(fault_addr))
+                return BOX64_FAULT_RETRY;
         }
         logf("[crash] host %s at addr=%llx on thread %d",
              strsignal(sig), (unsigned long long)fault_addr, static_cast<int>(gettid()));
@@ -419,6 +427,8 @@ static int on_box64_fault(void* emu, int sig, void* siginfo_v, void* ucontext,
 
     const StackGrowth grown = (sig == SIGSEGV) ? grow_stack(fault_addr) : StackGrowth::None;
     if (grown == StackGrowth::Done) return BOX64_FAULT_RETRY;
+    if (sig == SIGSEGV && grown == StackGrowth::None && AddressSpace::get().commit_extended_view(fault_addr))
+        return BOX64_FAULT_RETRY;
 
     // Multi-threaded Box64 PROT_DYNAREC write-fault race for .NET/PowerShell.
     if (sig == SIGSEGV && grown == StackGrowth::None &&
@@ -604,6 +614,7 @@ void trap_thread_init(Thread* th) {
     init.fs_base = g_wow ? (th->teb + kWowTeb) : 0;
     box64_cpu_set_regs(emu, &init);
     box64_cpu_set_gs_base(emu, th->teb);
+    if (g_wow) box64_cpu_set_fs_base(emu, th->teb + kWowTeb);
 
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
         box64_cpu_run(emu);

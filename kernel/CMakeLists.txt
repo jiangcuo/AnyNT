@@ -13,8 +13,26 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch64|loong64")
   list(APPEND POCKETNT_SOURCES
     src/arch/x64_common.cpp
     src/arch/la64_box64/trap_box64.cpp)
-  set(BOX64_EMBED_DIR "/root/pocketnt-la64/box64-embed" CACHE PATH "Box64 embedded CPU header dir")
-  set(BOX64_CPU_LIB "/root/pocketnt-la64/build/box64-embed/libbox64_cpu.a" CACHE FILEPATH "Box64 embedded CPU static library")
+  set(BOX64_EMBED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/la64_box64/box64-embed"
+      CACHE PATH "Box64 embedded CPU glue directory")
+  set(BOX64_ROOT "" CACHE PATH "Path to patched upstream box64 source tree (builds libbox64_cpu.a in-tree)")
+  set(BOX64_CPU_LIB "" CACHE FILEPATH "Path to prebuilt libbox64_cpu.a (optional when BOX64_ROOT is set)")
+  if(BOX64_CPU_LIB)
+    if(NOT EXISTS "${BOX64_CPU_LIB}")
+      message(FATAL_ERROR "BOX64_CPU_LIB does not exist: ${BOX64_CPU_LIB}")
+    endif()
+    set(ANYNT_BOX64_TARGET "${BOX64_CPU_LIB}")
+  elseif(BOX64_ROOT)
+    enable_language(C)
+    add_subdirectory("${BOX64_EMBED_DIR}" "${CMAKE_BINARY_DIR}/box64-embed")
+    set(ANYNT_BOX64_TARGET box64_cpu)
+  else()
+    message(FATAL_ERROR
+      "LoongArch64 build requires Box64 embedded CPU engine. Pass either:\n"
+      "  -DBOX64_ROOT=/path/to/patched-box64   (builds libbox64_cpu.a in-tree)\n"
+      "  -DBOX64_CPU_LIB=/path/to/libbox64_cpu.a (links prebuilt library)\n"
+      "See docs/porting/la64_box64.md for setup instructions.")
+  endif()
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
   list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/(trap\\.cpp|enter\\.S)$")
   list(APPEND POCKETNT_SOURCES
@@ -30,7 +48,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch64|loong64")
   target_compile_options(pocketnt PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
   target_link_options(pocketnt PRIVATE -Wl,-z,noexecstack)
-  target_link_libraries(pocketnt PRIVATE "${BOX64_CPU_LIB}" pthread dl m rt)
+  target_link_libraries(pocketnt PRIVATE ${ANYNT_BOX64_TARGET} pthread dl m rt)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
   target_compile_options(pocketnt PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti -mfsgsbase)

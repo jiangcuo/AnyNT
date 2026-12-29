@@ -483,7 +483,7 @@ static void registry_environment(std::vector<std::u16string>& env, const std::u1
     RegistryLock lk;
     std::shared_ptr<RegNode> key;
     if (!nt_success(reg_open(path, false, key))) return;
-    reg_load(*key);
+    reg_load_meta(*key);
     for (const RegValue& v : key->values) {
         std::u16string name = upcase(v.name);
         // Those are the user's own, not the system account's.
@@ -514,7 +514,7 @@ static std::vector<std::u16string> default_environment() {
     std::vector<std::string> e = {
         "ALLUSERSPROFILE=C:\\ProgramData",
         "APPDATA=C:\\Users\\user\\AppData\\Roaming",
-        "CommonProgramFiles=C:\\Program Files\\Common Files",
+        g_wow ? "CommonProgramFiles=C:\\Program Files (x86)\\Common Files" : "CommonProgramFiles=C:\\Program Files\\Common Files",
         "CommonProgramFiles(x86)=C:\\Program Files (x86)\\Common Files",
         "CommonProgramW6432=C:\\Program Files\\Common Files",
         "COMPUTERNAME=POCKETNT",
@@ -527,12 +527,12 @@ static std::vector<std::u16string> default_environment() {
         "Path=",
         "PATHEXT=.COM;.EXE;.BAT;.CMD",
 #if defined(POCKETNT_X64_GUEST)
-        "PROCESSOR_ARCHITECTURE=AMD64",
+        g_wow ? "PROCESSOR_ARCHITECTURE=x86" : "PROCESSOR_ARCHITECTURE=AMD64",
 #else
-        "PROCESSOR_ARCHITECTURE=ARM64",
+        g_wow ? "PROCESSOR_ARCHITECTURE=x86" : "PROCESSOR_ARCHITECTURE=ARM64",
 #endif
         "ProgramData=C:\\ProgramData",
-        "ProgramFiles=C:\\Program Files",
+        g_wow ? "ProgramFiles=C:\\Program Files (x86)" : "ProgramFiles=C:\\Program Files",
         "ProgramFiles(x86)=C:\\Program Files (x86)",
         "ProgramW6432=C:\\Program Files",
         "PUBLIC=C:\\Users\\Public",
@@ -545,6 +545,13 @@ static std::vector<std::u16string> default_environment() {
         "USERPROFILE=C:\\Users\\user",
         "windir=C:\\Windows",
     };
+    if (g_wow) {
+#if defined(POCKETNT_X64_GUEST)
+        e.push_back("PROCESSOR_ARCHITEW6432=AMD64");
+#else
+        e.push_back("PROCESSOR_ARCHITEW6432=ARM64");
+#endif
+    }
     std::vector<std::u16string> out;
     for (auto& s : e) out.push_back(widen(s));
     registry_environment(out, u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
@@ -612,7 +619,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     // After the program: what follows --single-argument is an address, whatever it is.
     size_t at = line.rfind(u'"', 0) == 0 ? line.find(u'"', 1) : line.find(u' ');
     at = at == line.npos ? line.size() : at + (line[at] == u'"');
-    return line.substr(0, at) + u" --renderer-process-limit=3 --enable-features=NetworkServiceInProcess2 --disable-features=RendererAppContainer,"
+    return line.substr(0, at) + u" --renderer-process-limit=3 --disable-component-extensions-with-background-pages --enable-features=NetworkServiceInProcess2 --disable-features=RendererAppContainer,"
            u"SpareRendererForSitePerProcess,AudioServiceOutOfProcess,StorageServiceOutOfProcess,msEntityExtraction" + line.substr(at);
 }
 

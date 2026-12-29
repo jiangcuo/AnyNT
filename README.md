@@ -13,7 +13,7 @@ Upstream PocketNT targets ARM64 Android phones. **AnyNT** extends the user-mode 
   - Intercepts Windows `syscall (0F 05)` instructions via Linux `PR_SET_SYSCALL_USER_DISPATCH` (SUD) with a per-thread selector and custom `SA_RESTORER` (`anynt_rt_sigreturn`) inside an always-allowed code window.
   - Maps the Windows TEB to `%gs` via `arch_prctl(ARCH_SET_GS)` while Linux glibc keeps its TLS in `%fs`.
 - **LoongArch64 + Box64 LBT Engine (`kernel/src/arch/la64_box64/trap_box64.cpp`)**:
-  - Runs Windows 11 x64 programs and desktop on LoongArch64 Linux (4K page kernel) via embedded Box64 DynaRec + Loongson Binary Translation (LBT).
+  - Runs Windows 11 x64 and **32-bit WOW64** programs and desktop on LoongArch64 Linux (4K page kernel) via embedded Box64 DynaRec + Loongson Binary Translation (LBT), with compact 4-level lazy jump tables (`8.4×–12.4×` lower translation metadata RAM).
 - **MSYS2 / UCRT64 / ConPTY / `mintty` Support**:
   - Supports native Windows developer toolchains including MSYS2 UCRT64 (`gcc`/`g++` 16.2, `mingw32-make`, `bash`, `mintty`), headless `conhost.exe`, cross-process Cygwin `fork()` symlinks, pipe EOF signaling, `\Device\Null`, and cross-process handle refcounting.
 - **Linux Desktop & Media Stack**:
@@ -40,15 +40,24 @@ Measured on Intel Core i5-12400 (6C/12T) comparing AnyNT (Windows 11 x64 + MSYS2
 | Host Architecture | Execution Engine | Guest Architecture | GPU (D3D11) | Status |
 | --- | --- | --- | --- | --- |
 | **x86_64 Linux** | Native CPU + `PR_SET_SYSCALL_USER_DISPATCH` | Windows 11 x64 + 32-bit WOW64 | Mesa Vulkan (ANV/RADV) / WARP | Supported |
-| **LoongArch64 Linux (4K)** | Embedded Box64 DynaRec + LBT | Windows 11 x64 | Mesa RADV Vulkan / WARP | Supported |
+| **LoongArch64 Linux (4K)** | Embedded Box64 DynaRec + LBT | Windows 11 x64 + 32-bit WOW64 | Mesa RADV Vulkan / WARP | Supported |
 | **ARM64 Android/Linux** | Upstream seccomp + `svc` (preserved) | Windows 11 ARM64 / Prism | Vulkan / AHardwareBuffer | Upstream |
 
-## Quick Start (x86_64 Linux)
+## Quick Start (Linux)
 
 ### 1. Build Locally on Linux
 
+On **x86_64 Linux**:
+
 ```bash
 cmake -S kernel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+```
+
+On **LoongArch64 Linux (4K kernel)**, patch Box64 with `kernel/src/arch/la64_box64/patches/box64-pocketnt-embed.patch` and pass `-DBOX64_ROOT=/path/to/box64` (see [docs/porting/la64_box64.md](docs/porting/la64_box64.md)):
+
+```bash
+cmake -S kernel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBOX64_ROOT=/path/to/box64
 cmake --build build -j"$(nproc)"
 ```
 
