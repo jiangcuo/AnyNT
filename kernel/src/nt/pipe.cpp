@@ -33,6 +33,7 @@
 #include "../win32k/session.hpp"
 #include "afd.hpp"
 #include "token.hpp"
+#include <utility>
 
 namespace pn {
 

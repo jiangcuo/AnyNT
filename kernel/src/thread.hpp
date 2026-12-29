@@ -45,6 +45,12 @@ struct Process : Object {
     bool signaled(Thread*) const override { return status() != st::PENDING; }
 };
 
+#if defined(POCKETNT_X64_GUEST)
+using TrapContext = void;  // Box64 x64emu_t*
+#else
+using TrapContext = ucontext_t;
+#endif
+
 struct Apc {
     u64 routine, arg1, arg2, arg3;
 };
@@ -70,8 +76,12 @@ struct Thread : Object {
     int suspend_count = 0;
     bool ending = false;                        // another thread terminated it
     u32 ending_status = 0;
-    std::atomic<ucontext_t*> in_call{nullptr};  // of the system call it is in
-    ucontext_t* halted = nullptr;               // of where it is suspended
+    std::atomic<TrapContext*> in_call{nullptr};  // of the system call it is in
+    TrapContext* halted = nullptr;               // of where it is suspended
+#if defined(POCKETNT_X64_GUEST)
+    void* emu = nullptr;                         // Box64 x64emu_t* owned by this thread
+    int host_tid = 0;
+#endif
     std::unique_ptr<Context> set_context;       // to go on with instead
     int rings = 0;                              // how often it was asked to come out of x64 code (trap.cpp)
     bool started = true;                        // false until a thread created here first runs
@@ -109,22 +119,35 @@ extern thread_local Thread* t_self;
 
 // A Windows system call in progress.
 struct Call {
-    ucontext_t* uc;
+    TrapContext* uc;
     Thread* th;
-    bool replaced = false;  // handler loaded a new context; x0 must not be overwritten
+    bool replaced = false;  // handler loaded a new context; return register must not be overwritten
 
+#if defined(POCKETNT_X64_GUEST)
+    u64 sp() const;
+    u64 arg(int i) const;
+    u64 arg_safe(int i) const;
+    u32 arg32(int i) const { return static_cast<u32>(arg(i)); }
+    bool flag(int i) const { return static_cast<u8>(arg(i)) != 0; }
+    void set_return(u64 val);
+    u64 frame_pointer() const;
+    u64 return_address() const;
+#else
     u64& x(int i) { return reinterpret_cast<u64*>(uc->uc_mcontext.regs)[i]; }
     u64 sp() const { return uc->uc_mcontext.sp; }
     u64 arg(int i) {
         return i < 8 ? x(i) : *reinterpret_cast<u64*>(uc->uc_mcontext.sp + static_cast<u64>(i - 8) * 8 + (g_ec ? 16 : 0));
     }
+    u64 arg_safe(int i) { return i < 8 ? x(i) : arg(i); }
     u32 arg32(int i) { return static_cast<u32>(arg(i)); }
     // A BOOLEAN: only its low byte is defined, the rest of the register or stack slot is garbage.
     bool flag(int i) { return static_cast<u8>(arg(i)) != 0; }
+    void set_return(u64 val) { x(0) = val; }
+#endif
 };
 
-void context_from_uc(const ucontext_t* uc, Context& c);
-void context_to_uc(const Context& c, ucontext_t* uc);
+void context_from_uc(const TrapContext* uc, Context& c);
+void context_to_uc(const Context& c, TrapContext* uc);
 
 // Installs signal handlers and the seccomp filter. Call before mapping any Windows code.
 void trap_init();
@@ -153,11 +176,11 @@ std::shared_ptr<Thread> remote_thread(const std::shared_ptr<Process>& p, u64 tid
 std::shared_ptr<Thread> open_thread(u64 pid, u64 tid);  // of any process; pid may be 0. Null if there is none
 void resume_remote(Thread& th);
 // Logs a backtrace and the general registers of a trapped context (addr: a fault address to describe, or 0).
-void dump_state(ucontext_t* uc, u64 addr);
+void dump_state(TrapContext* uc, u64 addr);
 
 // Raises a Windows exception in the current thread by redirecting the context to
 // KiUserExceptionDispatcher.
-void raise_exception(ucontext_t* uc, const ExceptionRecord& rec);
+void raise_exception(TrapContext* uc, const ExceptionRecord& rec);
 // Calls user mode from a system call: ntdll!KiUserCallbackDispatcher runs the entry `api`
 // of PEB->KernelCallbackTable with a copy of `in`, and this returns when that calls
 // NtCallbackReturn, with its output copied to `out`. Callbacks nest.
@@ -168,7 +191,14 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
 u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args);
 
 // Delivers one pending user APC if any. Returns true when the context was redirected.
-bool deliver_apc(ucontext_t* uc, u32 status_for_x0);
+bool deliver_apc(TrapContext* uc, u32 status_for_x0);
+
+#if defined(POCKETNT_X64_GUEST)
+// Synchronize AddressSpace changes into Box64 custommem/DynaRec.
+void vm_notify_protect(u64 addr, u64 size, int host_prot);
+void vm_notify_unmap(u64 addr, u64 size);
+void vm_notify_invalidate(u64 addr, u64 size);
+#endif
 
 struct NtdllEntry {
     u64 base = 0;

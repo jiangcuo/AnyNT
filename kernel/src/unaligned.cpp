@@ -1,5 +1,8 @@
 #include "unaligned.hpp"
 
+#if defined(__aarch64__)
+
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -145,3 +148,12 @@ void leave_detour(ucontext_t* uc, bool fault) {
 }
 
 }  // namespace pn
+
+#else
+namespace pn {
+void room_for_detours(u64, u64) {}
+void unaligned_again(u64) {}
+bool has_detour(u64) { return false; }
+void leave_detour(ucontext_t*, bool) {}
+}  // namespace pn
+#endif

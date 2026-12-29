@@ -360,6 +360,20 @@ static NTSTATUS replace_tls(u64 buf, u32 len) {
 
 NTSYS(NtSetInformationProcess) {
     if (c.arg32(1) == 0x23 && is_self_process(c.arg(0))) return replace_tls(c.arg(2), c.arg32(3));
+    if (c.arg32(1) == 0x29 && is_self_process(c.arg(0))) {  // ProcessThreadStackAllocation
+        const u64 buf = c.arg(2);
+        const u32 len = c.arg32(3);
+        if (len != 0x18 && len != 0x28) return st::INFO_LENGTH_MISMATCH;
+        const u64 off = len == 0x28 ? 0x10 : 0x0;  // PROCESS_STACK_ALLOCATION_INFORMATION_EX vs plain
+        u64 size = *gp<u64>(buf + off);
+        VmPlacement where;
+        where.zero_bits = *gp<u64>(buf + off + 8);
+        u64 base = 0;
+        NTSTATUS s = AddressSpace::get().allocate(base, size, MEM_RESERVE, PAGE_READWRITE, where);
+        if (!nt_success(s)) return s;
+        *gp<u64>(buf + off + 16) = base;
+        return st::SUCCESS;
+    }
     // ProcessPriorityClass {Foreground u8, PriorityClass u8} and ProcessPriorityClassEx {valid u16: 2 the class,
     // PriorityClass u8, Foreground u8}
     if (const bool ex = c.arg32(1) == 0x6C; (ex && c.arg32(3) >= 4) || (c.arg32(1) == 0x12 && c.arg32(3) >= 2)) {
@@ -540,8 +554,10 @@ NTSYS(NtSetInformationThread) {
 
 static void load_context(Call& c, const Context& ctx) {
     context_to_uc(ctx, c.uc);
+#if !defined(POCKETNT_X64_GUEST)
     // x18 is the TEB and belongs to the kernel: no context a thread loads can change it.
     if (c.th) c.uc->uc_mcontext.regs[18] = c.th->teb;
+#endif
     c.replaced = true;
 }
 
@@ -550,7 +566,11 @@ NTSYS(NtContinue) {
     std::memcpy(&ctx, gp<void>(c.arg(0)), sizeof(ctx));
     bool test_alert = c.arg(1) & 1;
     load_context(c, ctx);
+#if defined(POCKETNT_X64_GUEST)
+    if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.Rax));
+#else
     if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.X[0]));
+#endif
     return st::SUCCESS;
 }
 
@@ -561,7 +581,11 @@ NTSYS(NtContinueEx) {
     // A small value is a BOOLEAN TestAlert; otherwise a KCONTINUE_ARGUMENT {Type, Flags}.
     bool test_alert = arg < 0x10000 ? (arg & 1) : (*gp<u32>(arg + 4) & 1);
     load_context(c, ctx);
+#if defined(POCKETNT_X64_GUEST)
+    if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.Rax));
+#else
     if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.X[0]));
+#endif
     return st::SUCCESS;
 }
 
@@ -617,7 +641,11 @@ NTSYS(NtGetContextThread) {
         return st::SUCCESS;
     }
     context_from_uc(c.uc, cur);
+#if defined(POCKETNT_X64_GUEST)
+    cur.Rax = st::SUCCESS;  // what the caller sees after the call returns
+#else
     cur.X[0] = st::SUCCESS;  // what the caller sees after the call returns
+#endif
     cur.ContextFlags = flags;
     std::memcpy(out, &cur, sizeof(cur));
     return st::SUCCESS;
@@ -648,13 +676,25 @@ NTSYS(NtTerminateProcess) {
     if (status >= 0xC0000000u) {
         // A process that ends on an error: where it decided to.
         u64 mask = AddressSpace::get().limit() - 1;
+#if defined(POCKETNT_X64_GUEST)
+        u64 fp = c.frame_pointer();
+        std::string bt;
+        if (u64 ra = c.return_address()) {
+            char b[24];
+            std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(ra & mask));
+            bt += b;
+        }
+#else
         u64 fp = c.uc->uc_mcontext.regs[29];
         std::string bt;
+#endif
         for (int k = 0; k < 16 && fp && AddressSpace::get().readable(fp, 16); ++k) {
             char b[24];
             std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(*gp<u64>(fp + 8) & mask));
             bt += b;
-            fp = *gp<u64>(fp);
+            u64 next = *gp<u64>(fp);
+            if (next <= fp) break;
+            fp = next;
         }
         logf("[process] terminating with 0x%x from%s", status, bt.c_str());
     }

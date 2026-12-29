@@ -53,8 +53,8 @@ const char* const kParts[] = {
     "Windows/System32/config/SYSTEM", "Windows/System32/config/SOFTWARE", "Windows/System32/config/DEFAULT",
     "Windows/System32/config/SAM", "Windows/System32/config/SECURITY",
     // Installers ask the Windows Update Agent whether Windows waits for a restart. It ends the program if these are missing.
-    "Windows/UUS/uusp.json", "Windows/UUS/arm64/UusBrain.dll", "Windows/UUS/arm64/wuapicore.dll", "Windows/UUS/arm64/wupscore.dll",
-    "Windows/UUS/arm64/wutrust.dll", "Windows/UUS/arm64/en-US/wuapicore.dll.mui", "Windows/UUS/arm64/{lang}/wuapicore.dll.mui",
+    "Windows/UUS/uusp.json", "Windows/UUS/{arch}/UusBrain.dll", "Windows/UUS/{arch}/wuapicore.dll", "Windows/UUS/{arch}/wupscore.dll",
+    "Windows/UUS/{arch}/wutrust.dll", "Windows/UUS/{arch}/en-US/wuapicore.dll.mui", "Windows/UUS/{arch}/{lang}/wuapicore.dll.mui",
     "ProgramData/Microsoft/Windows/Start Menu"};
 const char* const kEmpty[] = {
     "Users/user/AppData/Local/Temp", "Users/user/AppData/Roaming", "Users/user/Desktop", "Users/user/Documents",
@@ -173,13 +173,15 @@ void choose_x86(Entry& root, const Node& image, const std::string& lang) {
     common_controls(root, image, lang, "x86", "Windows/SysWOW64");
 }
 
-Entry choose(const Node& image, const std::string& lang, bool edge) {
+Entry choose(const Node& image, const std::string& lang, bool edge, int arch) {
+    const std::string arch_str = (arch == 9) ? "amd64" : "arm64";
     Entry root;
     const Node* system = at(image, "Windows/System32");
     if (!system) fail("This edition is not a complete Windows.");
     files_by_type(root.path("Windows/System32"), *system);
     for (std::string part : kParts) {
         if (const size_t i = part.find("{lang}"); i != std::string::npos) part.replace(i, 6, lang);
+        if (const size_t i = part.find("{arch}"); i != std::string::npos) part.replace(i, 6, arch_str);
         if (const Node* n = at(image, part)) root.path(part).put(*n);
     }
     const char* const kEdge = "Program Files (x86)/Microsoft/Edge";
@@ -188,7 +190,7 @@ Entry choose(const Node& image, const std::string& lang, bool edge) {
         for (const char* what : {"NTUSER.DAT", "AppData/Roaming/Microsoft"})
             if (const Node* n = at(image, std::string("Users/Default/") + what)) root.path(std::string(user) + what).put(*n);
 
-    common_controls(root, image, lang, "arm64", "Windows/System32");
+    common_controls(root, image, lang, arch_str, "Windows/System32");
     choose_x86(root, image, lang);
     // WPF looks for the lists of fonts that make up its own here on every 64-bit Windows.
     if (const Node* wpf = at(image, "Windows/Microsoft.NET/FrameworkArm64/v4.0.30319/WPF"))
@@ -282,7 +284,7 @@ int thread_count() {
 const Wim::Edition& edition(const Wim& wim, const char* index) {
     for (auto& e : wim.editions())
         if (e.index == std::atoi(index)) {
-            if (e.architecture != 12) fail("This edition is not for ARM64. PocketNT needs Windows 11 for Arm.");
+            if (e.architecture != 12 && e.architecture != 9) fail("This edition is neither ARM64 (12) nor AMD64 (9).");
             return e;
         }
     fail("The image has no edition %s.", index);
@@ -293,7 +295,7 @@ void unpack(const Entry& root, const Wim& wim, const std::string& out, bool resu
 void install(const Wim& wim, const char* index, const std::string& out, bool edge) {
     const Wim::Edition& e = edition(wim, index);
     const std::unique_ptr<Node> image = wim.tree(e.index);
-    unpack(choose(*image, e.language.empty() ? "en-US" : e.language, edge), wim, out);
+    unpack(choose(*image, e.language.empty() ? "en-US" : e.language, edge, e.architecture), wim, out);
 }
 
 bool whole(const std::string& path, u64 size, const Sha1& hash) {

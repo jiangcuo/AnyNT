@@ -1,5 +1,8 @@
 #include "oldcpu.hpp"
 
+#if defined(__aarch64__)
+
+
 #include "vm.hpp"
 
 #include <asm/hwcap.h>
@@ -506,3 +509,21 @@ void leave_piece(ucontext_t* uc) {
 }
 
 }  // namespace pn
+
+#else
+namespace pn {
+bool old_cpu() { return false; }
+unsigned long processor_features() { return 0; }
+bool atomic_only_reads(u32) { return false; }
+bool run_atomic(ucontext_t*) { return false; }
+SplitLock::SplitLock() = default;
+SplitLock::~SplitLock() = default;
+bool run_unaligned_atomic(ucontext_t*) { return false; }
+bool no_atomics() { return false; }
+std::vector<u32> replace_atomics(u8*, u32, const std::vector<std::pair<u32, u32>>&,
+                                 const std::vector<u32>&, u32) { return {}; }
+void pieces_mapped(u64, u64) {}
+void pieces_unmapped(u64) {}
+void leave_piece(ucontext_t*) {}
+}  // namespace pn
+#endif

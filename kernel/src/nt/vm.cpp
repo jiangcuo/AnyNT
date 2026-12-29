@@ -284,7 +284,13 @@ NTSYS(NtQueryVirtualMemory) {
 NTSYS(NtFlushInstructionCache) {
     // Another process's addresses mean nothing here: Chromium patches its children before they run.
     u64 a = c.arg(1), n = c.arg(2);
-    if (is_self(c.arg(0)) && a && n && AddressSpace::get().readable(a, n)) __builtin___clear_cache(gp<char>(a), gp<char>(a + n));
+    if (is_self(c.arg(0)) && a && n && AddressSpace::get().readable(a, n)) {
+#if defined(POCKETNT_X64_GUEST)
+        vm_notify_invalidate(a, n);
+#else
+        __builtin___clear_cache(gp<char>(a), gp<char>(a + n));
+#endif
+    }
     return st::SUCCESS;
 }
 

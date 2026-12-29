@@ -1,10 +1,14 @@
 #include "hardware.hpp"
 
+#if defined(__aarch64__)
 #include <asm/hwcap.h>
-#include <fcntl.h>
 #include <sys/auxv.h>
+#endif
+#include <fcntl.h>
 #include <sys/statvfs.h>
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -42,9 +46,14 @@ std::string read_file(const char* path) {
 }
 
 std::string property(const char* name) {
+#if defined(__ANDROID__)
     char value[PROP_VALUE_MAX] = {};
     __system_property_get(name, value);
     return value;
+#else
+    (void)name;
+    return {};
+#endif
 }
 
 std::string first_property(std::initializer_list<const char*> names) {
@@ -169,9 +178,9 @@ CpuInfoText parse_cpuinfo() {
             if (have_cpu) out.by_cpu[cpu].revision = static_cast<u32>(std::strtoul(value.c_str(), nullptr, 0));
         } else if (key == "Hardware") {
             if (out.hardware.empty()) out.hardware = value;
-        } else if (key == "Model") {
+        } else if (key == "Model" || key == "Model Name" || key == "model name") {
             if (out.model.empty()) out.model = value;
-        } else if (key == "Processor") {
+        } else if (key == "Processor" || key == "CPU Family") {
             if (out.processor.empty()) out.processor = value;
         } else if (key == "Features") {
             if (out.features.empty()) out.features = value;
@@ -245,11 +254,16 @@ HostCpuInfo build_cpu() {
     out.variant = info.first.variant;
     out.revision = info.first.revision;
     out.features = info.feature_list;
+#if defined(POCKETNT_X64_GUEST)
+    out.vendor = "GenuineIntel";
+    out.identifier = "Intel64 Family 6 Model 158 Stepping 10";
+#else
     if (const char* vendor = implementer_name(out.implementer); vendor && *vendor) out.vendor = vendor;
     if (out.vendor.empty()) out.vendor = "ARM Limited";
     char ident[128];
     std::snprintf(ident, sizeof ident, "ARMv8 (64-bit) Family 8 Model %03X Revision %u", out.part & 0xFFF, out.revision & 0xF);
     out.identifier = ident;
+#endif
 
     out.soc_manufacturer = property("ro.soc.manufacturer");
     out.soc_model = first_property({"ro.hardware.chipname", "ro.product.chipname", "ro.soc.model"});
@@ -268,7 +282,11 @@ HostCpuInfo build_cpu() {
     }
     if (soc.empty()) soc = first_file({"/proc/device-tree/model", "/sys/firmware/devicetree/base/model", "/sys/devices/soc0/machine"});
     if (soc.empty()) soc = !info.hardware.empty() ? info.hardware : !info.model.empty() ? info.model : info.processor;
+#if defined(POCKETNT_X64_GUEST)
+    if (soc.empty()) soc = "x64 Processor";
+#else
     if (soc.empty()) soc = "ARMv8 Processor";
+#endif
     out.name = soc;
 
     // Max clocks, and the capacities the scheduler uses to tell big from little cores.
@@ -324,9 +342,13 @@ HostCpuInfo build_cpu() {
     }
 
     // Caches from sysfs, shared by their shared_cpu_list.
+#if defined(__aarch64__)
     u64 ctr = 0;
     __asm__("mrs %0, ctr_el0" : "=r"(ctr));
     const u32 default_line_i = 4u << (ctr & 15), default_line_d = 4u << ((ctr >> 16) & 15);
+#else
+    const u32 default_line_i = 64, default_line_d = 64;
+#endif
     std::set<std::tuple<u64, u8, u32>> seen;
     for (u32 i = 0; i < n; ++i) {
         for (u32 k = 0; k < 8; ++k) {
@@ -376,7 +398,13 @@ HostSystemInfo build_system() {
     };
     out.manufacturer = prop_or({"ro.product.manufacturer"}, {"/sys/class/dmi/id/sys_vendor"}, "PocketNT");
     out.model = prop_or({"ro.product.model"}, {"/sys/class/dmi/id/product_name", "/proc/device-tree/model",
-                                               "/sys/firmware/devicetree/base/model"}, "ARM64 system");
+                                               "/sys/firmware/devicetree/base/model"},
+#if defined(POCKETNT_X64_GUEST)
+                        "x64 system"
+#else
+                        "ARM64 system"
+#endif
+    );
     out.board_manufacturer = out.manufacturer;
     out.board_product = prop_or({"ro.product.board", "ro.board.platform"}, {"/sys/class/dmi/id/board_name"}, out.model.c_str());
     out.board_version = prop_or({"ro.product.device"}, {"/sys/class/dmi/id/board_version"}, "");

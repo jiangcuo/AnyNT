@@ -188,7 +188,7 @@ NTSYS(NtGdiGetTextCharsetInfo) {
 NTSYS(NtGdiGetCharSet) {
     auto f = font_of(c);
     u8 cs = f ? font_charsets(*f->file)[0] : 0;
-    if (c.arg(1)) *gp<u32>(c.arg(1)) = cs == 134 ? 936 : 1252;
+    if (c.arg(1) && AddressSpace::get().writable(c.arg(1), 4)) *gp<u32>(c.arg(1)) = cs == 134 ? 936 : 1252;
     return cs;
 }
 

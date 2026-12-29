@@ -35,11 +35,19 @@ constexpr const char16_t* kClasses[] = {
     u"SysTreeView32", u"ToolbarWindow32", u"msctls_hotkey32", u"msctls_progress32", u"msctls_statusbar32",
     u"msctls_trackbar32", u"msctls_updown32", u"tooltips_class32",
 };
+#if defined(POCKETNT_X64_GUEST)
+constexpr char16_t kVersion[] = u"6.0.28000.1643!";
+constexpr char16_t kDll[] = u"comctl32.dll";
+constexpr char16_t kIdentity[] =
+    u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"amd64\","
+    u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.28000.1643\"";
+#else
 constexpr char16_t kVersion[] = u"6.0.26100.4202!";
 constexpr char16_t kDll[] = u"comctl32.dll";
 constexpr char16_t kIdentity[] =
     u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"arm64\","
     u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.26100.4202\"";
+#endif
 
 struct Blob {
     std::vector<u8> b;

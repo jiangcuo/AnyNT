@@ -153,7 +153,13 @@ std::vector<u8> smbios_table() {
     {
         Builder::Strings s;
         u16 socket = s.add("SoC");
-        u16 vendor = s.add(cpu.vendor.empty() ? "ARM Limited" : cpu.vendor);
+        u16 vendor = s.add(cpu.vendor.empty() ?
+#if defined(POCKETNT_X64_GUEST)
+            "GenuineIntel"
+#else
+            "ARM Limited"
+#endif
+            : cpu.vendor);
         u16 version = s.add(clamp_text(cpu.name, 64));
         std::vector<u8> b(0x2C, 0);
         b[0] = static_cast<u8>(socket);
@@ -179,7 +185,11 @@ std::vector<u8> smbios_table() {
         if (cores > 1) characteristics |= 1 << 3;
         if (threads > cores) characteristics |= 1 << 4;
         put<u16>(b, 34, characteristics);
+#if defined(POCKETNT_X64_GUEST)
+        put<u16>(b, 36, 0x00C6);  // SMBIOS Processor Family 2: Intel Core
+#else
         put<u16>(b, 36, 0x101);  // SMBIOS Processor Family 2: ARMv8
+#endif
         put<u16>(b, 38, static_cast<u16>(std::min<u32>(0xFFFF, cores)));
         put<u16>(b, 40, static_cast<u16>(std::min<u32>(0xFFFF, cores)));
         put<u16>(b, 42, static_cast<u16>(std::min<u32>(0xFFFF, threads)));

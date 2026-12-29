@@ -8,14 +8,29 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 file(GLOB POCKETNT_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.S src/nt/*.cpp src/win32k/*.cpp)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch64|loong64")
+  list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/(trap\\.cpp|enter\\.S)$")
+  set(BOX64_EMBED_DIR "/root/pocketnt-la64/box64-embed" CACHE PATH "Box64 embedded CPU header dir")
+  set(BOX64_CPU_LIB "/root/pocketnt-la64/build/box64-embed/libbox64_cpu.a" CACHE FILEPATH "Box64 embedded CPU static library")
+else()
+  list(FILTER POCKETNT_SOURCES EXCLUDE REGEX ".*/trap_x64\\.cpp$")
+endif()
 add_executable(pocketnt ${POCKETNT_SOURCES})
 
-# x18 holds the Windows TEB while Windows code runs; the kernel must never use it.
-target_compile_options(pocketnt PRIVATE -ffixed-x18 -fno-sanitize=shadow-call-stack
-  -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
-# Static, so the only host code the seccomp filter lets through is this binary and the vDSO.
-# Far from where programs are: those that cannot be moved are for 0x400000, where static programs are too.
-target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base=0x1F00000000)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch64|loong64")
+  target_include_directories(pocketnt PRIVATE "${BOX64_EMBED_DIR}")
+  target_compile_options(pocketnt PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
+  target_link_options(pocketnt PRIVATE -Wl,-z,noexecstack)
+  target_link_libraries(pocketnt PRIVATE "${BOX64_CPU_LIB}" pthread dl m rt)
+else()
+  # x18 holds the Windows TEB while Windows code runs; the kernel must never use it.
+  target_compile_options(pocketnt PRIVATE -ffixed-x18 -fno-sanitize=shadow-call-stack
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
+  # Static, so the only host code the seccomp filter lets through is this binary and the vDSO.
+  # Far from where programs are: those that cannot be moved are for 0x400000, where static programs are too.
+  target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base=0x1F00000000)
+endif()
 
 # Makes the root filesystem from an image, in the app and on a computer.
 file(GLOB PNTSETUP_SOURCES CONFIGURE_DEPENDS ../setup/*.cpp)

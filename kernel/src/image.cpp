@@ -67,15 +67,22 @@ static bool full_pread(int fd, void* dst, size_t len, off_t off) {
 bool g_ec = false;
 u64 g_translator = 0, g_translator_end = 0;
 bool x64_allowed() {
+#if defined(POCKETNT_X64_GUEST)
+    return false;  // Native x64 guest (no ARM64EC translator)
+#else
     static const bool yes = [] {
         const char* v = std::getenv("POCKETNT_X64");  // 0: do without
         ResolvedPath rp;
         return !(v && *v == '0') && nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\xtajit64.dll", rp)) && rp.exists;
     }();
     return yes;
+#endif
 }
 bool g_wow = false, g_wow_up = false;
 bool x86_allowed() {
+#if defined(POCKETNT_X64_GUEST)
+    return false;
+#else
     static std::atomic<bool> yes{false};
     if (yes) return true;
     static const bool off = [] {
@@ -89,10 +96,15 @@ bool x86_allowed() {
         if (!nt_success(resolve_nt_path(f, rp)) || !rp.exists) return false;
     }
     return yes = true;
+#endif
 }
 bool ImageInfo::runs() const {
+#if defined(POCKETNT_X64_GUEST)
+    return il_only || machine == IMAGE_FILE_MACHINE_AMD64;
+#else
     if (g_wow && machine == IMAGE_FILE_MACHINE_I386) return true;
     return il_only || (g_ec ? machine == IMAGE_FILE_MACHINE_AMD64 : machine == IMAGE_FILE_MACHINE_ARM64);
+#endif
 }
 void ec_mark(u64 at, u64 size, bool native) {
     if (!g_ec || !process().peb) return;
@@ -275,6 +287,7 @@ NTSTATUS read_image_info(int fd, ImageInfo& out) {
     u32 config_rva = 0;
     NTSTATUS s = parse_headers(fd, hdr, n, out, config_rva);
     if (!nt_success(s)) return s;
+#if !defined(POCKETNT_X64_GUEST)
     if (out.machine == (g_ec ? IMAGE_FILE_MACHINE_ARM64 : IMAGE_FILE_MACHINE_AMD64)) {
         read_arm64x(fd, out, config_rva);
         if (!out.changes.empty()) {
@@ -283,6 +296,7 @@ NTSTATUS read_image_info(int fd, ImageInfo& out) {
             if (!nt_success(s)) return s;
         }
     }
+#endif
     struct stat sb;
     out.file_size = fstat(fd, &sb) == 0 ? static_cast<u32>(sb.st_size) : 0;
     return st::SUCCESS;
@@ -612,6 +626,9 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
             }
         });
         write_base(gp<u8>(at), img, at);
+#if defined(POCKETNT_X64_GUEST)
+        vm_notify_invalidate(at, align_up(img.size_of_image, kPage));
+#endif
         for (auto& sc : img.sections)
             if (runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
         b = at, n = img.size_of_headers;
@@ -728,7 +745,11 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
         return st::INVALID_IMAGE_FORMAT;
     }
     settle(gp<u8>(at), img, at);
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_invalidate(at, align_up(img.size_of_image, kPage));
+#else
     __builtin___clear_cache(gp<char>(at), gp<char>(at + align_up(img.size_of_image, kPage) + behind));
+#endif
     pieces_ready(at, img, behind);
     // Page protections: headers read-only, then each section.
     u64 hb = at, hs = align_up(img.size_of_headers, kPage);

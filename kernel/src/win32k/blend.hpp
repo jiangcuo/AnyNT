@@ -1,6 +1,8 @@
 // Rows of pixels with alpha on top of others: B8G8R8A8, colours multiplied by alpha.
 #pragma once
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
 
 #include "../nt.hpp"
 
@@ -18,6 +20,7 @@ inline void over_row(u32* d, const u32* s, i32 n, u32 solid = 0) {
         for (; x < n; ++x) d[x] = s[x] | solid;
         return;
     }
+#if defined(__aarch64__)
     for (; x + 4 <= n; x += 4) {
         uint32x4_t p = vld1q_u32(s + x), a = vshrq_n_u32(p, 24);
         if (vminvq_u32(a) == 255) {
@@ -34,6 +37,7 @@ inline void over_row(u32* d, const u32* s, i32 n, u32 solid = 0) {
         uint32x4_t r = vorrq_u32(vreinterpretq_u32_u16(vshrq_n_u16(rb, 8)), vandq_u32(vreinterpretq_u32_u16(ag), vdupq_n_u32(0xFF00FF00)));
         vst1q_u32(d + x, vaddq_u32(p, r));
     }
+#endif
     for (; x < n; ++x) d[x] = over_one(s[x], d[x]);
 }
 

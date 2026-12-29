@@ -1,3 +1,4 @@
+#if defined(__aarch64__)
 // A debugging aid: POCKETNT_HRTRACE=shell32.dll,comdlg32.dll logs every failing result those
 // modules test for.
 //
@@ -215,3 +216,52 @@ bool debug_breakpoint(ucontext_t* uc) {
 }
 
 }  // namespace pn
+
+#else
+#include "debug.hpp"
+
+#include <cstdio>
+#include <mutex>
+#include <vector>
+
+#include "vm.hpp"
+
+namespace pn {
+namespace {
+struct MappedModule {
+    u64 base;
+    u64 end;
+    std::string name;
+};
+std::mutex g_mod_mu;
+std::vector<MappedModule> g_modules;
+}  // namespace
+
+void debug_image_mapped(const std::string& path, u64 base) {
+    if (!base || !AddressSpace::get().readable(base, 0x100)) return;
+    u32 lfanew = *gp<u32>(base + 0x3C);
+    if (!AddressSpace::get().readable(base + lfanew, 0x60)) return;
+    u32 size = *gp<u32>(base + lfanew + 0x50);
+    std::string name = path.substr(path.find_last_of("\\/") + 1);
+    std::lock_guard lk(g_mod_mu);
+    std::erase_if(g_modules, [&](const MappedModule& m) { return m.base == base || (m.base >= base && m.base < base + size); });
+    g_modules.push_back({base, base + size, std::move(name)});
+}
+
+bool debug_breakpoint(ucontext_t*) { return false; }
+
+std::string debug_format_address(u64 addr) {
+    std::lock_guard lk(g_mod_mu);
+    for (const auto& m : g_modules) {
+        if (addr >= m.base && addr < m.end) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%s+0x%llx", m.name.c_str(), static_cast<unsigned long long>(addr - m.base));
+            return buf;
+        }
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(addr));
+    return buf;
+}
+}  // namespace pn
+#endif

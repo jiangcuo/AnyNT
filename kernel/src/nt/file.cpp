@@ -1532,7 +1532,11 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
         if (!nt_success(s)) return st::INVALID_IMAGE_FORMAT;
         // SEC_IMAGE_NO_EXECUTE: only for its resources, so it may be for any processor.
         if ((alloc_attrs & 0x11000000) != 0x11000000 && !sec->img.runs()) {
+#if defined(POCKETNT_X64_GUEST)
+            PN_INFO("[section] %s is not AMD64 (machine 0x%x)", narrow(f->nt_path).c_str(), sec->img.machine);
+#else
             PN_INFO("[section] %s is not ARM64 (machine 0x%x)", narrow(f->nt_path).c_str(), sec->img.machine);
+#endif
             return st::INVALID_IMAGE_FORMAT;
         }
         sec->size = sec->img.size_of_image;

@@ -13,6 +13,7 @@
 #include "log.hpp"
 #include "oldcpu.hpp"
 #include "oldlinux.hpp"
+#include "thread.hpp"
 
 namespace pn {
 
@@ -262,7 +263,13 @@ AddressSpace::Alloc* AddressSpace::placeholder_at(u64 base, u64 size) {
 
 // Whatever is there becomes one, without the address space ever being free.
 void AddressSpace::to_placeholder(u64 start, u64 size) {
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_unmap(start, size);
+#endif
     mmap(reinterpret_cast<void*>(start), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_protect(start, size, PROT_NONE);
+#endif
     regions_.erase(regions_.lower_bound(start), regions_.lower_bound(start + size));
     freed(start);
     regions_[start] = Region{start + size, start, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
@@ -340,6 +347,9 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
         if (!(type & MEM_RESERVE) || !there) return st::CONFLICTING_ADDRESSES;
         size = there->size;
         if (type & MEM_COMMIT && mprotect(reinterpret_cast<void*>(base), size, host_prot(prot)) != 0) return st::NO_MEMORY;
+#if defined(POCKETNT_X64_GUEST)
+        if (type & MEM_COMMIT) vm_notify_protect(base, size, host_prot(prot));
+#endif
         there->placeholder = false;
         bool commit = type & MEM_COMMIT;
         regions_[base] = Region{base + size, base, prot, commit ? MEM_COMMIT : MEM_RESERVE, commit ? prot : 0, MEM_PRIVATE};
@@ -384,6 +394,13 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
             if (mprotect(reinterpret_cast<void*>(start), len, host_prot(prot)) != 0) return st::NO_MEMORY;
             regions_[start].state = MEM_COMMIT;
             regions_[start].prot = prot;
+#if defined(POCKETNT_X64_GUEST)
+            vm_notify_protect(start, len, host_prot(prot));
+#endif
+        } else {
+#if defined(POCKETNT_X64_GUEST)
+            vm_notify_protect(start, len, PROT_NONE);
+#endif
         }
         base = start;
         size = len;
@@ -416,6 +433,9 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
         }
     }
     if (mprotect(reinterpret_cast<void*>(start), end - start, host_prot(prot)) != 0) return st::NO_MEMORY;
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_protect(start, end - start, host_prot(prot));
+#endif
     apply(start, end, MEM_COMMIT, prot);
     base = start;
     size = end - start;
@@ -444,6 +464,9 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
             size = 0;
             return free(base, size, MEM_RELEASE);
         }
+#if defined(POCKETNT_X64_GUEST)
+        vm_notify_unmap(ab, alloc.size);
+#endif
         munmap(reinterpret_cast<void*>(ab), alloc.size);
         size = alloc.size;
         regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + alloc.size));
@@ -457,8 +480,14 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
         u64 end = size ? align_up(base + size, kPage) : ab + alloc.size;
         if (end > ab + alloc.size) return st::UNABLE_TO_FREE_VM;
         void* p = reinterpret_cast<void*>(start);
+#if defined(POCKETNT_X64_GUEST)
+        vm_notify_invalidate(start, end - start);
+#endif
         madvise(p, end - start, MADV_DONTNEED);
         mprotect(p, end - start, PROT_NONE);
+#if defined(POCKETNT_X64_GUEST)
+        vm_notify_protect(start, end - start, PROT_NONE);
+#endif
         apply(start, end, MEM_RESERVE, 0);
         base = start;
         size = end - start;
@@ -530,6 +559,9 @@ NTSTATUS AddressSpace::protect(u64& base, u64& size, u32 prot, u32& old_prot) {
     if (mprotect(reinterpret_cast<void*>(start), end - start, host) != 0 &&
         !(errno == EACCES && host & PROT_EXEC && allocs_.at(ab).type == MEM_IMAGE && detach_from_file(start, end, host)))
         return st::INVALID_PAGE_PROTECTION;
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_protect(start, end - start, host);
+#endif
     apply(start, end, MEM_COMMIT, prot);
     base = start;
     size = end - start;
@@ -588,6 +620,9 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
     if (type & MEM_REPLACE_PLACEHOLDER) {
         type &= ~MEM_REPLACE_PLACEHOLDER;
         if (!placeholder_at(start, len)) return st::CONFLICTING_ADDRESSES;
+#if defined(POCKETNT_X64_GUEST)
+        vm_notify_unmap(start, len);
+#endif
         if (mmap(reinterpret_cast<void*>(start), len, host_prot(prot), flags | MAP_FIXED, fd, offset) == MAP_FAILED)
             return to_placeholder(start, len), st::NO_MEMORY;
     } else if (start) {
@@ -618,8 +653,14 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
     regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type, shared && fd >= 0};
     allocs_[start] = Alloc{len, type, std::move(section), offset, false, behind};
     if (behind) regions_[start + len] = Region{start + len + behind, start + len, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_protect(start, committed && committed < len ? committed : len, host_prot(prot));
+#endif
     if (committed && committed < len) {
         mprotect(reinterpret_cast<void*>(start + committed), len - committed, PROT_NONE);
+#if defined(POCKETNT_X64_GUEST)
+        vm_notify_protect(start + committed, len - committed, PROT_NONE);
+#endif
         apply(start + committed, start + len, MEM_RESERVE, 0);
     }
     base = start;
@@ -644,6 +685,9 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
     if (a == allocs_.end() || a->second.type == MEM_PRIVATE) return st::NOT_MAPPED_VIEW;
     if (a->second.behind) drop_behind(ab + a->second.size, a->second.behind);
     if (leave_placeholder) return to_placeholder(ab, a->second.size), st::SUCCESS;
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_unmap(ab, a->second.size);
+#endif
     munmap(reinterpret_cast<void*>(ab), a->second.size);
     regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + a->second.size));
     freed(ab);
@@ -744,6 +788,9 @@ bool AddressSpace::clear_guard(u64 addr) {
     if (it->second.end <= page || it->second.state != MEM_COMMIT || !(it->second.prot & PAGE_GUARD)) return false;
     u32 prot = it->second.prot & ~PAGE_GUARD;
     mprotect(reinterpret_cast<void*>(page), kPage, host_prot(prot));
+#if defined(POCKETNT_X64_GUEST)
+    vm_notify_protect(page, kPage, host_prot(prot));
+#endif
     apply(page, page + kPage, MEM_COMMIT, prot);
     return true;
 }

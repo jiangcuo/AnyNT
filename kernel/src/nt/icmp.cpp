@@ -3,6 +3,7 @@
 // iphlpapi sets a row in a table of the network store to send one, and a change notification of that
 // row brings the result: from the driver to the NSI service, by RPC, and from there to the program.
 #include <errno.h>
+#include <time.h>
 #include <linux/errqueue.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>

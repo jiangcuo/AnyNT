@@ -7,9 +7,11 @@
 #include "spawn.hpp"
 
 #include <filesystem>
+#if defined(__aarch64__)
 #include <asm/hwcap.h>
-#include <fcntl.h>
 #include <sys/auxv.h>
+#endif
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -131,19 +133,41 @@ static void setup_kusd() {
 
     u8* k = g_kusd_rw;
     *reinterpret_cast<u32*>(k + kusd::TickCountMultiplier) = 0x0FA00000;
+#if defined(POCKETNT_X64_GUEST)
+    *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = IMAGE_FILE_MACHINE_AMD64;
+    *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = IMAGE_FILE_MACHINE_AMD64;
+#else
     *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = 0xAA64;
     *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = 0xAA64;
+#endif
     const char16_t* root = u"C:\\Windows";
     std::memcpy(k + kusd::NtSystemRoot, root, 2 * std::char_traits<char16_t>::length(root));
     *reinterpret_cast<u32*>(k + kusd::NtBuildNumber) = g_config.build;
     *reinterpret_cast<u32*>(k + kusd::NtProductType) = 1;  // NtProductWinNt
     k[kusd::ProductTypeIsValid] = 1;
+#if defined(POCKETNT_X64_GUEST)
+    *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 9;  // PROCESSOR_ARCHITECTURE_AMD64
+#else
     *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 12;  // PROCESSOR_ARCHITECTURE_ARM64
+#endif
     *reinterpret_cast<u32*>(k + kusd::NtMajorVersion) = 10;
     *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
+    auto feature = [&](int f, bool on) { k[kusd::ProcessorFeatures + f] = on ? 1 : 0; };
+#if defined(POCKETNT_X64_GUEST)
+    // Standard x64 baseline PF_* flags matching Box64 default CPUID (SSE..SSE4.2, cmpxchg16b, rdtscp, fastfail, NX).
+    for (int f : {2, 3, 6, 8, 9, 10, 12, 13, 14, 23, 28, 36, 37, 38, 42}) feature(f, true);
+    // KUSER_SHARED_DATA.XState (offset 0x3D8): legacy x87 (bit 0) + SSE (bit 1) = 0x3, FXSAVE size 0x200.
+    *reinterpret_cast<u64*>(k + 0x3D8) = 0x3;    // EnabledFeatures
+    *reinterpret_cast<u64*>(k + 0x3E0) = 0x3;    // EnabledVolatileFeatures
+    *reinterpret_cast<u32*>(k + 0x3E8) = 0x200;  // Size
+    *reinterpret_cast<u32*>(k + 0x3EC) = 0;      // ControlFlags
+    *reinterpret_cast<u32*>(k + 0x3F0) = 0x0;    // Features[0].Offset (x87)
+    *reinterpret_cast<u32*>(k + 0x3F4) = 0xA0;   // Features[0].Size
+    *reinterpret_cast<u32*>(k + 0x3F8) = 0xA0;   // Features[1].Offset (SSE)
+    *reinterpret_cast<u32*>(k + 0x3FC) = 0x100;  // Features[1].Size
+#else
     // PF_* feature flags: those of every ARM64 processor, and those Linux says this one has. JavaScript engines
     // write FJCVTZS where flag 44 is set, and a processor before ARMv8.3 ends the program there.
-    auto feature = [&](int f, bool on) { k[kusd::ProcessorFeatures + f] = on ? 1 : 0; };
     for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) feature(f, true);
     const unsigned long has = processor_features();
     const unsigned long has2 = getauxval(AT_HWCAP2);
@@ -161,6 +185,7 @@ static void setup_kusd() {
     feature(67, (has & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP));
     feature(68, has2 & HWCAP2_BF16);
     feature(69, has2 & HWCAP2_EBF16);
+#endif
     *reinterpret_cast<u32*>(k + kusd::SuiteMask) = 0x110;  // single user terminal server
     *reinterpret_cast<u32*>(k + kusd::ActiveConsoleId) = 1;
     // Spin-wait backoff divides by this; Windows measures it at boot.
@@ -497,7 +522,11 @@ static std::vector<std::u16string> default_environment() {
         "OS=Windows_NT",
         "Path=",
         "PATHEXT=.COM;.EXE;.BAT;.CMD",
+#if defined(POCKETNT_X64_GUEST)
+        "PROCESSOR_ARCHITECTURE=AMD64",
+#else
         "PROCESSOR_ARCHITECTURE=ARM64",
+#endif
         "ProgramData=C:\\ProgramData",
         "ProgramFiles=C:\\Program Files",
         "ProgramFiles(x86)=C:\\Program Files (x86)",
@@ -873,13 +902,31 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
 
     Context ctx{};
     ctx.ContextFlags = CONTEXT_FULL;
-    ctx.Pc = g_ntdll.RtlUserThreadStart;
     debug_image_mapped(narrow(exe->nt_path), eb);
     debug_image_mapped("ntdll.dll", nb);
+#if defined(POCKETNT_X64_GUEST)
+    ctx.Rip = g_ntdll.RtlUserThreadStart;
+    ctx.Rcx = eb + exe->img.entry_rva;
+    ctx.Rdx = th->param;
+    ctx.Rsp = th->stack_base - 0x28;
+    ctx.EFlags = 0x202;
+    ctx.MxCsr = 0x1F80;
+    ctx.FltMxCsr = 0x1F80;
+    ctx.ControlWord = 0x027F;
+    ctx.MxCsr_Mask = 0xFFFF;
+    ctx.SegCs = 0x33;
+    ctx.SegDs = 0x2B;
+    ctx.SegEs = 0x2B;
+    ctx.SegFs = 0x53;
+    ctx.SegGs = 0x2B;
+    ctx.SegSs = 0x2B;
+#else
+    ctx.Pc = g_ntdll.RtlUserThreadStart;
     ctx.X[0] = eb + exe->img.entry_rva;
     ctx.X[1] = th->param;
     ctx.X[18] = th->teb;
     ctx.Sp = th->stack_base;
+#endif
     PN_INFO("[boot] %s at %llx, ntdll at %llx, PEB %llx, TEB %llx", narrow(image_dos).c_str(), (unsigned long long)eb,
             (unsigned long long)nb, (unsigned long long)p, (unsigned long long)th->teb);
     // A child tells its parent where things are, then waits for NtResumeThread.

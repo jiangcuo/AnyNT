@@ -1,5 +1,6 @@
 // GUI threads: what a thread gets on its first win32k call, and thread state queries.
 #include <mutex>
+#include <utility>
 
 #include "../log.hpp"
 #include "../syscall.hpp"

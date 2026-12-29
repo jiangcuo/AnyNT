@@ -30,6 +30,7 @@
 #include "internal.hpp"
 #include "win32k.hpp"
 #include "window.hpp"
+#include <utility>
 
 namespace pn::win32k {
 
