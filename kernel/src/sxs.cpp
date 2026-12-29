@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 
 #include "boot.hpp"
 #include "fs.hpp"
@@ -27,6 +28,8 @@
 namespace pn {
 
 namespace {
+
+using Guid = std::array<u32, 4>;
 
 constexpr const char16_t* kClasses[] = {
     u"Button", u"ComboBox", u"ComboBoxEx32", u"ComboLBox", u"Edit", u"ListBox", u"NativeFontCtl",
@@ -71,6 +74,95 @@ u32 hash_x65599(const std::u16string& s) {
     return h;
 }
 
+bool parse_guid(const std::string& s, Guid& out) {
+    unsigned a, b, c, d[8];
+    if (std::sscanf(s.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}",
+                    &a, &b, &c, d, d + 1, d + 2, d + 3, d + 4, d + 5, d + 6, d + 7) != 11 ||
+        b >= 0x10000 || c >= 0x10000)
+        return false;
+    out = {
+        a,
+        b | (c << 16),
+        d[0] | (d[1] << 8) | (d[2] << 16) | (d[3] << 24),
+        d[4] | (d[5] << 8) | (d[6] << 16) | (d[7] << 24),
+    };
+    return true;
+}
+
+std::string read_text_file(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "re");
+    if (!f) return {};
+    std::string out;
+    if (std::fseek(f, 0, SEEK_END) == 0) {
+        long sz = std::ftell(f);
+        if (sz > 0 && sz <= (16 << 20)) {
+            std::fseek(f, 0, SEEK_SET);
+            out.resize(static_cast<size_t>(sz));
+            out.resize(std::fread(out.data(), 1, out.size(), f));
+        }
+    }
+    std::fclose(f);
+    return out;
+}
+
+std::string strip_xml_comments(const std::string& xml) {
+    if (xml.find("<!--") == std::string::npos) return xml;
+    std::string out;
+    out.reserve(xml.size());
+    size_t pos = 0;
+    while (pos < xml.size()) {
+        size_t c = xml.find("<!--", pos);
+        if (c == std::string::npos) {
+            out.append(xml, pos, std::string::npos);
+            break;
+        }
+        out.append(xml, pos, c - pos);
+        size_t end = xml.find("-->", c + 4);
+        if (end == std::string::npos) break;
+        pos = end + 3;
+    }
+    return out;
+}
+
+// Extract the value of `attribute` from a tag's attribute substring (the text between tag name and `>`).
+bool tag_attr(const std::string& tag, const std::string& attribute, std::string& value) {
+    for (size_t p = 0; (p = tag.find(attribute, p)) != std::string::npos; p += attribute.size()) {
+        if (p == 0 || !std::isspace(static_cast<u8>(tag[p - 1]))) continue;
+        size_t q = tag.find_first_not_of(" \t\r\n", p + attribute.size());
+        if (q == std::string::npos || tag[q] != '=') continue;
+        q = tag.find_first_not_of(" \t\r\n", q + 1);
+        if (q == std::string::npos || (tag[q] != '"' && tag[q] != '\'')) continue;
+        size_t close = tag.find(tag[q], q + 1);
+        if (close == std::string::npos) return false;
+        value = tag.substr(q + 1, close - q - 1);
+        return true;
+    }
+    return false;
+}
+
+// Iterate every opening/self-closing element `<name ...>` (optionally namespace-prefixed `<ns:name ...>`).
+template <class Fn>
+void for_each_tag(const std::string& xml, const std::string& name, Fn&& fn) {
+    for (size_t at = 0; (at = xml.find(name, at)) != std::string::npos;) {
+        const char before = at ? xml[at - 1] : 0;
+        const size_t after_pos = at + name.size();
+        const char after = after_pos < xml.size() ? xml[after_pos] : 0;
+        size_t end = xml.find('>', after_pos);
+        if (end == std::string::npos) break;
+        at = end + 1;
+        if (before != '<' && before != ':') continue;
+        if (after != '>' && after != '/' && !std::isspace(static_cast<u8>(after))) continue;
+        bool self_closing = false;
+        size_t trim = end;
+        while (trim > after_pos && std::isspace(static_cast<u8>(xml[trim - 1]))) --trim;
+        if (trim > after_pos && xml[trim - 1] == '/') {
+            self_closing = true;
+            --trim;
+        }
+        fn(xml.substr(after_pos, trim - after_pos), end + 1, self_closing);
+    }
+}
+
 // The program's manifest: its resource of the type 24 and the name 1.
 std::string manifest_of(u64 base) {
     const u8* image = gp<u8>(base);
@@ -102,21 +194,10 @@ std::string manifest_of(u64 base) {
 // in manifests that mt.exe merged: <ms_compatibility:supportedOS ...> is the same to Windows.
 std::vector<std::string> attributes(const std::string& xml, const std::string& name, const std::string& attribute) {
     std::vector<std::string> out;
-    for (size_t at = 0; (at = xml.find(name, at)) != std::string::npos;) {
-        const char before = at ? xml[at - 1] : 0;
-        size_t end = xml.find('>', at += name.size());
-        if (end == std::string::npos) break;
-        std::string tag = xml.substr(at, end - at);
-        if ((before != '<' && before != ':') || tag.empty() || !std::isspace(static_cast<u8>(tag[0]))) continue;
-        for (size_t p = 0; (p = tag.find(attribute, p + 1)) != std::string::npos;) {
-            size_t q = tag.find_first_not_of(" \t\r\n", p + attribute.size());
-            if (!std::isspace(static_cast<u8>(tag[p - 1])) || q == std::string::npos || tag[q] != '=') continue;
-            q = tag.find_first_of("\"'", q);
-            size_t close = q == std::string::npos ? q : tag.find(tag[q], q + 1);
-            if (close != std::string::npos) out.push_back(tag.substr(q + 1, close - q - 1));
-            break;
-        }
-    }
+    for_each_tag(xml, name, [&](const std::string& tag, size_t, bool) {
+        std::string v;
+        if (tag_attr(tag, attribute, v)) out.push_back(std::move(v));
+    });
     return out;
 }
 
@@ -124,28 +205,209 @@ struct Private {
     std::u16string dll, directory;  // the latter ends with a backslash
 };
 
-// The DLLs of the private assemblies the program's manifest names.
-std::vector<Private> private_dlls(const std::u16string& program, u64 base) {
-    std::vector<Private> out;
-    std::u16string dir = program.substr(0, program.rfind(u'\\') + 1);
-    std::string xml = manifest_of(base);
-    size_t dep = xml.find("<dependency");
-    if (dep == std::string::npos) return out;
-    for (const std::string& name : attributes(xml.substr(dep), "assemblyIdentity", "name")) {
-        if (name.starts_with("Microsoft.Windows.")) continue;
-        for (const std::u16string& in : {dir, dir + widen(name) + u"\\"}) {
-            ResolvedPath rp;
-            if (!nt_success(resolve_nt_path(in + widen(name) + u".manifest", rp))) continue;
-            FILE* f = std::fopen(rp.host.c_str(), "re");
-            if (!f) continue;
-            std::string text(1 << 16, 0);
-            text.resize(std::fread(text.data(), 1, text.size(), f));
-            std::fclose(f);
-            std::u16string dos = in.compare(0, 4, u"\\??\\") == 0 ? in.substr(4) : in;
-            for (const std::string& dll : attributes(text, "file", "name")) out.push_back({widen(dll), dos});
-            PN_INFO("[sxs] assembly %s in %s", name.c_str(), narrow(dos).c_str());
-            break;
+struct ComServer {
+    Guid clsid{};
+    Guid tlbid{};
+    u32 threading_model = 3;  // 1=Apartment, 2=Free, 3=Single, 4=Both, 5=Neutral
+    std::u16string module;
+    std::u16string progid;
+};
+
+struct ComInterface {
+    Guid iid{};
+    Guid ps_clsid{};
+    Guid tlbid{};
+    Guid base_iid{};
+    u32 flags = 0;  // 1=NumMethodsValid, 2=BaseInterfaceValid
+    u32 num_methods = 0;
+    std::u16string name;
+};
+
+struct ComTypelib {
+    Guid tlbid{};
+    std::u16string module;
+    std::u16string helpdir;
+    u16 resource_id = 0;
+    u16 lib_flags = 0;
+    u16 major = 0;
+    u16 minor = 0;
+};
+
+struct ComProgId {
+    std::u16string progid;
+    Guid clsid{};
+};
+
+struct ManifestData {
+    std::vector<Private> dlls;
+    std::vector<ComServer> com_servers;
+    std::vector<ComInterface> com_interfaces;
+    std::vector<ComTypelib> com_typelibs;
+    std::vector<ComProgId> com_progids;
+    std::set<u32> seen_dll_hashes;
+    std::set<Guid> seen_clsids;
+    std::set<Guid> seen_iids;
+    std::set<Guid> seen_tlbids;
+    std::set<u32> seen_progid_hashes;
+};
+
+u32 parse_threading_model(const std::string& s) {
+    if (s == "Apartment" || s == "apartment") return 1;
+    if (s == "Free" || s == "free") return 2;
+    if (s == "Both" || s == "both") return 4;
+    if (s == "Neutral" || s == "neutral") return 5;
+    return 3;  // Single / default
+}
+
+void parse_manifest_tree(const std::string& raw_xml, const std::u16string& cur_dir, const std::u16string& exe_dir,
+                         std::set<std::string>& visited, ManifestData& out) {
+    const std::string xml = strip_xml_comments(raw_xml);
+    const std::u16string dos_dir = cur_dir.compare(0, 4, u"\\??\\") == 0 ? cur_dir.substr(4) : cur_dir;
+
+    auto add_iface = [&](const std::string& tag, bool allow_self_ps) {
+        std::string s_iid, s_ps, s_num, s_tlb, s_base, s_name;
+        if (!tag_attr(tag, "iid", s_iid)) return;
+        ComInterface ci;
+        if (!parse_guid(s_iid, ci.iid)) return;
+        if (tag_attr(tag, "proxyStubClsid32", s_ps)) {
+            if (!parse_guid(s_ps, ci.ps_clsid)) return;
+        } else if (allow_self_ps) {
+            ci.ps_clsid = ci.iid;
+        } else {
+            return;
         }
+        if (!out.seen_iids.insert(ci.iid).second) return;
+        if (tag_attr(tag, "numMethods", s_num) && !s_num.empty()) {
+            ci.num_methods = static_cast<u32>(std::strtoul(s_num.c_str(), nullptr, 10));
+            ci.flags |= 1;
+        }
+        if (tag_attr(tag, "tlbid", s_tlb)) parse_guid(s_tlb, ci.tlbid);
+        if (tag_attr(tag, "baseInterface", s_base) && parse_guid(s_base, ci.base_iid)) ci.flags |= 2;
+        if (tag_attr(tag, "name", s_name)) ci.name = widen(s_name);
+        out.com_interfaces.push_back(std::move(ci));
+    };
+
+    // 1. Parse <file name="..."> and nested <comClass>, <typelib>, <comInterfaceProxyStub>.
+    for_each_tag(xml, "file", [&](const std::string& tag, size_t body_start, bool self_closing) {
+        std::string file_name;
+        if (!tag_attr(tag, "name", file_name) || file_name.empty()) return;
+        std::u16string wfile = widen(file_name);
+        std::u16string file_dir = dos_dir;
+        std::u16string base_name = wfile;
+        size_t slash = wfile.rfind(u'\\');
+        if (slash != std::u16string::npos) {
+            file_dir += wfile.substr(0, slash + 1);
+            base_name = wfile.substr(slash + 1);
+        }
+        if (!base_name.empty() && out.seen_dll_hashes.insert(hash_x65599(base_name)).second)
+            out.dlls.push_back({base_name, file_dir});
+
+        if (self_closing) return;
+        size_t body_end = xml.find("</file>", body_start);
+        if (body_end == std::string::npos) {
+            size_t close = xml.find(":file>", body_start);
+            if (close != std::string::npos && close >= 2) {
+                size_t lt = xml.rfind("</", close);
+                if (lt != std::string::npos && lt >= body_start) body_end = lt;
+            }
+        }
+        if (body_end == std::string::npos) return;
+        const std::string body = xml.substr(body_start, body_end - body_start);
+
+        for_each_tag(body, "comClass", [&](const std::string& ctag, size_t, bool) {
+            std::string s_clsid, s_tm, s_tlb, s_progid;
+            if (!tag_attr(ctag, "clsid", s_clsid)) return;
+            ComServer cs;
+            if (!parse_guid(s_clsid, cs.clsid)) return;
+            if (!out.seen_clsids.insert(cs.clsid).second) return;
+            if (tag_attr(ctag, "threadingModel", s_tm)) cs.threading_model = parse_threading_model(s_tm);
+            if (tag_attr(ctag, "tlbid", s_tlb)) parse_guid(s_tlb, cs.tlbid);
+            if (tag_attr(ctag, "progid", s_progid) && !s_progid.empty()) {
+                cs.progid = widen(s_progid);
+                if (out.seen_progid_hashes.insert(hash_x65599(cs.progid)).second)
+                    out.com_progids.push_back({cs.progid, cs.clsid});
+            }
+            cs.module = base_name;
+            out.com_servers.push_back(std::move(cs));
+        });
+
+        for_each_tag(body, "typelib", [&](const std::string& ttag, size_t, bool) {
+            std::string s_tlb, s_ver, s_help, s_res;
+            if (!tag_attr(ttag, "tlbid", s_tlb)) return;
+            ComTypelib tl;
+            if (!parse_guid(s_tlb, tl.tlbid)) return;
+            if (!out.seen_tlbids.insert(tl.tlbid).second) return;
+            if (tag_attr(ttag, "version", s_ver)) {
+                unsigned maj = 0, min = 0;
+                if (std::sscanf(s_ver.c_str(), "%x.%x", &maj, &min) >= 1) {
+                    tl.major = static_cast<u16>(maj);
+                    tl.minor = static_cast<u16>(min);
+                }
+            }
+            if (tag_attr(ttag, "helpdir", s_help) && !s_help.empty()) tl.helpdir = widen(s_help);
+            if (tag_attr(ttag, "resourceid", s_res) && !s_res.empty())
+                tl.resource_id = static_cast<u16>(std::strtoul(s_res.c_str(), nullptr, 0));
+            tl.module = base_name;
+            out.com_typelibs.push_back(std::move(tl));
+        });
+
+        for_each_tag(body, "comInterfaceProxyStub", [&](const std::string& itag, size_t, bool) {
+            add_iface(itag, true);
+        });
+    });
+
+    // 2. Parse assembly-level <comInterfaceExternalProxyStub .../>.
+    for_each_tag(xml, "comInterfaceExternalProxyStub", [&](const std::string& itag, size_t, bool) {
+        add_iface(itag, false);
+    });
+
+    // 3. Recursively follow private <dependentAssembly><assemblyIdentity name="..."/> dependencies.
+    size_t dep_pos = 0;
+    while ((dep_pos = xml.find("<dependentAssembly", dep_pos)) != std::string::npos) {
+        size_t dep_end = xml.find("</dependentAssembly>", dep_pos);
+        if (dep_end == std::string::npos) break;
+        const std::string dep_block = xml.substr(dep_pos, dep_end - dep_pos);
+        dep_pos = dep_end + 20;
+        for (const std::string& name : attributes(dep_block, "assemblyIdentity", "name")) {
+            if (name.empty() || name.starts_with("Microsoft.Windows.")) continue;
+            std::u16string wname = widen(name);
+            const std::array<std::u16string, 4> candidates = {
+                cur_dir + wname + u".manifest",
+                cur_dir + wname + u"\\" + wname + u".manifest",
+                exe_dir + wname + u".manifest",
+                exe_dir + wname + u"\\" + wname + u".manifest",
+            };
+            for (const std::u16string& cand : candidates) {
+                ResolvedPath rp;
+                if (!nt_success(resolve_nt_path(cand, rp))) continue;
+                if (!visited.insert(rp.host).second) break;
+                std::string text = read_text_file(rp.host);
+                if (text.empty()) break;
+                std::u16string next_dir = cand.substr(0, cand.rfind(u'\\') + 1);
+                PN_TRACE("[sxs] assembly %s in %s (%zu bytes)", name.c_str(), narrow(next_dir).c_str(), text.size());
+                parse_manifest_tree(text, next_dir, exe_dir, visited, out);
+                break;
+            }
+        }
+    }
+}
+
+// Parse the program's manifest and all private dependent manifests transitively.
+ManifestData collect_private_manifests(const std::u16string& program, u64 base) {
+    ManifestData out;
+    std::u16string exe_dir = program.substr(0, program.rfind(u'\\') + 1);
+    std::string xml = manifest_of(base);
+    if (xml.empty()) {
+        ResolvedPath rp;
+        if (nt_success(resolve_nt_path(program + u".manifest", rp))) xml = read_text_file(rp.host);
+    }
+    if (xml.empty()) return out;
+    std::set<std::string> visited;
+    parse_manifest_tree(xml, exe_dir, exe_dir, visited, out);
+    if (!out.com_servers.empty() || !out.com_interfaces.empty() || !out.com_typelibs.empty()) {
+        PN_INFO("[sxs] %s: %zu private DLLs, %zu COM servers, %zu COM interfaces, %zu typelibs, %zu progids",
+                narrow(program).c_str(), out.dlls.size(), out.com_servers.size(), out.com_interfaces.size(),
+                out.com_typelibs.size(), out.com_progids.size());
     }
     return out;
 }
@@ -171,11 +433,8 @@ void add_shared_dlls(std::vector<Private>& out, u64 base) {
     while (dirent* e = readdir(dir)) {
         std::string name = e->d_name;
         if (!name.starts_with(processor) || !name.ends_with(".manifest") || name.starts_with(processor + "microsoft.windows.")) continue;
-        FILE* f = std::fopen((rp.host + "/" + name).c_str(), "re");
-        if (!f) continue;
-        std::string text(1 << 16, 0);
-        text.resize(std::fread(text.data(), 1, text.size(), f));
-        std::fclose(f);
+        std::string text = read_text_file(rp.host + "/" + name);
+        if (text.empty()) continue;
         name.resize(name.size() - 9);
         // processor_name_token_version_language
         const size_t language = name.rfind('_'), version = language ? name.rfind('_', language - 1) : std::string::npos;
@@ -226,19 +485,15 @@ std::vector<Setting> settings(u64 base) {
 // The versions of Windows a program's manifest says it knows, as GUIDs, and the build it was tested up to. A program
 // may ask for them (QueryActCtxW).
 struct Known {
-    std::vector<std::array<u32, 4>> systems;
+    std::vector<Guid> systems;
     u64 tested = 0;
 };
 Known known_systems(u64 base) {
     Known out;
     const std::string xml = manifest_of(base);
-    auto fits = [](u32 v, int bits) { return v < (1u << bits); };
     for (const std::string& id : attributes(xml, "supportedOS", "Id")) {
-        unsigned a, b, c, d[8];
-        if (std::sscanf(id.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &a, &b, &c, d, d + 1, d + 2, d + 3, d + 4, d + 5, d + 6, d + 7) != 11 ||
-            !fits(b, 16) || !fits(c, 16))
-            continue;
-        out.systems.push_back({a, b | c << 16, d[0] | d[1] << 8 | d[2] << 16 | d[3] << 24, d[4] | d[5] << 8 | d[6] << 16 | d[7] << 24});
+        Guid g;
+        if (parse_guid(id, g)) out.systems.push_back(g);
     }
     for (const std::string& v : attributes(xml, "maxversiontested", "Id")) {
         unsigned n[4] = {};
@@ -248,16 +503,53 @@ Known known_systems(u64 base) {
     return out;
 }
 
+struct GuidEntry {
+    Guid guid{};
+    u32 data_off = 0;  // absolute offset in Blob
+    u32 data_len = 0;
+    u32 roster_idx = 1;
+};
+
+// Emit ACTIVATION_CONTEXT_GUID_SECTION_HEADER ('dHsG') + element list + O(1) hash table.
+// Caller reserves `sec` (0x28 bytes) and payload records first, then calls finalize_guid_section.
+void finalize_guid_section(Blob& o, u32 sec, const std::vector<GuidEntry>& items) {
+    const u32 n = static_cast<u32>(items.size());
+    const u32 list = o.reserve(n * 0x1C);
+    const u32 nbuckets = n > 64 ? 257u : 31u;
+    std::vector<std::vector<u32>> buckets(nbuckets);
+    for (u32 i = 0; i < n; ++i) {
+        const u32 ent = list + i * 0x1C;
+        const auto& g = items[i].guid;
+        o.put(ent, {g[0], g[1], g[2], g[3], items[i].data_off - sec, items[i].data_len, items[i].roster_idx});
+        buckets[g[0] % nbuckets].push_back(ent - sec);
+    }
+    const u32 hash_tbl = o.reserve(8);
+    const u32 bucket_arr = o.reserve(nbuckets * 8);
+    o.put(hash_tbl, {nbuckets, bucket_arr - sec});
+    for (u32 b = 0; b < nbuckets; ++b) {
+        const auto& chain = buckets[b];
+        if (chain.empty()) continue;
+        const u32 chain_off = o.reserve(static_cast<u32>(chain.size() * 4));
+        std::memcpy(&o.b[chain_off], chain.data(), chain.size() * 4);
+        o.put(bucket_arr + b * 8, {static_cast<u32>(chain.size()), chain_off - sec});
+    }
+    // Magic='dHsG', HeaderSize=0x28, FormatVersion=1, DataFormatVersion=1, Flags=0,
+    // ElementCount, ElementListOffset, SearchStructureOffset, UserDataOffset=0, UserDataSize=0
+    o.put(sec, {0x64487347, 0x28, 1, 1, 0, n, list - sec, hash_tbl - sec, 0, 0});
+}
+
 }  // namespace
 
 std::vector<u8> default_activation_context(const std::u16string& program, u64 base) {
     Blob o;
-    std::vector<Private> dlls = private_dlls(program, base);
-    add_shared_dlls(dlls, base);
-    std::sort(dlls.begin(), dlls.end(), [](auto& a, auto& b) { return hash_x65599(a.dll) < hash_x65599(b.dll); });
-    u32 head = o.reserve(0x20), toc = o.reserve(0x10), entries = o.reserve(5 * 0x10);
+    ManifestData md = collect_private_manifests(program, base);
+    add_shared_dlls(md.dlls, base);
+    std::sort(md.dlls.begin(), md.dlls.end(), [](auto& a, auto& b) { return hash_x65599(a.dll) < hash_x65599(b.dll); });
+
+    u32 head = o.reserve(0x20);
     // The assembly roster: entry 0 is unused, 1 is the program, 2 the common controls.
     u32 roster = o.reserve(0x14), assemblies = o.reserve(3 * 0x18);
+    std::vector<std::array<u32, 4>> toc_entries;
 
     // Section 1: what is known of each assembly.
     u32 info = o.reserve(0x2C), info_list = o.reserve(2 * 0x18);
@@ -270,7 +562,21 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
         o.put(assemblies + (i + 1) * 0x18, {i ? 0u : 2u, hash_x65599(id), name, bytes, d, 0x78});
     }
     o.put(info, {0x64487353, 0x2C, 1, 1, 1, 2, info_list - info, 1, 0, 0, 0});
-    u32 info_end = static_cast<u32>(o.b.size());
+    toc_entries.push_back({1, info, static_cast<u32>(o.b.size()) - info, 1});
+
+    // Section 2: where DLLs are.
+    u32 count = static_cast<u32>(md.dlls.size());
+    u32 redirect = o.reserve(0x2C), where = o.reserve(count * 0x18);
+    for (u32 i = 0; i < count; ++i) {
+        u32 key = o.str(md.dlls[i].dll), path = o.str(md.dlls[i].directory);
+        u32 bytes = static_cast<u32>(md.dlls[i].directory.size() * 2);
+        u32 d = o.reserve(0x14), segment = o.reserve(8);
+        o.put(segment, {bytes, path - redirect});
+        o.put(d, {0x14, 0 /*the whole path but the name*/, bytes, 1, segment - redirect});
+        o.put(where + i * 0x18, {hash_x65599(md.dlls[i].dll), key - redirect, static_cast<u32>(md.dlls[i].dll.size() * 2), d - redirect, 0x14, 1});
+    }
+    o.put(redirect, {0x64487353, 0x2C, 1, 1, 3, count, where - redirect, 1, 0, 0, 0});
+    toc_entries.push_back({2, redirect, static_cast<u32>(o.b.size()) - redirect, 1});
 
     // Section 3: window classes, sorted by hash.
     std::vector<std::u16string> names(std::begin(kClasses), std::end(kClasses));
@@ -288,23 +594,105 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
     }
     // Case-insensitive, entries in hash order, x65599 hashes.
     o.put(sec, {0x64487353, 0x2C, 1, 1, 3, n, list - sec, 1, 0, 0, 0});
+    toc_entries.push_back({3, sec, static_cast<u32>(o.b.size()) - sec, 1});
 
-    u32 classes_end = static_cast<u32>(o.b.size());
-
-    // Section 2: where DLLs are.
-    u32 count = static_cast<u32>(dlls.size());
-    u32 redirect = o.reserve(0x2C), where = o.reserve(count * 0x18);
-    for (u32 i = 0; i < count; ++i) {
-        u32 key = o.str(dlls[i].dll), path = o.str(dlls[i].directory);
-        u32 bytes = static_cast<u32>(dlls[i].directory.size() * 2);
-        u32 d = o.reserve(0x14), segment = o.reserve(8);
-        o.put(segment, {bytes, path - redirect});
-        o.put(d, {0x14, 0 /*the whole path but the name*/, bytes, 1, segment - redirect});
-        o.put(where + i * 0x18, {hash_x65599(dlls[i].dll), key - redirect, static_cast<u32>(dlls[i].dll.size() * 2), d - redirect, 0x14, 1});
+    // Section 4: COM server redirection (GUID section).
+    if (!md.com_servers.empty()) {
+        u32 sec4 = o.reserve(0x28);
+        std::map<std::u16string, u32> mod_offs;
+        std::vector<GuidEntry> items;
+        items.reserve(md.com_servers.size());
+        for (const ComServer& cs : md.com_servers) {
+            auto [it, inserted] = mod_offs.try_emplace(cs.module, 0);
+            if (inserted) it->second = o.str(cs.module);
+            u32 d = o.reserve(0x78);
+            u32 prog_off = cs.progid.empty() ? 0 : o.str(cs.progid);
+            u32 prog_len = static_cast<u32>(cs.progid.size() * 2);
+            u32 data_len = prog_off ? static_cast<u32>(o.b.size()) - d : 0x78u;
+            o.put(d, {
+                0x78, 0, cs.threading_model,
+                cs.clsid[0], cs.clsid[1], cs.clsid[2], cs.clsid[3],
+                cs.clsid[0], cs.clsid[1], cs.clsid[2], cs.clsid[3],
+                cs.clsid[0], cs.clsid[1], cs.clsid[2], cs.clsid[3],
+                cs.tlbid[0], cs.tlbid[1], cs.tlbid[2], cs.tlbid[3],
+                static_cast<u32>(cs.module.size() * 2), it->second - sec4,
+                prog_len, prog_off ? prog_off - d : 0u,
+                0, 0, 0, 0, 0, 0, 0,
+            });
+            items.push_back({cs.clsid, d, data_len, 1});
+        }
+        finalize_guid_section(o, sec4, items);
+        toc_entries.push_back({4, sec4, static_cast<u32>(o.b.size()) - sec4, 2});
     }
-    o.put(redirect, {0x64487353, 0x2C, 1, 1, 3, count, where - redirect, 1, 0, 0, 0});
 
-    u32 redirect_end = static_cast<u32>(o.b.size());
+    // Section 5: COM interface proxy/stub redirection (GUID section).
+    if (!md.com_interfaces.empty()) {
+        u32 sec5 = o.reserve(0x28);
+        std::vector<GuidEntry> items;
+        items.reserve(md.com_interfaces.size());
+        for (const ComInterface& ci : md.com_interfaces) {
+            u32 d = o.reserve(0x44);
+            u32 name_off = ci.name.empty() ? 0 : o.str(ci.name);
+            u32 name_len = static_cast<u32>(ci.name.size() * 2);
+            u32 data_len = name_off ? static_cast<u32>(o.b.size()) - d : 0x44u;
+            o.put(d, {
+                0x44, ci.flags,
+                ci.ps_clsid[0], ci.ps_clsid[1], ci.ps_clsid[2], ci.ps_clsid[3],
+                ci.num_methods,
+                ci.tlbid[0], ci.tlbid[1], ci.tlbid[2], ci.tlbid[3],
+                ci.base_iid[0], ci.base_iid[1], ci.base_iid[2], ci.base_iid[3],
+                name_len, name_off ? name_off - d : 0u,
+            });
+            items.push_back({ci.iid, d, data_len, 1});
+        }
+        finalize_guid_section(o, sec5, items);
+        toc_entries.push_back({5, sec5, static_cast<u32>(o.b.size()) - sec5, 2});
+    }
+
+    // Section 6: COM type library redirection (GUID section).
+    if (!md.com_typelibs.empty()) {
+        u32 sec6 = o.reserve(0x28);
+        std::map<std::u16string, u32> mod_offs;
+        std::vector<GuidEntry> items;
+        items.reserve(md.com_typelibs.size());
+        for (const ComTypelib& tl : md.com_typelibs) {
+            auto [it, inserted] = mod_offs.try_emplace(tl.module, 0);
+            if (inserted) it->second = o.str(tl.module);
+            u32 d = o.reserve(0x20);
+            u32 help_off = tl.helpdir.empty() ? 0 : o.str(tl.helpdir);
+            u32 help_len = static_cast<u32>(tl.helpdir.size() * 2);
+            u32 data_len = help_off ? static_cast<u32>(o.b.size()) - d : 0x20u;
+            o.put(d, {
+                0x20, 0,
+                static_cast<u32>(tl.module.size() * 2), it->second - sec6,
+                static_cast<u32>(tl.resource_id) | (static_cast<u32>(tl.lib_flags) << 16),
+                help_len, help_off ? help_off - d : 0u,
+                static_cast<u32>(tl.major) | (static_cast<u32>(tl.minor) << 16),
+            });
+            items.push_back({tl.tlbid, d, data_len, 1});
+        }
+        finalize_guid_section(o, sec6, items);
+        toc_entries.push_back({6, sec6, static_cast<u32>(o.b.size()) - sec6, 2});
+    }
+
+    // Section 7: COM ProgID redirection (String section).
+    if (!md.com_progids.empty()) {
+        std::sort(md.com_progids.begin(), md.com_progids.end(),
+                  [](auto& a, auto& b) { return hash_x65599(a.progid) < hash_x65599(b.progid); });
+        u32 pcnt = static_cast<u32>(md.com_progids.size());
+        u32 sec7 = o.reserve(0x2C), plist = o.reserve(pcnt * 0x18);
+        for (u32 i = 0; i < pcnt; ++i) {
+            const ComProgId& cp = md.com_progids[i];
+            u32 key = o.str(cp.progid);
+            u32 goff = o.reserve(0x10);
+            o.put(goff, {cp.clsid[0], cp.clsid[1], cp.clsid[2], cp.clsid[3]});
+            u32 d = o.reserve(0x0C);
+            o.put(d, {0x0C, 0, goff - sec7});
+            o.put(plist + i * 0x18, {hash_x65599(cp.progid), key - sec7, static_cast<u32>(cp.progid.size() * 2), d - sec7, 0x0C, 1});
+        }
+        o.put(sec7, {0x64487353, 0x2C, 1, 1, 3, pcnt, plist - sec7, 1, 0, 0, 0});
+        toc_entries.push_back({7, sec7, static_cast<u32>(o.b.size()) - sec7, 1});
+    }
 
     // Section 10: settings.
     const std::vector<Setting> said = settings(base);
@@ -318,8 +706,7 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
         o.put(set_list + i * 0x18, {hash_x65599(s.name), name - set, bytes(s.name), d - set, 0x20, 1});
     }
     o.put(set, {0x64487353, 0x2C, 1, 1, 3, count, set_list - set, 1, 0, 0, 0});
-
-    u32 set_end = static_cast<u32>(o.b.size());
+    toc_entries.push_back({10, set, static_cast<u32>(o.b.size()) - set, 1});
 
     // Section 11: {count; {GUID, type, the version tested} each}.
     const Known known = known_systems(base);
@@ -332,12 +719,18 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
     }
     if (known.tested)
         o.put(compat + 8 + (count - 1) * 0x20, {0, 0, 0, 0, 3 /*tested up to*/, 0, static_cast<u32>(known.tested), static_cast<u32>(known.tested >> 32)});
+    toc_entries.push_back({11, compat, static_cast<u32>(o.b.size()) - compat, 0});
+
+    // TOC header + sorted TOC entries (strictly ascending section IDs: 1,2,3,[4],[5],[6],[7],10,11).
+    u32 toc = o.reserve(0x10);
+    u32 entries = o.reserve(static_cast<u32>(toc_entries.size() * 0x10));
+    for (size_t i = 0; i < toc_entries.size(); ++i)
+        o.put(entries + static_cast<u32>(i * 0x10), {toc_entries[i][0], toc_entries[i][1], toc_entries[i][2], toc_entries[i][3]});
 
     u32 total = static_cast<u32>(o.b.size());
     o.put(assemblies, {1, 0, 0, 0, 0, 0});  // invalid
     o.put(roster, {0x14, 1, 3, assemblies, info});
-    o.put(entries, {1, info, info_end - info, 1, 2, redirect, redirect_end - redirect, 1, 3, sec, classes_end - sec, 1, 10, set, set_end - set, 1, 11, compat, total - compat, 0});
-    o.put(toc, {0x10, 5, entries, 2});
+    o.put(toc, {0x10, static_cast<u32>(toc_entries.size()), entries, 2});
     o.put(head, {0x78746341, 0x20, 1, total, toc, 0, roster, 0});
     return std::move(o.b);
 }
