@@ -9,20 +9,20 @@ export component NewInstanceChoices inherits VerticalLayout {
     spacing: 6px;
     LinkRow {
         icon: Icons.package;
-        title: "从 Windows 镜像安装";
-        help: "使用 ISO、ESD 或 WIM 文件，得到一个全新的系统";
+        title: @tr("从 Windows 镜像安装");
+        help: @tr("使用 ISO、ESD 或 WIM 文件，得到一个全新的系统");
         clicked => { App.wizard-start(1); }
     }
     LinkRow {
         icon: Icons.import;
-        title: "使用已有的 Windows 文件夹";
-        help: "直接使用，或者先复制一份";
+        title: @tr("使用已有的 Windows 文件夹");
+        help: @tr("直接使用，或者先复制一份");
         clicked => { App.wizard-start(2); }
     }
     if root.can-copy: LinkRow {
         icon: Icons.copy;
-        title: "复制现有实例";
-        help: "得到一份独立的副本，改动互不影响";
+        title: @tr("复制现有实例");
+        help: @tr("得到一份独立的副本，改动互不影响");
         clicked => { App.wizard-start(3); }
     }
 }
@@ -83,10 +83,10 @@ component EditionRow inherits Rectangle {
 }
 
 export component WizardDialog inherits DialogFrame {
-    title: App.wizard-step == 1 ? "从 Windows 镜像安装"
-        : App.wizard-step == 2 ? "使用已有的 Windows 文件夹"
-        : App.wizard-step == 3 ? "复制现有实例"
-        : "新建实例";
+    title: App.wizard-step == 1 ? @tr("从 Windows 镜像安装")
+        : App.wizard-step == 2 ? @tr("使用已有的 Windows 文件夹")
+        : App.wizard-step == 3 ? @tr("复制现有实例")
+        : @tr("新建实例");
     box-width: 560px;
     closable: !App.wizard-busy;
     dismissed => { App.wizard-open = false; }
@@ -99,16 +99,16 @@ export component WizardDialog inherits DialogFrame {
 
     if App.wizard-step == 1: VerticalLayout {
         spacing: 8px;
-        FieldTitle { text: "镜像文件"; }
+        FieldTitle { text: @tr("镜像文件"); }
         FilePicker {
             path: App.wizard-image;
-            placeholder: "Windows 11 的 ISO、ESD 或 WIM 文件";
-            action: "选择文件";
+            placeholder: @tr("Windows 11 的 ISO、ESD 或 WIM 文件");
+            action: @tr("选择文件");
             enabled: !App.wizard-busy && !App.wizard-reading-image;
             pick => { App.wizard-pick-image(); }
         }
-        if App.wizard-reading-image: SoftLabel { text: "正在读取镜像里的版本…"; }
-        if App.editions.length > 0: FieldTitle { text: "版本"; }
+        if App.wizard-reading-image: SoftLabel { text: @tr("正在读取镜像里的版本…"); }
+        if App.editions.length > 0: FieldTitle { text: @tr("版本"); }
         if App.editions.length > 0: Card {
             height: min(App.editions.length * 48px + 10px, 154px);
             ScrollView {
@@ -130,7 +130,7 @@ export component WizardDialog inherits DialogFrame {
             }
         }
         if App.editions.length > 0: CheckBox {
-            text: "同时安装 Microsoft Edge 浏览器";
+            text: @tr("同时安装 Microsoft Edge 浏览器");
             enabled: !App.wizard-busy;
             checked <=> App.wizard-edge;
         }
@@ -138,40 +138,40 @@ export component WizardDialog inherits DialogFrame {
 
     if App.wizard-step == 2: VerticalLayout {
         spacing: 8px;
-        FieldTitle { text: "文件夹"; }
+        FieldTitle { text: @tr("文件夹"); }
         FilePicker {
             path: App.wizard-folder;
-            placeholder: "里面要有 Windows\\System32";
-            action: "选择文件夹";
+            placeholder: @tr("里面要有 Windows\\System32");
+            action: @tr("选择文件夹");
             enabled: !App.wizard-busy;
             pick => { App.wizard-pick-folder(); }
         }
         SettingRow {
             icon: Icons.copy;
-            title: "先复制一份";
-            help: App.wizard-copy-folder ? "原来的文件夹保持不变" : "直接使用原来的文件夹，删除实例时会保留它";
-            Switch { checked <=> App.wizard-copy-folder; enabled: !App.wizard-busy; accessible-label: "先复制一份"; }
+            title: @tr("先复制一份");
+            help: App.wizard-copy-folder ? @tr("原来的文件夹保持不变") : @tr("直接使用原来的文件夹，删除实例时会保留它");
+            Switch { checked <=> App.wizard-copy-folder; enabled: !App.wizard-busy; accessible-label: @tr("先复制一份"); }
         }
     }
 
     if App.wizard-step == 3: VerticalLayout {
         spacing: 8px;
-        FieldTitle { text: "复制哪一个"; }
+        FieldTitle { text: @tr("复制哪一个"); }
         ComboBox {
             model: App.instance-names;
             current-index <=> App.wizard-source;
             enabled: !App.wizard-busy;
-            accessible-label: "复制哪一个";
+            accessible-label: @tr("复制哪一个");
         }
     }
 
     if App.wizard-step != 0: VerticalLayout {
         spacing: 8px;
-        FieldTitle { text: "实例名称"; }
+        FieldTitle { text: @tr("实例名称"); }
         LineEdit {
             text <=> App.wizard-name;
-            placeholder-text: "例如：Win11 办公";
-            accessible-label: "实例名称";
+            placeholder-text: @tr("例如：Win11 办公");
+            accessible-label: @tr("实例名称");
             enabled: !App.wizard-busy;
         }
     }
@@ -186,13 +186,13 @@ export component WizardDialog inherits DialogFrame {
         spacing: 8px;
         padding-top: 4px;
         Button {
-            text: "上一步";
+            text: @tr("上一步");
             enabled: !App.wizard-busy;
             clicked => { App.wizard-step = 0; }
         }
         Rectangle { horizontal-stretch: 1; }
         Button {
-            text: App.wizard-busy ? "正在创建…" : "创建";
+            text: App.wizard-busy ? @tr("正在创建…") : @tr("创建");
             primary: true;
             enabled: root.ready && !App.wizard-busy;
             clicked => { App.wizard-create(); }
@@ -206,38 +206,38 @@ export component QuestionDialog inherits DialogFrame {
     box-width: 440px;
     dismissed => { App.question = Question.none; }
 
-    title: what == Question.stop ? "停止「" + name + "」？"
-        : what == Question.restart ? "重启「" + name + "」？"
-        : what == Question.delete-instance ? (App.sel.external ? "移除「" : "删除「") + name + "」？"
-        : what == Question.restore-snapshot ? "恢复到「" + name + "」？"
-        : what == Question.delete-snapshot ? "删除快照「" + name + "」？"
-        : "结束 " + name + "？";
+    title: what == Question.stop ? @tr("停止「{}」？", name)
+        : what == Question.restart ? @tr("重启「{}」？", name)
+        : what == Question.delete-instance ? (App.sel.external ? @tr("移除「{}」？", name) : @tr("删除「{}」？", name))
+        : what == Question.restore-snapshot ? @tr("恢复到「{}」？", name)
+        : what == Question.delete-snapshot ? @tr("删除快照「{}」？", name)
+        : @tr("结束 {}？", name);
 
     SoftLabel {
         font-size: Theme.body;
         wrap: word-wrap;
-        text: root.what == Question.stop || root.what == Question.restart ? "Windows 里没有保存的内容会丢失。"
+        text: root.what == Question.stop || root.what == Question.restart ? @tr("Windows 里没有保存的内容会丢失。")
             : root.what == Question.delete-instance ? (App.sel.external
-                ? "它的快照会一起删除，不能找回。原来的 Windows 文件夹会保留。"
-                : "系统、软件、里面的文件和所有快照都会删除，不能找回。")
-            : root.what == Question.restore-snapshot ? "现在的状态会被快照覆盖，不能找回。实例如果在运行，会先停止。"
-            : root.what == Question.delete-snapshot ? "删除后不能再恢复到这个状态。"
-            : "这个程序里没有保存的内容会丢失。";
+                ? @tr("它的快照会一起删除，不能找回。原来的 Windows 文件夹会保留。")
+                : @tr("系统、软件、里面的文件和所有快照都会删除，不能找回。"))
+            : root.what == Question.restore-snapshot ? @tr("现在的状态会被快照覆盖，不能找回。实例如果在运行，会先停止。")
+            : root.what == Question.delete-snapshot ? @tr("删除后不能再恢复到这个状态。")
+            : @tr("这个程序里没有保存的内容会丢失。");
     }
     HorizontalLayout {
         spacing: 8px;
         padding-top: 4px;
         Rectangle { horizontal-stretch: 1; }
-        Button { text: "取消"; clicked => { App.question = Question.none; } }
+        Button { text: @tr("取消"); clicked => { App.question = Question.none; } }
         Button {
             primary: true;
             danger: root.what != Question.stop && root.what != Question.restart;
-            text: root.what == Question.stop ? "停止"
-                : root.what == Question.restart ? "重启"
-                : root.what == Question.delete-instance ? (App.sel.external ? "移除" : "删除")
-                : root.what == Question.restore-snapshot ? "恢复"
-                : root.what == Question.delete-snapshot ? "删除"
-                : "结束";
+            text: root.what == Question.stop ? @tr("停止")
+                : root.what == Question.restart ? @tr("重启")
+                : root.what == Question.delete-instance ? (App.sel.external ? @tr("移除") : @tr("删除"))
+                : root.what == Question.restore-snapshot ? @tr("恢复")
+                : root.what == Question.delete-snapshot ? @tr("删除")
+                : @tr("结束");
             clicked => {
                 let asked = App.question;
                 App.question = Question.none;

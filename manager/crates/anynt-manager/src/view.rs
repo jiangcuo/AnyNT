@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{Duration, Instant, SystemTime};
 
-use anynt_core::config::{InstanceConfig, ManagerPaths, SnapshotKind, StorageKind};
+use anynt_core::config::{InstanceConfig, ManagerPaths, SnapshotKind, SnapshotMeta, StorageKind};
+use anynt_core::lang::{self, Language, Text};
 use anynt_core::runtime::{self, RuntimeStatus};
 use anynt_core::setup::ImageEdition;
 use anynt_core::storage::{self, format_bytes};
-use anynt_core::{apps, Manager};
-use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use anynt_core::{apps, text, Manager};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, ToSharedString, VecModel};
 
 use crate::{choices, preview, App, InstanceDetail, InstanceItem, MainWindow, Page, ProcessItem, ProgramItem, SnapshotItem};
 
@@ -58,14 +59,17 @@ impl State {
 
 thread_local! {
     static TOAST_TIMER: Timer = Timer::default();
+    /// The last message, for the case that the language changes while it is on the screen.
+    static TOAST: RefCell<Option<Text>> = RefCell::default();
     /// Each instance's picture and when its file was written. Images belong to the window's thread.
     static PREVIEWS: RefCell<HashMap<String, (SystemTime, Image)>> = RefCell::default();
 }
 
-fn toast(ui: &MainWindow, text: String, kind: i32) {
+fn toast(ui: &MainWindow, text: Text, kind: i32) {
     let app = ui.global::<App>();
     app.set_toast_kind(kind);
-    app.set_toast_text(text.into());
+    app.set_toast_text(text.to_shared_string());
+    TOAST.set(Some(text));
     TOAST_TIMER.with(|timer| {
         timer.stop();
         // Errors and work in progress stay until something replaces them.
@@ -80,16 +84,16 @@ fn toast(ui: &MainWindow, text: String, kind: i32) {
     });
 }
 
-pub fn done(ui: &MainWindow, text: impl Into<String>) {
-    toast(ui, text.into(), 0);
+pub fn done(ui: &MainWindow, text: Text) {
+    toast(ui, text, 0);
 }
 
-pub fn failed(ui: &MainWindow, error: impl ToString) {
-    toast(ui, error.to_string(), 1);
+pub fn failed(ui: &MainWindow, error: impl Into<Text>) {
+    toast(ui, error.into(), 1);
 }
 
-pub fn working(ui: &MainWindow, text: impl Into<String>) {
-    toast(ui, text.into(), 2);
+pub fn working(ui: &MainWindow, text: Text) {
+    toast(ui, text, 2);
 }
 
 // ---- Lists ----
@@ -114,44 +118,60 @@ pub fn texts(items: impl IntoIterator<Item = String>) -> Vec<SharedString> {
     items.into_iter().map(Into::into).collect()
 }
 
-fn snapshot_kind(kind: SnapshotKind) -> &'static str {
-    match kind {
-        SnapshotKind::ReflinkFull | SnapshotKind::FullCopy => "完整",
-        SnapshotKind::FastState => "设置和个人文件",
+/// The line below the name of a snapshot.
+fn snapshot_detail(snapshot: &SnapshotMeta) -> Text {
+    let made = snapshot.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+    let size = format_bytes(snapshot.size_bytes);
+    match snapshot.kind {
+        SnapshotKind::ReflinkFull | SnapshotKind::FullCopy => {
+            text!("{made}，{size}，完整", "{made}, {size}, full")
+        }
+        SnapshotKind::FastState => {
+            text!("{made}，{size}，设置和个人文件", "{made}, {size}, settings and personal files")
+        }
     }
 }
 
-fn storage_label(cfg: &InstanceConfig) -> String {
-    let kind = match cfg.storage {
-        StorageKind::ReflinkCow => "写时复制",
-        StorageKind::Directory => "普通文件夹",
-        StorageKind::ExternalLink => "使用已有的文件夹",
-    };
-    format!("{kind}（{}）", storage::filesystem_label(&cfg.rootfs_path))
-}
-
-fn memory_text(rt: &RuntimeStatus) -> String {
-    if rt.total_rss_bytes == 0 {
-        String::new()
-    } else {
-        format!("，占用 {} 内存", format_bytes(rt.total_rss_bytes))
+fn storage_label(cfg: &InstanceConfig) -> Text {
+    let system = storage::filesystem_label(&cfg.rootfs_path);
+    match cfg.storage {
+        StorageKind::ReflinkCow => text!("写时复制（{system}）", "Copy-on-write ({system})"),
+        StorageKind::Directory => text!("普通文件夹（{system}）", "Ordinary folder ({system})"),
+        StorageKind::ExternalLink => text!("使用已有的文件夹（{system}）", "Existing folder ({system})"),
     }
 }
 
-fn status_text(rt: &RuntimeStatus) -> String {
-    match (rt.running, rt.viewer_attached) {
-        (false, _) => "已停止".to_string(),
-        (true, false) => format!("运行中{}", memory_text(rt)),
-        (true, true) => format!("桌面已打开{}", memory_text(rt)),
+/// The label that is stored with an instance. The wizard writes it with Chinese brackets in every language.
+fn os_label(cfg: &InstanceConfig) -> SharedString {
+    match lang::current() {
+        Language::Chinese => (&cfg.os_label).into(),
+        Language::English => cfg.os_label.replace('（', " (").replace('）', ")").into(),
+    }
+}
+
+fn status_text(rt: &RuntimeStatus) -> Text {
+    let memory = format_bytes(rt.total_rss_bytes);
+    match (rt.running, rt.viewer_attached, rt.total_rss_bytes) {
+        (false, _, _) => text!("已停止", "Stopped"),
+        (true, false, 0) => text!("运行中", "Running"),
+        (true, false, _) => text!("运行中，占用 {memory} 内存", "Running, {memory} of memory"),
+        (true, true, 0) => text!("桌面已打开", "Desktop open"),
+        (true, true, _) => text!("桌面已打开，占用 {memory} 内存", "Desktop open, {memory} of memory"),
     }
 }
 
 /// The line above the list of instances.
-fn summary(count: usize, running: usize, memory: u64) -> String {
+fn summary(count: usize, running: usize, memory: u64) -> Text {
+    let all = if count == 1 { "1 instance".to_string() } else { format!("{count} instances") };
+    let used = format_bytes(memory);
     match running {
-        0 => format!("共 {count} 个，都已停止"),
-        _ if memory == 0 => format!("共 {count} 个，{running} 个正在运行"),
-        _ => format!("共 {count} 个，{running} 个正在运行，占用 {} 内存", format_bytes(memory)),
+        0 if count == 1 => text!("共 {count} 个，都已停止", "{all}, stopped"),
+        0 => text!("共 {count} 个，都已停止", "{all}, all stopped"),
+        _ if memory == 0 => text!("共 {count} 个，{running} 个正在运行", "{all}, {running} running"),
+        _ => text!(
+            "共 {count} 个，{running} 个正在运行，占用 {used} 内存",
+            "{all}, {running} running, {used} of memory"
+        ),
     }
 }
 
@@ -175,10 +195,10 @@ pub fn refresh(ui: &MainWindow, st: &mut State) {
         rows.push(InstanceItem {
             id: cfg.id.clone().into(),
             name: cfg.name.clone().into(),
-            os_label: cfg.os_label.clone().into(),
+            os_label: os_label(cfg),
             running: rt.running,
             window_open: rt.viewer_attached,
-            status: status_text(&rt).into(),
+            status: status_text(&rt).to_shared_string(),
             has_preview: preview.is_some(),
             preview: preview.unwrap_or_default(),
         });
@@ -192,7 +212,7 @@ pub fn refresh(ui: &MainWindow, st: &mut State) {
             selected = Some((i, cfg.clone(), rt));
         }
     }
-    app.set_summary(summary(st.instances.len(), running, memory).into());
+    app.set_summary(summary(st.instances.len(), running, memory).to_shared_string());
     let names = texts(st.instances.iter().map(|c| c.name.clone()));
     if let Some(model) = updated(app.get_instance_names(), names) {
         app.set_instance_names(model);
@@ -219,13 +239,7 @@ pub fn refresh(ui: &MainWindow, st: &mut State) {
             id: s.id.clone().into(),
             name: s.name.clone().into(),
             note: s.note.clone().into(),
-            detail: format!(
-                "{}，{}，{}",
-                s.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),
-                format_bytes(s.size_bytes),
-                snapshot_kind(s.kind)
-            )
-            .into(),
+            detail: snapshot_detail(s).to_shared_string(),
         })
         .collect();
     if let Some(model) = updated(app.get_snapshots(), snapshots) {
@@ -252,14 +266,14 @@ fn detail(cfg: &InstanceConfig, rt: &RuntimeStatus, restart_needed: bool) -> Ins
     InstanceDetail {
         id: cfg.id.clone().into(),
         name: cfg.name.clone().into(),
-        os_label: cfg.os_label.clone().into(),
+        os_label: os_label(cfg),
         running: rt.running,
         window_open: rt.viewer_attached,
         external: cfg.storage == StorageKind::ExternalLink,
-        status: status_text(rt).into(),
+        status: status_text(rt).to_shared_string(),
         resolution: choices::resolution_label((cfg.width, cfg.height)).into(),
         engine: anynt_core::host_engine_label().into(),
-        storage: storage_label(cfg).into(),
+        storage: storage_label(cfg).to_shared_string(),
         rootfs_path: cfg.rootfs_path.display().to_string().into(),
         session_name: cfg.session_name.clone().into(),
         iso: cfg.iso_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into(),
@@ -280,22 +294,47 @@ pub fn show_settings(ui: &MainWindow, cfg: &InstanceConfig) {
 
     app.set_set_width(cfg.width.to_string().into());
     app.set_set_height(cfg.height.to_string().into());
+    app.set_set_resolution(choices::resolution_index((cfg.width, cfg.height)) as i32);
+    let dpis = choices::dpis(cfg.dpi);
+    app.set_set_scale(dpis.iter().position(|&d| d == cfg.dpi).unwrap_or(0) as i32);
+    let pages = choices::code_pages(cfg.acp);
+    app.set_set_code_page(pages.iter().position(|&p| p == cfg.acp).unwrap_or(0) as i32);
+    show_choices(ui, cfg);
+}
+
+/// Fills the lists of the drop-down boxes.
+fn show_choices(ui: &MainWindow, cfg: &InstanceConfig) {
+    let app = ui.global::<App>();
     if let Some(model) = updated(app.get_resolutions(), texts(choices::resolution_labels())) {
         app.set_resolutions(model);
     }
-    app.set_set_resolution(choices::resolution_index((cfg.width, cfg.height)) as i32);
-
-    let dpis = choices::dpis(cfg.dpi);
-    app.set_set_scale(dpis.iter().position(|&d| d == cfg.dpi).unwrap_or(0) as i32);
-    if let Some(model) = updated(app.get_scales(), texts(dpis.into_iter().map(choices::dpi_label))) {
+    let scales = choices::dpis(cfg.dpi).into_iter().map(choices::dpi_label);
+    if let Some(model) = updated(app.get_scales(), texts(scales)) {
         app.set_scales(model);
     }
-
-    let pages = choices::code_pages(cfg.acp);
-    app.set_set_code_page(pages.iter().position(|&p| p == cfg.acp).unwrap_or(0) as i32);
-    if let Some(model) = updated(app.get_code_pages(), texts(pages.into_iter().map(choices::code_page_label))) {
+    let pages = choices::code_pages(cfg.acp).into_iter().map(|p| choices::code_page_label(p).to_string());
+    if let Some(model) = updated(app.get_code_pages(), texts(pages)) {
         app.set_code_pages(model);
     }
+}
+
+/// Shows every text that comes from here again, after a change of the language. What the user is typing stays.
+pub fn translate(ui: &MainWindow, st: &mut State) {
+    let app = ui.global::<App>();
+    TOAST.with_borrow(|text| {
+        if let Some(text) = text.as_ref().filter(|_| !app.get_toast_text().is_empty()) {
+            app.set_toast_text(text.to_shared_string());
+        }
+    });
+    if let Some(cfg) = st.selected() {
+        // A box takes the new text of its chosen line only from a new list, not from a changed line.
+        app.set_resolutions(ModelRc::default());
+        app.set_scales(ModelRc::default());
+        app.set_code_pages(ModelRc::default());
+        show_choices(ui, cfg);
+        show_programs(ui, cfg);
+    }
+    refresh(ui, st);
 }
 
 pub fn show_programs(ui: &MainWindow, cfg: &InstanceConfig) {
@@ -359,8 +398,15 @@ mod tests {
 
     #[test]
     fn the_summary_counts_only_what_runs() {
-        assert_eq!(summary(2, 0, 0), "共 2 个，都已停止");
-        assert_eq!(summary(3, 1, 0), "共 3 个，1 个正在运行");
-        assert!(summary(3, 2, 1 << 30).starts_with("共 3 个，2 个正在运行，占用 "));
+        let chinese = |count, running, memory| summary(count, running, memory).in_language(Language::Chinese).to_string();
+        assert_eq!(chinese(2, 0, 0), "共 2 个，都已停止");
+        assert_eq!(chinese(3, 1, 0), "共 3 个，1 个正在运行");
+        assert_eq!(chinese(3, 2, 1 << 30), "共 3 个，2 个正在运行，占用 1.0 GB 内存");
+
+        let english = |count, running, memory| summary(count, running, memory).in_language(Language::English).to_string();
+        assert_eq!(english(1, 0, 0), "1 instance, stopped");
+        assert_eq!(english(2, 0, 0), "2 instances, all stopped");
+        assert_eq!(english(1, 1, 0), "1 instance, 1 running");
+        assert_eq!(english(3, 2, 1 << 30), "3 instances, 2 running, 1.0 GB of memory");
     }
 }

@@ -6,10 +6,10 @@ import { Button, Card, EmptyNote, Label, PageTitle, SectionTitle, SoftLabel } fr
 export component LogsPage inherits VerticalLayout {
     spacing: 6px;
 
-    PageTitle { text: "日志"; vertical-stretch: 0; }
+    PageTitle { text: @tr("日志"); vertical-stretch: 0; }
 
-    SectionTitle { text: "正在运行的程序"; vertical-stretch: 0; }
-    if App.processes.length == 0: EmptyNote { text: "现在没有程序在运行。"; }
+    SectionTitle { text: @tr("正在运行的程序"); vertical-stretch: 0; }
+    if App.processes.length == 0: EmptyNote { text: @tr("现在没有程序在运行。"); }
     if App.processes.length > 0: Card {
         vertical-stretch: 0;
         VerticalLayout {
@@ -22,14 +22,14 @@ export component LogsPage inherits VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
                     spacing: 16px;
-                    Label { horizontal-stretch: 1; text: process.is-host ? "会话主程序" : process.program; overflow: elide; }
+                    Label { horizontal-stretch: 1; text: process.is-host ? @tr("会话主程序") : process.program; overflow: elide; }
                     SoftLabel { width: 90px; text: process.memory; horizontal-alignment: right; }
                     SoftLabel { width: 90px; text: "PID " + process.pid; horizontal-alignment: right; }
                     VerticalLayout {
                         alignment: center;
                         width: 64px;
                         if !process.is-host: Button {
-                            text: "结束";
+                            text: @tr("结束");
                             clicked => { App.ask(Question.end-process, process.pid, process.program); }
                         }
                     }
@@ -38,7 +38,7 @@ export component LogsPage inherits VerticalLayout {
         }
     }
 
-    SectionTitle { text: "系统日志"; vertical-stretch: 0; }
+    SectionTitle { text: @tr("系统日志"); vertical-stretch: 0; }
     log := TextEdit {
         vertical-stretch: 1;
         min-height: 220px;
@@ -46,7 +46,7 @@ export component LogsPage inherits VerticalLayout {
         wrap: no-wrap;
         font-size: 12px;
         font-family: "monospace";
-        text: App.log-text == "" ? "还没有日志。" : App.log-text;
-        accessible-label: "系统日志";
+        text: App.log-text == "" ? @tr("还没有日志。") : App.log-text;
+        accessible-label: @tr("系统日志");
     }
 }

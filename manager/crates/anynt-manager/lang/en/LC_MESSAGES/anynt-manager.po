@@ -1,0 +1,522 @@
+# The English texts of the .slint files. The Chinese text in @tr("…") is the key.
+# tests/translations.rs checks that none is missing. "page" is a context: the same word names a page there and is
+# something else in other places.
+msgid ""
+msgstr ""
+"Project-Id-Version: anynt-manager\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+# ---- Window, menu and first start ----
+
+msgid "AnyNT 管理器"
+msgstr "AnyNT Manager"
+
+msgid "添加第一个 Windows"
+msgstr "Add your first Windows"
+
+msgid "不用虚拟机，直接在 Linux 上运行 Windows 11 的桌面和程序。"
+msgstr "Run the Windows 11 desktop and its apps directly on Linux, without a virtual machine."
+
+msgid "概览"
+msgstr "Overview"
+
+msgctxt "page"
+msgid "应用"
+msgstr "Apps"
+
+msgid "快照"
+msgstr "Snapshots"
+
+msgid "共享与光驱"
+msgstr "Sharing and discs"
+
+msgid "显示与声音"
+msgstr "Display and sound"
+
+msgid "高级"
+msgstr "Advanced"
+
+msgid "日志"
+msgstr "Logs"
+
+msgid "返回实例列表"
+msgstr "Back to instances"
+
+msgid "新设置要重启实例后才生效。"
+msgstr "The new settings take effect after a restart of the instance."
+
+msgid "运行中"
+msgstr "Running"
+
+msgid "已停止"
+msgstr "Stopped"
+
+# ---- Buttons in several places ----
+
+msgid "关闭"
+msgstr "Close"
+
+msgid "取消"
+msgstr "Cancel"
+
+msgid "打开桌面"
+msgstr "Open desktop"
+
+msgid "启动"
+msgstr "Start"
+
+msgid "在后台启动"
+msgstr "Start in background"
+
+msgid "停止"
+msgstr "Stop"
+
+msgid "重启"
+msgstr "Restart"
+
+msgid "删除"
+msgstr "Delete"
+
+msgid "移除"
+msgstr "Remove"
+
+msgid "恢复"
+msgstr "Restore"
+
+msgid "结束"
+msgstr "End"
+
+msgid "打开"
+msgstr "Open"
+
+msgid "打开命令行"
+msgstr "Open terminal"
+
+msgid "打开 C 盘"
+msgstr "Open drive C"
+
+msgid "选择文件"
+msgstr "Choose file"
+
+msgid "选择文件夹"
+msgstr "Choose folder"
+
+msgid "更换"
+msgstr "Change"
+
+msgid "保存"
+msgstr "Save"
+
+msgid "应用"
+msgstr "Apply"
+
+# ---- New instance ----
+
+msgid "新建实例"
+msgstr "New instance"
+
+msgid "从 Windows 镜像安装"
+msgstr "Install from a Windows image"
+
+msgid "使用 ISO、ESD 或 WIM 文件，得到一个全新的系统"
+msgstr "Use an ISO, ESD or WIM file to get a new system"
+
+msgid "使用已有的 Windows 文件夹"
+msgstr "Use an existing Windows folder"
+
+msgid "直接使用，或者先复制一份"
+msgstr "Use it as it is, or make a copy first"
+
+msgid "复制现有实例"
+msgstr "Copy an instance"
+
+msgid "得到一份独立的副本，改动互不影响"
+msgstr "Get a separate copy that you can change on its own"
+
+msgid "镜像文件"
+msgstr "Image file"
+
+msgid "Windows 11 的 ISO、ESD 或 WIM 文件"
+msgstr "ISO, ESD or WIM file of Windows 11"
+
+msgid "正在读取镜像里的版本…"
+msgstr "Reading the editions in the image…"
+
+msgid "版本"
+msgstr "Edition"
+
+msgid "同时安装 Microsoft Edge 浏览器"
+msgstr "Also install the Microsoft Edge browser"
+
+msgid "文件夹"
+msgstr "Folder"
+
+msgid "里面要有 Windows\\System32"
+msgstr "It must contain Windows\\System32"
+
+msgid "先复制一份"
+msgstr "Make a copy first"
+
+msgid "原来的文件夹保持不变"
+msgstr "The original folder stays as it is"
+
+msgid "直接使用原来的文件夹，删除实例时会保留它"
+msgstr "Uses the original folder, which stays when you delete the instance"
+
+msgid "复制哪一个"
+msgstr "Instance to copy"
+
+msgid "实例名称"
+msgstr "Instance name"
+
+msgid "例如：Win11 办公"
+msgstr "For example: Win11 for work"
+
+msgid "上一步"
+msgstr "Back"
+
+msgid "创建"
+msgstr "Create"
+
+msgid "正在创建…"
+msgstr "Creating…"
+
+# ---- Questions ----
+
+msgid "停止「{}」？"
+msgstr "Stop “{}”?"
+
+msgid "重启「{}」？"
+msgstr "Restart “{}”?"
+
+msgid "移除「{}」？"
+msgstr "Remove “{}”?"
+
+msgid "删除「{}」？"
+msgstr "Delete “{}”?"
+
+msgid "恢复到「{}」？"
+msgstr "Restore “{}”?"
+
+msgid "删除快照「{}」？"
+msgstr "Delete “{}”?"
+
+msgid "结束 {}？"
+msgstr "End {}?"
+
+msgid "Windows 里没有保存的内容会丢失。"
+msgstr "Anything that is not saved in Windows will be lost."
+
+msgid "它的快照会一起删除，不能找回。原来的 Windows 文件夹会保留。"
+msgstr "Its snapshots will be deleted, too. This can't be undone. The original Windows folder stays."
+
+msgid "系统、软件、里面的文件和所有快照都会删除，不能找回。"
+msgstr "The system, its apps, its files and all snapshots will be deleted. This can't be undone."
+
+msgid "现在的状态会被快照覆盖，不能找回。实例如果在运行，会先停止。"
+msgstr "The snapshot will replace the current state. This can't be undone. If the instance is running, it will be stopped first."
+
+msgid "删除后不能再恢复到这个状态。"
+msgstr "The snapshot will be deleted. You won't be able to go back to this state."
+
+msgid "这个程序里没有保存的内容会丢失。"
+msgstr "Anything that is not saved in this app will be lost."
+
+# ---- Instances and overview ----
+
+msgctxt "page"
+msgid "实例"
+msgstr "Instances"
+
+msgid "桌面预览"
+msgstr "Desktop preview"
+
+msgid "常用设置"
+msgstr "Common settings"
+
+msgid "显卡加速"
+msgstr "Graphics acceleration"
+
+msgid "画面花屏或程序闪退时可以关闭"
+msgstr "Turn this off if the picture is broken or apps crash"
+
+msgid "声音"
+msgstr "Sound"
+
+msgid "分辨率"
+msgstr "Resolution"
+
+msgid "共享文件夹"
+msgstr "Shared folder"
+
+msgid "在 Windows 里显示为 D 盘"
+msgstr "Shown as drive D in Windows"
+
+msgid "未设置"
+msgstr "Not set"
+
+msgid "工具"
+msgstr "Tools"
+
+msgid "清理缓存"
+msgstr "Clear caches"
+
+# ---- Apps ----
+
+msgid "运行程序"
+msgstr "Run an app"
+
+msgid "输入程序在 Windows 里的完整路径"
+msgstr "Enter its full path in Windows"
+
+msgid "例如 C:\\Windows\\System32\\calc.exe"
+msgstr "C:\\Windows\\System32\\calc.exe"
+
+msgid "程序路径"
+msgstr "Path of the app"
+
+msgid "运行"
+msgstr "Run"
+
+msgid "找到的程序"
+msgstr "Apps found"
+
+msgid "没有找到常用程序。可以在上面输入路径直接运行。"
+msgstr "No common apps were found. You can enter a path above to run an app."
+
+# ---- Snapshots ----
+
+msgid "保存现在的状态，装软件或改设置出了问题时可以恢复回来。"
+msgstr "Save the current state, and go back to it if a new app or setting causes problems."
+
+msgid "名称"
+msgstr "Name"
+
+msgid "例如：装好 VS2022"
+msgstr "For example: VS2022 installed"
+
+msgid "快照名称"
+msgstr "Snapshot name"
+
+msgid "备注"
+msgstr "Note"
+
+msgid "可以不填"
+msgstr "Optional"
+
+msgid "快照备注"
+msgstr "Snapshot note"
+
+msgid "保存方式"
+msgstr "What to save"
+
+msgid "自动选择"
+msgstr "Automatic"
+
+msgid "只存设置和个人文件"
+msgstr "Settings and files only"
+
+msgid "完整复制"
+msgstr "Full copy"
+
+msgid "磁盘支持时瞬间完成，否则只存设置和个人文件"
+msgstr "Instant if the disk supports it, otherwise only settings and personal files"
+
+msgid "占用小、速度快，不包含安装到 C 盘的程序文件"
+msgstr "Small and fast, but without the apps installed on drive C"
+
+msgid "包含整个 C 盘，耗时和占用都比较大"
+msgstr "All of drive C, which takes more time and space"
+
+msgid "创建快照"
+msgstr "Create snapshot"
+
+msgid "已有快照"
+msgstr "Your snapshots"
+
+msgid "还没有快照。"
+msgstr "There are no snapshots yet."
+
+msgid "另建实例"
+msgstr "New instance"
+
+# ---- Sharing and discs ----
+
+msgid "共享文件夹（D 盘）"
+msgstr "Shared folder (D:)"
+
+msgid "选一个本机文件夹，在 Windows 里直接读写"
+msgstr "Choose a folder of this computer to use in Windows"
+
+msgid "取消共享"
+msgstr "Stop sharing"
+
+msgid "光驱（E 盘）"
+msgstr "Disc drive (E:)"
+
+msgid "放入一个 ISO 文件，用来安装软件"
+msgstr "Insert an ISO file to install software from it"
+
+msgid "弹出"
+msgstr "Eject"
+
+msgid "选择 ISO"
+msgstr "Choose ISO"
+
+msgid "系统盘（C 盘）"
+msgstr "System drive (C:)"
+
+msgid "在本机的文件管理器里打开"
+msgstr "Open it in the file manager of this computer"
+
+# ---- Display and sound ----
+
+msgid "显示"
+msgstr "Display"
+
+msgid "Windows 桌面的大小"
+msgstr "Size of the Windows desktop"
+
+msgid "自定义大小"
+msgstr "Custom size"
+
+msgid "宽 640 到 7680，高 480 到 4320"
+msgstr "Width 640 to 7680, height 480 to 4320"
+
+msgid "宽"
+msgstr "Width"
+
+msgid "高"
+msgstr "Height"
+
+msgid "缩放"
+msgstr "Scale"
+
+msgid "文字和图标太小时调大"
+msgstr "Increase this if text and icons are too small"
+
+msgid "把 Windows 里的声音播放到本机"
+msgstr "Play the sound of Windows on this computer"
+
+# ---- Advanced ----
+
+msgid "实例"
+msgstr "Instance"
+
+msgid "复制这个实例"
+msgstr "Copy this instance"
+
+msgid "从列表移除"
+msgstr "Remove from the list"
+
+msgid "删除这个实例"
+msgstr "Delete this instance"
+
+msgid "先停止实例才能移除"
+msgstr "Stop the instance before you remove it"
+
+msgid "先停止实例才能删除"
+msgstr "Stop the instance before you delete it"
+
+msgid "原来的文件夹会保留"
+msgstr "The original folder stays"
+
+msgid "系统、软件和里面的文件都会删除"
+msgstr "The system, its apps and its files will be deleted"
+
+msgid "兼容性"
+msgstr "Compatibility"
+
+msgid "运行 32 位程序"
+msgstr "Run 32-bit apps"
+
+msgid "关闭后只能运行 64 位程序"
+msgstr "When this is off, only 64-bit apps run"
+
+msgid "旧程序的文字编码"
+msgstr "Text encoding of old apps"
+
+msgid "老软件的中文显示成乱码时，选简体中文"
+msgstr "Choose Simplified Chinese if Chinese text in old apps is garbled"
+
+msgid "指令翻译加速"
+msgstr "Fast instruction translation"
+
+msgid "只在排查问题时关闭，关闭后会非常慢"
+msgstr "Turn this off only for troubleshooting. Windows gets very slow."
+
+msgid "日志详细程度"
+msgstr "Log detail"
+
+msgid "记录越多，运行越慢"
+msgstr "More detail makes Windows slower"
+
+msgid "正常"
+msgstr "Normal"
+
+msgid "详细"
+msgstr "Detailed"
+
+msgid "最详细"
+msgstr "Everything"
+
+msgid "管理器"
+msgstr "Manager"
+
+msgid "外观"
+msgstr "Appearance"
+
+msgid "跟随系统"
+msgstr "Follow the system"
+
+msgid "浅色"
+msgstr "Light"
+
+msgid "深色"
+msgstr "Dark"
+
+msgid "语言"
+msgstr "Language"
+
+msgid "系统信息"
+msgstr "System information"
+
+msgid "系统版本"
+msgstr "Version"
+
+msgid "运行方式"
+msgstr "Engine"
+
+msgid "存储方式"
+msgstr "Storage"
+
+msgid "系统文件"
+msgstr "System files"
+
+msgid "会话名称"
+msgstr "Session"
+
+# ---- Logs ----
+
+msgid "正在运行的程序"
+msgstr "Running apps"
+
+msgid "现在没有程序在运行。"
+msgstr "No apps are running."
+
+msgid "会话主程序"
+msgstr "Session host"
+
+msgid "系统日志"
+msgstr "System log"
+
+msgid "还没有日志。"
+msgstr "There is no log yet."
+
+# ---- The menu of Slint's own text fields, which is in English already ----
+
+msgid "Select All"
+msgstr "Select all"

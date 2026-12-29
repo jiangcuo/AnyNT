@@ -7,7 +7,7 @@ export component OverviewPage inherits VerticalLayout {
     spacing: 6px;
     alignment: start;
 
-    PageTitle { text: "概览"; }
+    PageTitle { text: @tr("概览"); }
     Rectangle { height: 8px; }
 
     Card {
@@ -32,7 +32,7 @@ export component OverviewPage inherits VerticalLayout {
                         image-fit: cover;
                         opacity: App.sel.running ? 1 : 0.45;
                         accessible-role: image;
-                        accessible-label: "桌面预览";
+                        accessible-label: @tr("桌面预览");
                     }
                     if !App.has-preview: Glyph { size: 44px; source: Icons.desktop; colorize: Theme.preview-glyph; }
                 }
@@ -64,18 +64,18 @@ export component OverviewPage inherits VerticalLayout {
                     alignment: start;
                     spacing: 8px;
                     Button {
-                        text: "打开桌面";
+                        text: @tr("打开桌面");
                         primary: true;
                         enabled: !App.switching;
                         clicked => { App.open-desktop(); }
                     }
                     if !App.sel.running: Button {
-                        text: "在后台启动";
+                        text: @tr("在后台启动");
                         enabled: !App.switching;
                         clicked => { App.start-background(); }
                     }
                     if App.sel.running: Button {
-                        text: "停止";
+                        text: @tr("停止");
                         enabled: !App.switching;
                         clicked => { App.ask(Question.stop, "", App.sel.name); }
                     }
@@ -84,48 +84,48 @@ export component OverviewPage inherits VerticalLayout {
         }
     }
 
-    SectionTitle { text: "常用设置"; }
+    SectionTitle { text: @tr("常用设置"); }
     SettingRow {
         icon: Icons.gpu;
-        title: "显卡加速";
-        help: "画面花屏或程序闪退时可以关闭";
+        title: @tr("显卡加速");
+        help: @tr("画面花屏或程序闪退时可以关闭");
         Switch {
             checked <=> App.set-gpu;
-            accessible-label: "显卡加速";
+            accessible-label: @tr("显卡加速");
             toggled => { App.settings-changed(); }
         }
     }
     SettingRow {
         icon: Icons.volume;
-        title: "声音";
+        title: @tr("声音");
         Switch {
             checked <=> App.set-audio;
-            accessible-label: "声音";
+            accessible-label: @tr("声音");
             toggled => { App.settings-changed(); }
         }
     }
     LinkRow {
         icon: Icons.aspect;
-        title: "分辨率";
+        title: @tr("分辨率");
         value: App.sel.resolution;
         clicked => { App.page = Page.display; }
     }
     LinkRow {
         icon: Icons.folder;
-        title: "共享文件夹";
-        help: "在 Windows 里显示为 D 盘";
-        value: App.sel.share == "" ? "未设置" : App.sel.share;
+        title: @tr("共享文件夹");
+        help: @tr("在 Windows 里显示为 D 盘");
+        value: App.sel.share == "" ? @tr("未设置") : App.sel.share;
         clicked => { App.page = Page.sharing; }
     }
 
-    SectionTitle { text: "工具"; }
+    SectionTitle { text: @tr("工具"); }
     HorizontalLayout {
         spacing: 6px;
         LinkRow {
             horizontal-stretch: 1;
             preferred-width: 0px;
             icon: Icons.terminal;
-            title: "打开命令行";
+            title: @tr("打开命令行");
             arrow: false;
             clicked => { App.open-terminal(); }
         }
@@ -133,7 +133,7 @@ export component OverviewPage inherits VerticalLayout {
             horizontal-stretch: 1;
             preferred-width: 0px;
             icon: Icons.drive;
-            title: "打开 C 盘";
+            title: @tr("打开 C 盘");
             arrow: false;
             clicked => { App.open-c-drive(); }
         }
@@ -141,7 +141,7 @@ export component OverviewPage inherits VerticalLayout {
             horizontal-stretch: 1;
             preferred-width: 0px;
             icon: Icons.clean;
-            title: "清理缓存";
+            title: @tr("清理缓存");
             arrow: false;
             clicked => { App.clean-caches(); }
         }

@@ -11,6 +11,7 @@ It reuses the existing C++ AnyNT binaries (`anynt`, `pntsetup`, `pntview`, `pntg
   - `ui/theme.slint`: colours for light and dark, and the icons. `ui/controls.slint`: buttons, rows, cards and dialogs that every page shares.
   - `ui/app.slint`: the `App` global, the only connection between the pages and Rust. `ui/pages/`: one file for each page.
   - `src/main.rs`: answers to the callbacks. `src/view.rs`: from the state on the disk and in `/proc` to what is shown.
+  - `lang/`: the English texts of the window. The `.slint` files are written in Chinese, each text in `@tr("…")`; a test fails when one has no translation. A text in Rust, here and in `anynt-core`, has both wordings side by side in `text!`.
 
 ## Build
 
@@ -25,4 +26,5 @@ Binaries are written to `manager/target/release/anynt-manager` and `manager/targ
 
 - `ANYNT_HOME`: Override instance metadata/storage directory (default: `~/.local/share/anynt`).
 - `ANYNT_BIN_DIR`: Directory containing `anynt`, `pntsetup`, and `pntview` (auto-discovered from `../build`, `/root/AnyNT/build`, `/usr/local/bin`, and `PATH`).
+- `LC_ALL`, `LC_MESSAGES`, `LANG`: The first one that is not empty gives the language: Chinese if it starts with `zh`, else English. The manager uses it until another language is chosen under Advanced.
 - `SLINT_BACKEND=winit-software`: Optional pure software rendering fallback on headless/VNC hosts without OpenGL.

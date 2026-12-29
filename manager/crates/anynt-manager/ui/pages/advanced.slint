@@ -15,21 +15,21 @@ export component AdvancedPage inherits VerticalLayout {
     spacing: 6px;
     alignment: start;
 
-    PageTitle { text: "高级"; }
-    SectionTitle { text: "实例"; }
+    PageTitle { text: @tr("高级"); }
+    SectionTitle { text: @tr("实例"); }
     SettingRow {
         icon: Icons.edit;
-        title: "名称";
+        title: @tr("名称");
         HorizontalLayout {
             spacing: 8px;
             LineEdit {
                 width: 220px;
                 text <=> App.set-name;
-                accessible-label: "名称";
+                accessible-label: @tr("名称");
                 accepted => { App.settings-changed(); }
             }
             Button {
-                text: "保存";
+                text: @tr("保存");
                 enabled: App.set-name != "" && App.set-name != App.sel.name;
                 clicked => { App.settings-changed(); }
             }
@@ -37,84 +37,96 @@ export component AdvancedPage inherits VerticalLayout {
     }
     LinkRow {
         icon: Icons.copy;
-        title: "复制这个实例";
-        help: "得到一份独立的副本，改动互不影响";
+        title: @tr("复制这个实例");
+        help: @tr("得到一份独立的副本，改动互不影响");
         clicked => { App.wizard-start(3); }
     }
     LinkRow {
         icon: Icons.trash;
-        title: App.sel.external ? "从列表移除" : "删除这个实例";
-        help: App.sel.running ? (App.sel.external ? "先停止实例才能移除" : "先停止实例才能删除")
-            : App.sel.external ? "原来的文件夹会保留"
-            : "系统、软件和里面的文件都会删除";
+        title: App.sel.external ? @tr("从列表移除") : @tr("删除这个实例");
+        help: App.sel.running ? (App.sel.external ? @tr("先停止实例才能移除") : @tr("先停止实例才能删除"))
+            : App.sel.external ? @tr("原来的文件夹会保留")
+            : @tr("系统、软件和里面的文件都会删除");
         enabled: !App.sel.running;
         clicked => { App.ask(Question.delete-instance, App.sel.id, App.sel.name); }
     }
 
-    SectionTitle { text: "兼容性"; }
+    SectionTitle { text: @tr("兼容性"); }
     SettingRow {
         icon: Icons.box32;
-        title: "运行 32 位程序";
-        help: "关闭后只能运行 64 位程序";
-        Switch { checked <=> App.set-wow64; accessible-label: "运行 32 位程序"; toggled => { App.settings-changed(); } }
+        title: @tr("运行 32 位程序");
+        help: @tr("关闭后只能运行 64 位程序");
+        Switch { checked <=> App.set-wow64; accessible-label: @tr("运行 32 位程序"); toggled => { App.settings-changed(); } }
     }
     SettingRow {
         icon: Icons.language;
-        title: "旧程序的文字编码";
-        help: "老软件的中文显示成乱码时，选简体中文";
+        title: @tr("旧程序的文字编码");
+        help: @tr("老软件的中文显示成乱码时，选简体中文");
         ComboBox {
-            width: 190px;
+            width: App.choice-width;
             model: App.code-pages;
             current-index <=> App.set-code-page;
-            accessible-label: "旧程序的文字编码";
+            accessible-label: @tr("旧程序的文字编码");
             selected => { App.settings-changed(); }
         }
     }
     if App.is-loongarch: SettingRow {
         icon: Icons.bolt;
-        title: "指令翻译加速";
-        help: "只在排查问题时关闭，关闭后会非常慢";
-        Switch { checked <=> App.set-dynarec; accessible-label: "指令翻译加速"; toggled => { App.settings-changed(); } }
+        title: @tr("指令翻译加速");
+        help: @tr("只在排查问题时关闭，关闭后会非常慢");
+        Switch { checked <=> App.set-dynarec; accessible-label: @tr("指令翻译加速"); toggled => { App.settings-changed(); } }
     }
     SettingRow {
         icon: Icons.log;
-        title: "日志详细程度";
-        help: "记录越多，运行越慢";
+        title: @tr("日志详细程度");
+        help: @tr("记录越多，运行越慢");
         ComboBox {
-            width: 190px;
-            model: ["正常", "详细", "最详细"];
+            width: App.choice-width;
+            model: [@tr("正常"), @tr("详细"), @tr("最详细")];
             current-index <=> App.set-log-level;
-            accessible-label: "日志详细程度";
+            accessible-label: @tr("日志详细程度");
             selected => { App.settings-changed(); }
         }
     }
 
-    SectionTitle { text: "管理器"; }
+    SectionTitle { text: @tr("管理器"); }
     SettingRow {
         icon: Icons.theme;
-        title: "外观";
+        title: @tr("外观");
         ComboBox {
-            width: 190px;
-            model: ["跟随系统", "浅色", "深色"];
+            width: App.choice-width;
+            model: [@tr("跟随系统"), @tr("浅色"), @tr("深色")];
             current-index <=> App.theme-mode;
-            accessible-label: "外观";
+            accessible-label: @tr("外观");
             selected => {
                 Theme.apply(App.theme-mode);
                 App.theme-changed();
             }
         }
     }
+    SettingRow {
+        icon: Icons.language;
+        title: @tr("语言");
+        ComboBox {
+            width: App.choice-width;
+            // The languages keep their own names, so that their readers find them in either language.
+            model: [@tr("跟随系统"), "中文", "English"];
+            current-index <=> App.language-choice;
+            accessible-label: @tr("语言");
+            selected => { App.language-changed(); }
+        }
+    }
 
-    SectionTitle { text: "系统信息"; }
+    SectionTitle { text: @tr("系统信息"); }
     Card {
         VerticalLayout {
             padding: 16px;
             spacing: 10px;
-            Fact { name: "系统版本"; value: App.sel.os-label; }
-            Fact { name: "运行方式"; value: App.sel.engine; }
-            Fact { name: "存储方式"; value: App.sel.storage; }
-            Fact { name: "系统文件"; value: App.sel.rootfs-path; }
-            Fact { name: "会话名称"; value: App.sel.session-name; }
+            Fact { name: @tr("系统版本"); value: App.sel.os-label; }
+            Fact { name: @tr("运行方式"); value: App.sel.engine; }
+            Fact { name: @tr("存储方式"); value: App.sel.storage; }
+            Fact { name: @tr("系统文件"); value: App.sel.rootfs-path; }
+            Fact { name: @tr("会话名称"); value: App.sel.session-name; }
         }
     }
 }

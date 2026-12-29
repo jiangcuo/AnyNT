@@ -5,11 +5,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anynt_core::config::{InstanceConfig, SnapshotKind};
+use anynt_core::lang::Text;
 use anynt_core::storage::{self, format_bytes};
-use anynt_core::{runtime, setup, Manager, Result};
-use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use anynt_core::{runtime, setup, text, CoreError, Manager, Result};
+use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, Timer, TimerMode, ToSharedString, VecModel, Weak};
 
 mod choices;
+mod language;
 mod preview;
 mod view;
 
@@ -19,6 +21,9 @@ slint::include_modules!();
 
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 const CAPTURE_EVERY: Duration = Duration::from_secs(20);
+
+/// The processor of the Windows that runs here, as images number them: ARM64 on ARM64, x64 on everything else.
+const GUEST_ARCHITECTURE: u32 = if cfg!(target_arch = "aarch64") { 12 } else { 9 };
 
 /// What every answer to a callback needs: the window and the state behind it.
 #[derive(Clone)]
@@ -61,8 +66,8 @@ impl Ctx {
     /// Starting and stopping: the buttons for it wait until it is over.
     fn switch(
         &self,
-        message: &str,
-        success: &'static str,
+        message: Text,
+        success: Text,
         work: impl FnOnce(&Manager, &InstanceConfig) -> Result<()> + Send + 'static,
     ) {
         let (Some(ui), Some((mgr, cfg))) = (self.ui.upgrade(), self.selected()) else { return };
@@ -106,6 +111,7 @@ impl Ctx {
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mgr = Manager::open()?;
     let theme_file = mgr.paths.home.join("manager-theme");
+    let language_file = mgr.paths.home.join("manager-language");
     let ui = MainWindow::new()?;
     let ctx = Ctx { ui: ui.as_weak(), state: Arc::new(Mutex::new(State::new(mgr))) };
 
@@ -123,8 +129,23 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = window.upgrade() else { return };
         let name = ["system", "light", "dark"][ui.global::<App>().get_theme_mode().clamp(0, 2) as usize];
         if let Err(e) = fs::write(&theme_file, name) {
-            failed(&ui, format!("外观没有保存：{e}"));
+            failed(&ui, text!("外观没有保存：{e}", "The appearance was not saved: {e}"));
         }
+    });
+
+    let choice = language::choice_from(&fs::read_to_string(&language_file).unwrap_or_default());
+    app.set_language_choice(choice);
+    language::apply(&ui, choice);
+    let c = ctx.clone();
+    app.on_language_changed(move || {
+        c.with(|ui, st| {
+            let choice = ui.global::<App>().get_language_choice();
+            language::apply(ui, choice);
+            view::translate(ui, st);
+            if let Err(e) = fs::write(&language_file, language::stored_name(choice)) {
+                failed(ui, text!("语言没有保存：{e}", "The language was not saved: {e}"));
+            }
+        });
     });
 
     connect_instances(&ui, &ctx);
@@ -207,26 +228,37 @@ fn connect_instances(ui: &MainWindow, ctx: &Ctx) {
 
     let c = ctx.clone();
     app.on_open_desktop(move || {
-        c.switch("正在打开桌面…", "桌面已打开。关掉桌面窗口后，Windows 会继续在后台运行。", |mgr, cfg| {
-            mgr.open_desktop(&cfg.id, None)
-        });
+        c.switch(
+            text!("正在打开桌面…", "Opening the desktop…"),
+            text!(
+                "桌面已打开。关掉桌面窗口后，Windows 会继续在后台运行。",
+                "The desktop is open. Windows keeps running in the background after you close its window."
+            ),
+            |mgr, cfg| mgr.open_desktop(&cfg.id, None),
+        );
     });
 
     let c = ctx.clone();
     app.on_start_background(move || {
-        c.switch("正在启动…", "已在后台启动，关闭管理器也会继续运行。", |mgr, cfg| {
-            mgr.start_background(&cfg.id).map(|_| ())
-        });
+        c.switch(
+            text!("正在启动…", "Starting…"),
+            text!(
+                "已在后台启动，关闭管理器也会继续运行。",
+                "Started in the background. It keeps running after you close the manager."
+            ),
+            |mgr, cfg| mgr.start_background(&cfg.id).map(|_| ()),
+        );
     });
 
     let c = ctx.clone();
     app.on_stop_instance(move || {
-        c.switch("正在停止…", "已停止。", |mgr, cfg| mgr.stop(&cfg.id, false));
+        c.switch(text!("正在停止…", "Stopping…"), text!("已停止。", "Stopped."), |mgr, cfg| mgr.stop(&cfg.id, false));
     });
 
     let c = ctx.clone();
     app.on_restart_instance(move || {
-        c.switch("正在重启…", "已重启，新设置已生效。", |mgr, cfg| {
+        let success = text!("已重启，新设置已生效。", "Restarted. The new settings are in effect.");
+        c.switch(text!("正在重启…", "Restarting…"), success, |mgr, cfg| {
             let had_window = mgr.runtime_status(cfg).viewer_attached;
             mgr.stop(&cfg.id, false)?;
             if had_window {
@@ -241,7 +273,7 @@ fn connect_instances(ui: &MainWindow, ctx: &Ctx) {
     app.on_delete_instance(move || {
         let (Some(ui), Some((mgr, cfg))) = (c.ui.upgrade(), c.selected()) else { return };
         ui.global::<App>().set_switching(true);
-        working(&ui, format!("正在删除「{}」…", cfg.name));
+        working(&ui, text!("正在删除「{}」…", "Deleting “{}”…", cfg.name));
         c.run(
             move || {
                 let result = mgr.delete_instance(&cfg.id);
@@ -255,7 +287,7 @@ fn connect_instances(ui: &MainWindow, ctx: &Ctx) {
                             st.selected = None;
                             ui.global::<App>().set_page(Page::Instances);
                         }
-                        done(ui, format!("「{}」已删除。", cfg.name));
+                        done(ui, text!("「{}」已删除。", "“{}” was deleted.", cfg.name));
                     }
                     Err(e) => failed(ui, e),
                 }
@@ -286,12 +318,14 @@ fn connect_instances(ui: &MainWindow, ctx: &Ctx) {
     let c = ctx.clone();
     app.on_clean_caches(move || {
         let (Some(ui), Some((mgr, cfg))) = (c.ui.upgrade(), c.selected()) else { return };
-        working(&ui, "正在清理缓存…");
+        working(&ui, text!("正在清理缓存…", "Clearing caches…"));
         c.run(
             move || mgr.clean_instance_caches(&cfg.id),
             |ui, _, result| match result {
-                Ok(0) => done(ui, "没有可以清理的缓存。"),
-                Ok(bytes) => done(ui, format!("清理完成，释放了 {}。", format_bytes(bytes))),
+                Ok(0) => done(ui, text!("没有可以清理的缓存。", "There are no caches to clear.")),
+                Ok(bytes) => {
+                    done(ui, text!("清理完成，释放了 {}。", "Caches cleared, {} freed.", format_bytes(bytes)));
+                }
                 Err(e) => failed(ui, e),
             },
         );
@@ -304,16 +338,16 @@ fn connect_instances(ui: &MainWindow, ctx: &Ctx) {
         let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
         if runtime::is_console_program(&cfg.rootfs_path, &path) {
             match runtime::open_terminal_window(&cfg, &mgr.bins, &path) {
-                Ok(()) => done(&ui, format!("已在终端窗口里打开 {name}。")),
+                Ok(()) => done(&ui, text!("已在终端窗口里打开 {name}。", "{name} is open in a terminal window.")),
                 Err(e) => failed(&ui, e),
             }
             return;
         }
-        working(&ui, format!("正在启动 {name}…"));
+        working(&ui, text!("正在启动 {name}…", "Starting {name}…"));
         c.run(
             move || mgr.open_desktop(&cfg.id, Some(&path)),
             move |ui, _, result| match result {
-                Ok(()) => done(ui, format!("已启动 {name}。")),
+                Ok(()) => done(ui, text!("已启动 {name}。", "{name} was started.")),
                 Err(e) => failed(ui, e),
             },
         );
@@ -327,11 +361,11 @@ fn connect_instances(ui: &MainWindow, ctx: &Ctx) {
             let ours = st.mgr.runtime_status(cfg).processes.iter().any(|p| p.pid as i32 == pid);
             if ours {
                 match runtime::kill_single_process(pid as u32) {
-                    Ok(()) => done(ui, "程序已结束。"),
+                    Ok(()) => done(ui, text!("程序已结束。", "The app was ended.")),
                     Err(e) => failed(ui, e),
                 }
             } else {
-                done(ui, "这个程序已经退出了。");
+                done(ui, text!("这个程序已经退出了。", "This app has already closed."));
             }
             refresh(ui, st);
         });
@@ -367,7 +401,8 @@ fn connect_settings(ui: &MainWindow, ctx: &Ctx) {
 
     let c = ctx.clone();
     app.on_pick_share(move || {
-        if let Some(dir) = rfd::FileDialog::new().set_title("选择共享文件夹").pick_folder() {
+        let title = text!("选择共享文件夹", "Choose the shared folder").to_string();
+        if let Some(dir) = rfd::FileDialog::new().set_title(title).pick_folder() {
             c.change(false, |cfg| cfg.set_primary_shared_dir(Some(dir)));
         }
     });
@@ -377,8 +412,8 @@ fn connect_settings(ui: &MainWindow, ctx: &Ctx) {
     let c = ctx.clone();
     app.on_pick_iso(move || {
         let file = rfd::FileDialog::new()
-            .set_title("选择放入光驱的 ISO 文件")
-            .add_filter("ISO 文件", &["iso", "ISO"])
+            .set_title(text!("选择放入光驱的 ISO 文件", "Choose the ISO file for the disc drive").to_string())
+            .add_filter(text!("ISO 文件", "ISO files").to_string(), &["iso", "ISO"])
             .pick_file();
         if let Some(file) = file {
             c.change(false, |cfg| cfg.iso_path = Some(file));
@@ -389,11 +424,11 @@ fn connect_settings(ui: &MainWindow, ctx: &Ctx) {
 }
 
 /// The settings in the fields, on top of what `old` has.
-fn read_settings(app: &App, old: &InstanceConfig) -> std::result::Result<InstanceConfig, String> {
+fn read_settings(app: &App, old: &InstanceConfig) -> std::result::Result<InstanceConfig, Text> {
     let mut cfg = old.clone();
     let name = app.get_set_name().trim().to_string();
     if name.is_empty() {
-        return Err("名称不能为空。".into());
+        return Err(text!("名称不能为空。", "The name must not be empty."));
     }
     cfg.name = name;
     cfg.gpu_enabled = app.get_set_gpu();
@@ -411,7 +446,12 @@ fn read_settings(app: &App, old: &InstanceConfig) -> std::result::Result<Instanc
             };
             match (number(app.get_set_width(), 640, 7680), number(app.get_set_height(), 480, 4320)) {
                 (Some(w), Some(h)) => (w, h),
-                _ => return Err("分辨率要在 640 × 480 到 7680 × 4320 之间。".into()),
+                _ => {
+                    return Err(text!(
+                        "分辨率要在 640 × 480 到 7680 × 4320 之间。",
+                        "The resolution must be between 640 × 480 and 7680 × 4320."
+                    ));
+                }
             }
         }
     };
@@ -441,7 +481,7 @@ fn connect_snapshots(ui: &MainWindow, ctx: &Ctx) {
     /// Runs one piece of work with the snapshot buttons off.
     fn work_on<T: Send + 'static>(
         c: &Ctx,
-        message: &str,
+        message: Text,
         work: impl FnOnce(&Manager, &InstanceConfig) -> Result<T> + Send + 'static,
         finish: impl FnOnce(&MainWindow, &mut State, T) + Send + 'static,
     ) {
@@ -472,13 +512,13 @@ fn connect_snapshots(ui: &MainWindow, ctx: &Ctx) {
         };
         work_on(
             &c,
-            "正在创建快照…",
+            text!("正在创建快照…", "Creating the snapshot…"),
             move |mgr, cfg| mgr.create_snapshot(&cfg.id, &name, &note, kind),
             |ui, _, meta| {
                 let app = ui.global::<App>();
                 app.set_snapshot_name(SharedString::new());
                 app.set_snapshot_note(SharedString::new());
-                done(ui, format!("快照「{}」已创建。", meta.name));
+                done(ui, text!("快照「{}」已创建。", "Snapshot “{}” was created.", meta.name));
             },
         );
     });
@@ -487,9 +527,9 @@ fn connect_snapshots(ui: &MainWindow, ctx: &Ctx) {
     app.on_restore_snapshot(move |id| {
         work_on(
             &c,
-            "正在恢复快照…",
+            text!("正在恢复快照…", "Restoring the snapshot…"),
             move |mgr, cfg| mgr.restore_snapshot(&cfg.id, &id),
-            |ui, _, ()| done(ui, "已恢复到快照时的状态。"),
+            |ui, _, ()| done(ui, text!("已恢复到快照时的状态。", "The state of the snapshot was restored.")),
         );
     });
 
@@ -497,14 +537,16 @@ fn connect_snapshots(ui: &MainWindow, ctx: &Ctx) {
     app.on_clone_snapshot(move |id| {
         work_on(
             &c,
-            "正在用快照新建实例…",
+            text!("正在用快照新建实例…", "Creating an instance from the snapshot…"),
             move |mgr, cfg| {
-                let snapshot = cfg.snapshots.iter().find(|s| s.id == id.as_str());
-                let name = format!("{} {}", cfg.name, snapshot.map(|s| s.name.as_str()).unwrap_or("副本"));
+                let name = match cfg.snapshots.iter().find(|s| s.id == id.as_str()) {
+                    Some(snapshot) => format!("{} {}", cfg.name, snapshot.name),
+                    None => copy_name(cfg),
+                };
                 mgr.clone_from_snapshot(&cfg.id, &id, &name)
             },
             |ui, st, cfg| {
-                done(ui, format!("实例「{}」已创建。", cfg.name));
+                done(ui, text!("实例「{}」已创建。", "Instance “{}” was created.", cfg.name));
                 st.selected = Some(cfg.id);
                 ui.global::<App>().set_page(Page::Overview);
             },
@@ -515,11 +557,16 @@ fn connect_snapshots(ui: &MainWindow, ctx: &Ctx) {
     app.on_delete_snapshot(move |id| {
         work_on(
             &c,
-            "正在删除快照…",
+            text!("正在删除快照…", "Deleting the snapshot…"),
             move |mgr, cfg| mgr.delete_snapshot(&cfg.id, &id),
-            |ui, _, ()| done(ui, "快照已删除。"),
+            |ui, _, ()| done(ui, text!("快照已删除。", "The snapshot was deleted.")),
         );
     });
+}
+
+/// What a copy is called until the user gives it another name.
+fn copy_name(cfg: &InstanceConfig) -> String {
+    text!("{} 副本", "{} copy", cfg.name).to_string()
 }
 
 fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
@@ -539,7 +586,7 @@ fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
             app.set_wizard_progress(-1.0);
             app.set_wizard_progress_text(SharedString::new());
             let source = st.selected().filter(|_| step == 3);
-            app.set_wizard_name(source.map(|c| format!("{} 副本", c.name)).unwrap_or_default().into());
+            app.set_wizard_name(source.map(copy_name).unwrap_or_default().into());
             app.set_wizard_source(app.get_selected_index().max(0));
             app.set_wizard_step(step);
             app.set_wizard_open(true);
@@ -549,18 +596,18 @@ fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
     let c = ctx.clone();
     app.on_wizard_pick_image(move || {
         let file = rfd::FileDialog::new()
-            .set_title("选择 Windows 11 镜像")
-            .add_filter("Windows 镜像", &["iso", "esd", "wim", "ISO", "ESD", "WIM"])
+            .set_title(text!("选择 Windows 11 镜像", "Choose a Windows 11 image").to_string())
+            .add_filter(
+                text!("Windows 镜像", "Windows images").to_string(),
+                &["iso", "esd", "wim", "ISO", "ESD", "WIM"],
+            )
             .pick_file();
         let (Some(file), Some(ui)) = (file, c.ui.upgrade()) else { return };
         let app = ui.global::<App>();
         app.set_editions(ModelRc::default());
         app.set_wizard_image(file.display().to_string().into());
-        if app.get_wizard_name().is_empty() {
-            app.set_wizard_name(file.file_stem().unwrap_or_default().to_string_lossy().into_owned().into());
-        }
         let Some(pntsetup) = c.state.lock().unwrap().mgr.bins.pntsetup.clone() else {
-            failed(&ui, "找不到 pntsetup，不能读取镜像。");
+            failed(&ui, text!("找不到 pntsetup，不能读取镜像。", "The image cannot be read: pntsetup was not found."));
             return;
         };
         app.set_wizard_reading_image(true);
@@ -570,18 +617,35 @@ fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
                 let app = ui.global::<App>();
                 app.set_wizard_reading_image(false);
                 match result {
-                    Ok(editions) if editions.is_empty() => failed(ui, "这个镜像里没有可以安装的 Windows。"),
-                    Ok(editions) => {
+                    Ok(editions) if editions.is_empty() => {
+                        failed(ui, text!("这个镜像里没有可以安装的 Windows。", "This image has no Windows to install."));
+                    }
+                    Ok(editions) if !editions.iter().any(|e| e.architecture == GUEST_ARCHITECTURE) => {
+                        failed(
+                            ui,
+                            text!(
+                                "这个镜像不适合这台电脑的处理器，请换一个。",
+                                "This image is for another type of processor. Choose a different one."
+                            ),
+                        );
+                    }
+                    Ok(mut editions) => {
+                        editions.retain(|e| e.architecture == GUEST_ARCHITECTURE);
                         let rows: Vec<EditionItem> = editions
                             .iter()
                             .map(|e| EditionItem {
                                 index: e.index as i32,
                                 title: e.name.clone().into(),
-                                detail: format!("{}，{}，Build {}", e.language, e.arch_label(), e.build).into(),
+                                detail: text!("{}，Build {}", "{}, Build {}", e.language, e.build).to_shared_string(),
                             })
                             .collect();
+                        // What most people want, and a name that says what it is, unless there is one already.
+                        let usual = editions.iter().position(|e| e.id == "Professional").unwrap_or(0);
+                        if app.get_wizard_name().is_empty() {
+                            app.set_wizard_name(editions[usual].name.clone().into());
+                        }
+                        app.set_wizard_edition(usual as i32);
                         st.editions = editions;
-                        app.set_wizard_edition(0);
                         app.set_editions(ModelRc::new(VecModel::from(rows)));
                     }
                     Err(e) => failed(ui, e),
@@ -592,10 +656,17 @@ fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
 
     let c = ctx.clone();
     app.on_wizard_pick_folder(move || {
-        let dir = rfd::FileDialog::new().set_title("选择已有的 Windows 文件夹").pick_folder();
+        let title = text!("选择已有的 Windows 文件夹", "Choose an existing Windows folder").to_string();
+        let dir = rfd::FileDialog::new().set_title(title).pick_folder();
         let (Some(dir), Some(ui)) = (dir, c.ui.upgrade()) else { return };
         if !storage::inspect_rootfs(&dir).valid {
-            failed(&ui, "这个文件夹里没有完整的 Windows，要选 Windows 文件夹的上一层。");
+            failed(
+                &ui,
+                text!(
+                    "这个文件夹里没有完整的 Windows，要选 Windows 文件夹的上一层。",
+                    "This folder has no complete Windows. Choose the folder that contains the “Windows” folder."
+                ),
+            );
             return;
         }
         let app = ui.global::<App>();
@@ -611,10 +682,15 @@ fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
         let app = ui.global::<App>();
         let name = app.get_wizard_name().trim().to_string();
         if name.is_empty() {
-            failed(&ui, "名称不能为空。");
+            failed(&ui, text!("名称不能为空。", "The name must not be empty."));
             return;
         }
         let step = app.get_wizard_step();
+        // Better now than after minutes of copying.
+        if step == 1 && c.state.lock().unwrap().mgr.bins.guest_shell.is_none() {
+            failed(&ui, CoreError::MissingShell);
+            return;
+        }
         let (mgr, edition, source) = {
             let st = c.state.lock().unwrap();
             let edition = st.editions.get(app.get_wizard_edition().max(0) as usize).cloned();
@@ -627,17 +703,29 @@ fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
 
         app.set_wizard_busy(true);
         app.set_wizard_progress(-1.0);
-        app.set_wizard_progress_text(if step == 1 { "正在准备…" } else { "正在复制文件…" }.into());
+        let first = if step == 1 {
+            text!("正在准备…", "Preparing…")
+        } else {
+            text!("正在复制文件…", "Copying files…")
+        };
+        app.set_wizard_progress_text(first.to_shared_string());
 
         let progress = c.ui.clone();
         c.run(
             move || match (step, edition, source) {
                 (1, Some(edition), _) => {
+                    // `view::os_label` turns the brackets into those of the language.
                     let label = format!("{}（Build {}）", edition.name, edition.build);
                     let report = move |at: u64, total: u64, message: &str| {
                         let (ratio, text) = if total > 0 {
                             let ratio = at as f32 / total as f32;
-                            (ratio, format!("已完成 {:.0}%，{} / {}", ratio * 100.0, format_bytes(at), format_bytes(total)))
+                            let percent = ratio * 100.0;
+                            let (at, total) = (format_bytes(at), format_bytes(total));
+                            let text = text!(
+                                "已完成 {percent:.0}%，{at} / {total}",
+                                "{percent:.0}% complete, {at} of {total}"
+                            );
+                            (ratio, text.to_string())
                         } else {
                             (-1.0, message.to_string())
                         };
@@ -660,7 +748,7 @@ fn connect_wizard(ui: &MainWindow, ctx: &Ctx) {
                     Ok(Some(cfg)) => {
                         app.set_wizard_open(false);
                         app.set_page(Page::Overview);
-                        done(ui, format!("实例「{}」已创建。", cfg.name));
+                        done(ui, text!("实例「{}」已创建。", "Instance “{}” was created.", cfg.name));
                         st.selected = Some(cfg.id);
                     }
                     Ok(None) => {}

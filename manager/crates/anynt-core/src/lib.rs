@@ -1,36 +1,72 @@
 pub mod apps;
 pub mod config;
+pub mod lang;
 pub mod runtime;
 pub mod setup;
 pub mod storage;
 
 use chrono::Utc;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::config::{sanitize_slug, InstanceConfig, ManagerPaths, SnapshotKind, SnapshotMeta, StorageKind};
+use crate::lang::Text;
 use crate::runtime::RuntimeStatus;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),
-    #[error("配置序列化错误: {0}")]
     Serde(#[from] serde_json::Error),
-    #[error("找不到实例: {0}")]
     InstanceNotFound(String),
-    #[error("实例已存在: {0}")]
     InstanceExists(String),
-    #[error("找不到 AnyNT 程序 `{0}`，请设置 ANYNT_BIN_DIR 或将 build 目录加入 PATH")]
     MissingBinary(String),
-    #[error("实例正在运行，请先停止后再执行此操作")]
+    MissingShell,
     InstanceRunning,
-    #[error("{0}")]
-    Other(String),
+    Other(Text),
+}
+
+impl CoreError {
+    pub fn text(&self) -> Text {
+        match self {
+            Self::Io(e) => text!("IO 错误: {e}", "File error: {e}"),
+            Self::Serde(e) => text!("配置序列化错误: {e}", "Error in the configuration: {e}"),
+            Self::InstanceNotFound(id) => text!("找不到实例: {id}", "Instance not found: {id}"),
+            Self::InstanceExists(id) => text!("实例已存在: {id}", "The instance already exists: {id}"),
+            Self::MissingBinary(name) => text!(
+                "找不到 AnyNT 程序 `{name}`，请设置 ANYNT_BIN_DIR 或将 build 目录加入 PATH",
+                "AnyNT program `{name}` not found. Set ANYNT_BIN_DIR or add the build folder to PATH."
+            ),
+            Self::MissingShell => text!(
+                "缺少 AnyNT 的桌面组件 pntshell.exe，打不开 Windows 桌面。请把它放到 build/guest64，或用 ANYNT_GUEST_DIR 指定所在的文件夹",
+                "AnyNT's desktop component pntshell.exe is missing, so the Windows desktop can't open. Put it into build/guest64, or set ANYNT_GUEST_DIR to its folder."
+            ),
+            Self::InstanceRunning => text!(
+                "实例正在运行，请先停止后再执行此操作",
+                "The instance is running. Stop it first, then try again."
+            ),
+            Self::Other(text) => text.clone(),
+        }
+    }
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.text().fmt(f)
+    }
+}
+
+impl From<CoreError> for Text {
+    fn from(error: CoreError) -> Self {
+        error.text()
+    }
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
+
+/// AnyNT's own desktop inside Windows: wallpaper, taskbar and Start. Without it a session shows an empty screen.
+const SHELL: &str = "pntshell.exe";
 
 /// Discovered host paths to AnyNT C++ binaries and self-built Windows guest PE overlays.
 #[derive(Debug, Clone, Default)]
@@ -40,7 +76,9 @@ pub struct HostBinaries {
     pub pntview: Option<PathBuf>,
     pub pntgpu: Option<PathBuf>,
     pub pntsound: Option<PathBuf>,
-    /// Directory containing 64-bit AnyNT guest PE files (pntshell.exe, pntd3d/audio/vk/sxs/wincredui.dll).
+    /// The Windows desktop itself, `pntshell.exe`. The build puts it in another folder than the drivers.
+    pub guest_shell: Option<PathBuf>,
+    /// Directory containing 64-bit AnyNT guest PE files (pntd3d/audio/vk/sxs/wincredui.dll, often pntshell.exe too).
     pub guest_system32: Option<PathBuf>,
     /// Directory containing 32-bit WOW64 AnyNT guest DLLs.
     pub guest_syswow64: Option<PathBuf>,
@@ -122,17 +160,14 @@ impl HostBinaries {
         guest_roots.push(PathBuf::from("/usr/local/share/anynt/guest"));
         guest_roots.push(PathBuf::from("/root/AnyNT/build"));
 
-        let find_dir = |subs: &[&str]| -> Option<PathBuf> {
-            for r in &guest_roots {
-                for sub in subs {
-                    let p = r.join(sub);
-                    if p.is_dir() {
-                        return Some(p);
-                    }
-                }
-            }
-            None
+        // A folder counts only with the file in it: `build/guest64` without the shell must not hide `build/guest`.
+        let find_with = |subs: &[&str], file: &str| -> Option<PathBuf> {
+            guest_roots
+                .iter()
+                .flat_map(|root| subs.iter().map(move |sub| root.join(sub)))
+                .find(|dir| dir.join(file).is_file())
         };
+        const SYSTEM32: &[&str] = &["System32", "guest64", "guest", ""];
 
         Self {
             anynt: find("anynt").or_else(|| find("pocketnt")),
@@ -140,8 +175,9 @@ impl HostBinaries {
             pntview: find("pntview"),
             pntgpu: find("pntgpu"),
             pntsound: find("pntsound"),
-            guest_system32: find_dir(&["System32", "guest64"]),
-            guest_syswow64: find_dir(&["SysWOW64", "guest32"]),
+            guest_shell: find_with(SYSTEM32, SHELL).map(|dir| dir.join(SHELL)),
+            guest_system32: find_with(SYSTEM32, "pntd3d.dll"),
+            guest_syswow64: find_with(&["SysWOW64", "guest32"], "pntd3d.dll"),
         }
     }
 }
@@ -220,8 +256,9 @@ impl Manager {
         copy_into_managed: bool,
     ) -> Result<InstanceConfig> {
         if !source_dir.is_dir() {
-            return Err(CoreError::Other(format!(
+            return Err(CoreError::Other(text!(
                 "目录不存在: {}",
+                "Folder not found: {}",
                 source_dir.display()
             )));
         }
@@ -229,7 +266,7 @@ impl Manager {
         let (storage, rootfs_path) = if copy_into_managed {
             let dst = self.paths.managed_rootfs(&id);
             let kind = storage::detect_storage_kind(&self.paths.instances_dir());
-            storage::copy_tree_cow(source_dir, &dst)?;
+            self.copy_for_new(&id, source_dir, &dst)?;
             (kind, dst)
         } else {
             let abs = fs::canonicalize(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
@@ -310,6 +347,14 @@ impl Manager {
         Ok(cfg)
     }
 
+    /// Copies the files of an instance that is not in the list yet. What a failed copy leaves behind would take up
+    /// gigabytes that nobody can see, so it is removed.
+    fn copy_for_new(&self, new_id: &str, src: &Path, dst: &Path) -> Result<()> {
+        storage::copy_tree_cow(src, dst).inspect_err(|_| {
+            let _ = fs::remove_dir_all(self.paths.instance_dir(new_id));
+        })
+    }
+
     /// Clone an existing instance into a new managed instance (uses reflink COW when available).
     pub fn clone_instance(&self, src_id: &str, new_name: &str) -> Result<InstanceConfig> {
         let src = self.get_instance(src_id)?;
@@ -317,7 +362,7 @@ impl Manager {
         let dst_rootfs = self.paths.managed_rootfs(&new_id);
         let storage = storage::detect_storage_kind(&self.paths.instances_dir());
 
-        storage::copy_tree_cow(&src.rootfs_path, &dst_rootfs)?;
+        self.copy_for_new(&new_id, &src.rootfs_path, &dst_rootfs)?;
 
         let mut cfg = src.clone();
         cfg.id = new_id.clone();
@@ -380,7 +425,7 @@ impl Manager {
             .iter()
             .find(|s| s.id == snap_id)
             .cloned()
-            .ok_or_else(|| CoreError::Other(format!("找不到快照: {snap_id}")))?;
+            .ok_or_else(|| CoreError::Other(text!("找不到快照: {snap_id}", "Snapshot not found: {snap_id}")))?;
         if self.runtime_status(&cfg).running {
             runtime::stop_session(&cfg, &self.paths, false)?;
         }
@@ -414,7 +459,7 @@ impl Manager {
             .iter()
             .find(|s| s.id == snap_id)
             .cloned()
-            .ok_or_else(|| CoreError::Other(format!("找不到快照: {snap_id}")))?;
+            .ok_or_else(|| CoreError::Other(text!("找不到快照: {snap_id}", "Snapshot not found: {snap_id}")))?;
         let snap_dir = self.paths.snapshot_dir(id, snap_id);
 
         let new_id = self.unique_id(new_name);
@@ -423,11 +468,11 @@ impl Manager {
 
         match meta.kind {
             SnapshotKind::ReflinkFull | SnapshotKind::FullCopy => {
-                storage::copy_tree_cow(&snap_dir.join("rootfs"), &dst_rootfs)?;
+                self.copy_for_new(&new_id, &snap_dir.join("rootfs"), &dst_rootfs)?;
             }
             SnapshotKind::FastState => {
                 // Clone base rootfs first, then overlay the fast state snapshot onto the clone.
-                storage::copy_tree_cow(&src.rootfs_path, &dst_rootfs)?;
+                self.copy_for_new(&new_id, &src.rootfs_path, &dst_rootfs)?;
                 storage::restore_snapshot_files(&dst_rootfs, &snap_dir, SnapshotKind::FastState)?;
             }
         }
@@ -479,6 +524,13 @@ impl Manager {
         if let Some(ref s32) = self.bins.guest_system32 {
             copy_pe_dir(s32, "System32", &mut copied)?;
         }
+        if let Some(ref shell) = self.bins.guest_shell {
+            let target = cfg.rootfs_path.join("Windows/System32").join(SHELL);
+            if self.bins.guest_system32.as_deref() != shell.parent() {
+                fs::copy(shell, target)?;
+                copied += 1;
+            }
+        }
         if let Some(ref wow) = self.bins.guest_syswow64 {
             if cfg.rootfs_path.join("Windows/SysWOW64").is_dir() {
                 copy_pe_dir(wow, "SysWOW64", &mut copied)?;
@@ -497,8 +549,79 @@ impl Manager {
         runtime::stop_session(&cfg, &self.paths, force)
     }
 
+    /// Puts AnyNT's desktop into an instance that has none, such as a folder that was never used with AnyNT.
+    fn ensure_shell(&self, cfg: &InstanceConfig) -> Result<()> {
+        let shell = cfg.rootfs_path.join("Windows/System32").join(SHELL);
+        if !shell.is_file() {
+            self.sync_guest_drivers(&cfg.id)?;
+        }
+        if shell.is_file() {
+            Ok(())
+        } else {
+            Err(CoreError::MissingShell)
+        }
+    }
+
     pub fn open_desktop(&self, id: &str, run_program: Option<&str>) -> Result<()> {
         let cfg = self.get_instance(id)?;
+        if run_program.is_none() {
+            self.ensure_shell(&cfg)?;
+        }
         runtime::launch_desktop_viewer(&cfg, &self.paths, &self.bins, run_program)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A manager with one instance whose Windows has no desktop yet, in a folder that is removed at the end.
+    struct Fixture {
+        dir: PathBuf,
+        mgr: Manager,
+        id: String,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("anynt-core-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let system32 = dir.join("windows/Windows/System32");
+            fs::create_dir_all(&system32).unwrap();
+            fs::write(system32.join("ntdll.dll"), b"x").unwrap();
+            let paths = ManagerPaths { home: dir.join("home") };
+            paths.ensure_layout().unwrap();
+            let mgr = Manager { paths, bins: HostBinaries::default() };
+            let id = mgr.import_directory("Test", &dir.join("windows"), false).unwrap().id;
+            Self { dir, mgr, id }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn opening_the_desktop_brings_the_shell_or_says_what_is_missing() {
+        let mut f = Fixture::new("shell");
+        assert!(matches!(f.mgr.open_desktop(&f.id, None), Err(CoreError::MissingShell)));
+
+        let shell = f.dir.join(SHELL);
+        fs::write(&shell, b"desktop").unwrap();
+        f.mgr.bins.guest_shell = Some(shell);
+        // The viewer is missing here, so it still fails, but the shell is in its place by then.
+        assert!(matches!(f.mgr.open_desktop(&f.id, None), Err(CoreError::MissingBinary(_))));
+        assert_eq!(fs::read(f.dir.join("windows/Windows/System32").join(SHELL)).unwrap(), b"desktop");
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_nothing_behind() {
+        let f = Fixture::new("copy");
+        fs::remove_dir_all(f.dir.join("windows")).unwrap();
+        assert!(f.mgr.clone_instance(&f.id, "Copy").is_err());
+        let left: Vec<_> = fs::read_dir(f.mgr.paths.instances_dir()).unwrap().collect();
+        assert_eq!(left.len(), 1);
     }
 }

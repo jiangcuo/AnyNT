@@ -382,7 +382,7 @@ export component DialogFrame inherits Rectangle {
                     }
                     if root.closable: IconButton {
                         icon: Icons.close;
-                        label: "关闭";
+                        label: @tr("关闭");
                         clicked => { root.dismissed(); }
                     }
                 }
@@ -430,7 +430,7 @@ export component Toast inherits Rectangle {
         }
         VerticalLayout {
             alignment: center;
-            IconButton { icon: Icons.close; label: "关闭"; clicked => { root.dismissed(); } }
+            IconButton { icon: Icons.close; label: @tr("关闭"); clicked => { root.dismissed(); } }
         }
     }
 }

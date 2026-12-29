@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{CoreError, Result};
+use crate::{text, CoreError, Result};
 
 /// One Windows edition entry reported by `pntsetup list IMAGE`.
 #[derive(Debug, Clone)]
@@ -44,14 +44,20 @@ pub fn list_editions(pntsetup: &Path, image_path: &Path) -> Result<Vec<ImageEdit
         .arg("list")
         .arg(image_path)
         .output()
-        .map_err(|e| CoreError::Other(format!("启动 pntsetup 失败 ({}): {e}", pntsetup.display())))?;
+        .map_err(|e| {
+            CoreError::Other(text!(
+                "启动 pntsetup 失败 ({}): {e}",
+                "Could not start pntsetup ({}): {e}",
+                pntsetup.display()
+            ))
+        })?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut editions = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();
         if let Some(err) = line.strip_prefix("error ") {
-            return Err(CoreError::Other(format!("镜像解析失败: {err}")));
+            return Err(CoreError::Other(text!("镜像解析失败: {err}", "Could not read the image: {err}")));
         }
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 7 {
@@ -70,15 +76,12 @@ pub fn list_editions(pntsetup: &Path, image_path: &Path) -> Result<Vec<ImageEdit
     }
 
     if !out.status.success() && editions.is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(CoreError::Other(format!(
-            "pntsetup list 失败 (code {:?}): {}",
-            out.status.code(),
-            if stderr.is_empty() {
-                stdout.trim().to_string()
-            } else {
-                stderr
-            }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        return Err(CoreError::Other(text!(
+            "pntsetup list 失败 (code {:?}): {reason}",
+            "pntsetup list failed (code {:?}): {reason}",
+            out.status.code()
         )));
     }
     Ok(editions)
@@ -108,43 +111,49 @@ where
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    on_progress(0, 0, "正在解析镜像并计算文件列表...");
+    on_progress(
+        0,
+        0,
+        &text!("正在解析镜像并计算文件列表...", "Reading the image and listing its files...").to_string(),
+    );
     let mut child = cmd
         .spawn()
-        .map_err(|e| CoreError::Other(format!("启动 pntsetup 失败: {e}")))?;
+        .map_err(|e| CoreError::Other(text!("启动 pntsetup 失败: {e}", "Could not start pntsetup: {e}")))?;
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| CoreError::Other("无法读取 pntsetup 输出".into()))?;
+        .ok_or_else(|| CoreError::Other(text!("无法读取 pntsetup 输出", "Could not read the output of pntsetup")))?;
     let reader = BufReader::new(stdout);
 
     let mut total: u64 = 0;
     let mut done: u64 = 0;
     let mut last_err: Option<String> = None;
+    let extracting = text!("正在提取 Windows 系统文件...", "Extracting the Windows system files...").to_string();
 
     for line in reader.lines().map_while(|l| l.ok()) {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("total ") {
             total = rest.parse().unwrap_or(0);
-            on_progress(done, total, "正在提取 Windows 系统文件...");
+            on_progress(done, total, &extracting);
         } else if let Some(rest) = t.strip_prefix("done ") {
             done = rest.parse().unwrap_or(done);
-            on_progress(done, total, "正在提取 Windows 系统文件...");
+            on_progress(done, total, &extracting);
         } else if let Some(err) = t.strip_prefix("error ") {
             last_err = Some(err.to_string());
         } else if t == "ok" {
-            on_progress(total, total, "提取完成");
+            on_progress(total, total, &text!("提取完成", "Extraction finished").to_string());
         }
     }
 
     let status = child.wait()?;
     if let Some(err) = last_err {
-        return Err(CoreError::Other(format!("镜像提取失败: {err}")));
+        return Err(CoreError::Other(text!("镜像提取失败: {err}", "Could not extract the image: {err}")));
     }
     if !status.success() {
-        return Err(CoreError::Other(format!(
+        return Err(CoreError::Other(text!(
             "pntsetup 异常退出 (code {:?})",
+            "pntsetup ended unexpectedly (code {:?})",
             status.code()
         )));
     }
@@ -160,10 +169,11 @@ pub fn extract_tar_rootfs(archive_path: &Path, out_dir: &Path) -> Result<()> {
         .arg("-C")
         .arg(out_dir)
         .output()
-        .map_err(|e| CoreError::Other(format!("启动 tar 失败: {e}")))?;
+        .map_err(|e| CoreError::Other(text!("启动 tar 失败: {e}", "Could not start tar: {e}")))?;
     if !out.status.success() {
-        return Err(CoreError::Other(format!(
+        return Err(CoreError::Other(text!(
             "解压归档失败: {}",
+            "Could not unpack the archive: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }

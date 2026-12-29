@@ -6,33 +6,33 @@ export component SharingPage inherits VerticalLayout {
     spacing: 6px;
     alignment: start;
 
-    PageTitle { text: "共享与光驱"; }
+    PageTitle { text: @tr("共享与光驱"); }
     Rectangle { height: 8px; }
 
     SettingRow {
         icon: Icons.folder;
-        title: "共享文件夹（D 盘）";
-        help: App.sel.share == "" ? "选一个本机文件夹，在 Windows 里直接读写" : App.sel.share;
+        title: @tr("共享文件夹（D 盘）");
+        help: App.sel.share == "" ? @tr("选一个本机文件夹，在 Windows 里直接读写") : App.sel.share;
         HorizontalLayout {
             spacing: 8px;
-            if App.sel.share != "": Button { text: "取消共享"; clicked => { App.clear-share(); } }
-            Button { text: App.sel.share == "" ? "选择文件夹" : "更换"; clicked => { App.pick-share(); } }
+            if App.sel.share != "": Button { text: @tr("取消共享"); clicked => { App.clear-share(); } }
+            Button { text: App.sel.share == "" ? @tr("选择文件夹") : @tr("更换"); clicked => { App.pick-share(); } }
         }
     }
     SettingRow {
         icon: Icons.disc;
-        title: "光驱（E 盘）";
-        help: App.sel.iso == "" ? "放入一个 ISO 文件，用来安装软件" : App.sel.iso;
+        title: @tr("光驱（E 盘）");
+        help: App.sel.iso == "" ? @tr("放入一个 ISO 文件，用来安装软件") : App.sel.iso;
         HorizontalLayout {
             spacing: 8px;
-            if App.sel.iso != "": Button { text: "弹出"; clicked => { App.eject-iso(); } }
-            Button { text: App.sel.iso == "" ? "选择 ISO" : "更换"; clicked => { App.pick-iso(); } }
+            if App.sel.iso != "": Button { text: @tr("弹出"); clicked => { App.eject-iso(); } }
+            Button { text: App.sel.iso == "" ? @tr("选择 ISO") : @tr("更换"); clicked => { App.pick-iso(); } }
         }
     }
     LinkRow {
         icon: Icons.drive;
-        title: "系统盘（C 盘）";
-        help: "在本机的文件管理器里打开";
+        title: @tr("系统盘（C 盘）");
+        help: @tr("在本机的文件管理器里打开");
         clicked => { App.open-c-drive(); }
     }
 }

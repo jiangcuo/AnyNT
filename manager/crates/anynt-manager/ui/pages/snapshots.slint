@@ -7,9 +7,9 @@ export component SnapshotsPage inherits VerticalLayout {
     spacing: 6px;
     alignment: start;
 
-    PageTitle { text: "快照"; }
+    PageTitle { text: @tr("快照"); }
     SoftLabel {
-        text: "保存现在的状态，装软件或改设置出了问题时可以恢复回来。";
+        text: @tr("保存现在的状态，装软件或改设置出了问题时可以恢复回来。");
         font-size: Theme.body;
         wrap: word-wrap;
     }
@@ -25,11 +25,11 @@ export component SnapshotsPage inherits VerticalLayout {
                     horizontal-stretch: 1;
                     preferred-width: 0px;
                     spacing: 6px;
-                    Label { text: "名称"; }
+                    Label { text: @tr("名称"); }
                     LineEdit {
                         text <=> App.snapshot-name;
-                        placeholder-text: "例如：装好 VS2022";
-                        accessible-label: "快照名称";
+                        placeholder-text: @tr("例如：装好 VS2022");
+                        accessible-label: @tr("快照名称");
                         enabled: !App.snapshot-busy;
                     }
                 }
@@ -37,11 +37,11 @@ export component SnapshotsPage inherits VerticalLayout {
                     horizontal-stretch: 1;
                     preferred-width: 0px;
                     spacing: 6px;
-                    Label { text: "备注"; }
+                    Label { text: @tr("备注"); }
                     LineEdit {
                         text <=> App.snapshot-note;
-                        placeholder-text: "可以不填";
-                        accessible-label: "快照备注";
+                        placeholder-text: @tr("可以不填");
+                        accessible-label: @tr("快照备注");
                         enabled: !App.snapshot-busy;
                     }
                 }
@@ -49,21 +49,21 @@ export component SnapshotsPage inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 12px;
                 ComboBox {
-                    width: 210px;
-                    model: ["自动选择", "只存设置和个人文件", "完整复制"];
+                    width: App.english ? 228px : 210px;
+                    model: [@tr("自动选择"), @tr("只存设置和个人文件"), @tr("完整复制")];
                     current-index <=> App.snapshot-kind;
-                    accessible-label: "保存方式";
+                    accessible-label: @tr("保存方式");
                     enabled: !App.snapshot-busy;
                 }
                 SoftLabel {
                     horizontal-stretch: 1;
-                    text: App.snapshot-kind == 1 ? "占用小、速度快，不包含安装到 C 盘的程序文件"
-                        : App.snapshot-kind == 2 ? "包含整个 C 盘，耗时和占用都比较大"
-                        : "磁盘支持时瞬间完成，否则只存设置和个人文件";
+                    text: App.snapshot-kind == 1 ? @tr("占用小、速度快，不包含安装到 C 盘的程序文件")
+                        : App.snapshot-kind == 2 ? @tr("包含整个 C 盘，耗时和占用都比较大")
+                        : @tr("磁盘支持时瞬间完成，否则只存设置和个人文件");
                     wrap: word-wrap;
                 }
                 Button {
-                    text: "创建快照";
+                    text: @tr("创建快照");
                     primary: true;
                     enabled: !App.snapshot-busy && App.snapshot-name != "";
                     clicked => { App.create-snapshot(); }
@@ -72,8 +72,8 @@ export component SnapshotsPage inherits VerticalLayout {
         }
     }
 
-    SectionTitle { text: "已有快照"; }
-    if App.snapshots.length == 0: EmptyNote { text: "还没有快照。"; }
+    SectionTitle { text: @tr("已有快照"); }
+    if App.snapshots.length == 0: EmptyNote { text: @tr("还没有快照。"); }
     for snapshot in App.snapshots: SettingRow {
         icon: Icons.history;
         title: snapshot.name;
@@ -81,17 +81,17 @@ export component SnapshotsPage inherits VerticalLayout {
         HorizontalLayout {
             spacing: 6px;
             Button {
-                text: "恢复";
+                text: @tr("恢复");
                 enabled: !App.snapshot-busy;
                 clicked => { App.ask(Question.restore-snapshot, snapshot.id, snapshot.name); }
             }
             Button {
-                text: "另建实例";
+                text: @tr("另建实例");
                 enabled: !App.snapshot-busy;
                 clicked => { App.clone-snapshot(snapshot.id); }
             }
             Button {
-                text: "删除";
+                text: @tr("删除");
                 enabled: !App.snapshot-busy;
                 clicked => { App.ask(Question.delete-snapshot, snapshot.id, snapshot.name); }
             }

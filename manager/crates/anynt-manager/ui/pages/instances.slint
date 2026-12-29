@@ -80,28 +80,28 @@ component InstanceCard inherits Card {
             HorizontalLayout {
                 spacing: 8px;
                 Button {
-                    text: "打开桌面";
+                    text: @tr("打开桌面");
                     enabled: !App.switching;
                     clicked => { root.desktop(); }
                 }
                 if !root.item.running: Button {
-                    text: "启动";
+                    text: @tr("启动");
                     enabled: !App.switching;
                     clicked => { root.start(); }
                 }
                 if root.item.running: Button {
-                    text: "停止";
+                    text: @tr("停止");
                     enabled: !App.switching;
                     clicked => { root.stop(); }
                 }
                 Button {
-                    text: "打开命令行";
+                    text: @tr("打开命令行");
                     icon: Icons.terminal;
                     icon-only: true;
                     clicked => { root.terminal(); }
                 }
                 Button {
-                    text: "打开 C 盘";
+                    text: @tr("打开 C 盘");
                     icon: Icons.folder;
                     icon-only: true;
                     clicked => { root.files(); }
@@ -120,13 +120,13 @@ export component InstancesPage inherits VerticalLayout {
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: 2px;
-            PageTitle { text: "实例"; }
+            PageTitle { text: @tr("page" => "实例"); }
             SoftLabel { text: App.summary; font-size: Theme.body; }
         }
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
-            Button { text: "新建实例"; primary: true; clicked => { App.wizard-start(0); } }
+            Button { text: @tr("新建实例"); primary: true; clicked => { App.wizard-start(0); } }
         }
     }
     Rectangle { height: 8px; }

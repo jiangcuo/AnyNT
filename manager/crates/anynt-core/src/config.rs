@@ -19,6 +19,7 @@ pub enum StorageKind {
 }
 
 impl StorageKind {
+    /// For `anyntctl`, whose own output is only in Chinese.
     pub fn label(self) -> &'static str {
         match self {
             StorageKind::ReflinkCow => "Reflink COW",
@@ -41,6 +42,7 @@ pub enum SnapshotKind {
 }
 
 impl SnapshotKind {
+    /// For `anyntctl`, whose own output is only in Chinese.
     pub fn label(self) -> &'static str {
         match self {
             SnapshotKind::ReflinkFull => "COW 完整",

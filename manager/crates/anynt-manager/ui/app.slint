@@ -66,8 +66,14 @@ export global App {
     // ---- Window ----
     in-out property <Page> page: Page.instances;
     in-out property <int> theme-mode: 0;
+    /// 0 = follow the system, 1 = Chinese, 2 = English
+    in-out property <int> language-choice: 0;
+    in property <bool> english: false;
+    /// The width of the drop-down boxes. The names of the code pages are longer in English.
+    out property <length> choice-width: english ? 250px : 190px;
     in property <bool> is-loongarch: false;
     callback theme-changed();
+    callback language-changed();
     callback page-opened();
 
     in-out property <string> toast-text;

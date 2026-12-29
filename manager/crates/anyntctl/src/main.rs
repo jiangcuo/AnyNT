@@ -1,4 +1,5 @@
 use anynt_core::config::{DriveMount, SnapshotKind};
+use anynt_core::lang::{self, Language};
 use anynt_core::storage::format_bytes;
 use anynt_core::{host_engine_label, runtime, setup, storage, Manager};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -151,6 +152,8 @@ enum SnapshotCmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Only for the messages of the core. What this file prints has one language.
+    lang::set_current(Language::of_system());
     match run(cli) {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {

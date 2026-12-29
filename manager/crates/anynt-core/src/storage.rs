@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::{SnapshotKind, SnapshotMeta, StorageKind};
-use crate::{CoreError, Result};
+use crate::{text, CoreError, Result};
 use chrono::Utc;
 
 /// Probe whether `dir`'s filesystem supports instant zero-copy reflink (`FICLONE` / Btrfs / XFS).
@@ -100,8 +100,9 @@ pub fn filesystem_label(path: &Path) -> String {
 /// falling back to a recursive Rust copy on non-Linux or if `cp` is unavailable.
 pub fn copy_tree_cow(src: &Path, dst: &Path) -> Result<()> {
     if !src.exists() {
-        return Err(CoreError::Other(format!(
+        return Err(CoreError::Other(text!(
             "源目录不存在: {}",
+            "Source folder not found: {}",
             src.display()
         )));
     }
@@ -215,8 +216,9 @@ pub fn create_snapshot_files(
     requested_kind: Option<SnapshotKind>,
 ) -> Result<SnapshotMeta> {
     if !rootfs.exists() {
-        return Err(CoreError::Other(format!(
+        return Err(CoreError::Other(text!(
             "RootFS 不存在: {}",
+            "Root file system not found: {}",
             rootfs.display()
         )));
     }
@@ -279,7 +281,10 @@ pub fn restore_snapshot_files(rootfs: &Path, snap_dir: &Path, kind: SnapshotKind
         SnapshotKind::ReflinkFull | SnapshotKind::FullCopy => {
             let src = snap_dir.join("rootfs");
             if !src.exists() {
-                return Err(CoreError::Other("快照数据损坏: 缺少 rootfs 目录".into()));
+                return Err(CoreError::Other(text!(
+                    "快照数据损坏: 缺少 rootfs 目录",
+                    "The snapshot is damaged: its rootfs folder is missing"
+                )));
             }
             let backup = rootfs.with_extension("restore_old");
             if backup.exists() {
@@ -303,7 +308,10 @@ pub fn restore_snapshot_files(rootfs: &Path, snap_dir: &Path, kind: SnapshotKind
         SnapshotKind::FastState => {
             let state_root = snap_dir.join("state");
             if !state_root.exists() {
-                return Err(CoreError::Other("快照数据损坏: 缺少 state 目录".into()));
+                return Err(CoreError::Other(text!(
+                    "快照数据损坏: 缺少 state 目录",
+                    "The snapshot is damaged: its state folder is missing"
+                )));
             }
             for rel in ["Windows/System32/config", "Users", "ProgramData"] {
                 let src = state_root.join(rel);

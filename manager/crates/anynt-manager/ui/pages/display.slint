@@ -7,58 +7,58 @@ export component DisplayPage inherits VerticalLayout {
     spacing: 6px;
     alignment: start;
 
-    PageTitle { text: "显示与声音"; }
-    SectionTitle { text: "显示"; }
+    PageTitle { text: @tr("显示与声音"); }
+    SectionTitle { text: @tr("显示"); }
 
     SettingRow {
         icon: Icons.aspect;
-        title: "分辨率";
-        help: "Windows 桌面的大小";
+        title: @tr("分辨率");
+        help: @tr("Windows 桌面的大小");
         ComboBox {
-            width: 190px;
+            width: App.choice-width;
             model: App.resolutions;
             current-index <=> App.set-resolution;
-            accessible-label: "分辨率";
+            accessible-label: @tr("分辨率");
             // The last choice only opens the row below.
             selected => { if (App.set-resolution < App.resolutions.length - 1) { App.settings-changed(); } }
         }
     }
     if App.set-resolution == App.resolutions.length - 1: SettingRow {
         icon: Icons.edit;
-        title: "自定义大小";
-        help: "宽 640 到 7680，高 480 到 4320";
+        title: @tr("自定义大小");
+        help: @tr("宽 640 到 7680，高 480 到 4320");
         HorizontalLayout {
             spacing: 8px;
-            LineEdit { width: 84px; input-type: number; text <=> App.set-width; accessible-label: "宽"; accepted => { App.settings-changed(); } }
+            LineEdit { width: 84px; input-type: number; text <=> App.set-width; accessible-label: @tr("宽"); accepted => { App.settings-changed(); } }
             SoftLabel { text: "×"; }
-            LineEdit { width: 84px; input-type: number; text <=> App.set-height; accessible-label: "高"; accepted => { App.settings-changed(); } }
-            Button { text: "应用"; clicked => { App.settings-changed(); } }
+            LineEdit { width: 84px; input-type: number; text <=> App.set-height; accessible-label: @tr("高"); accepted => { App.settings-changed(); } }
+            Button { text: @tr("应用"); clicked => { App.settings-changed(); } }
         }
     }
     SettingRow {
         icon: Icons.zoom;
-        title: "缩放";
-        help: "文字和图标太小时调大";
+        title: @tr("缩放");
+        help: @tr("文字和图标太小时调大");
         ComboBox {
-            width: 190px;
+            width: App.choice-width;
             model: App.scales;
             current-index <=> App.set-scale;
-            accessible-label: "缩放";
+            accessible-label: @tr("缩放");
             selected => { App.settings-changed(); }
         }
     }
     SettingRow {
         icon: Icons.gpu;
-        title: "显卡加速";
-        help: "画面花屏或程序闪退时可以关闭";
-        Switch { checked <=> App.set-gpu; accessible-label: "显卡加速"; toggled => { App.settings-changed(); } }
+        title: @tr("显卡加速");
+        help: @tr("画面花屏或程序闪退时可以关闭");
+        Switch { checked <=> App.set-gpu; accessible-label: @tr("显卡加速"); toggled => { App.settings-changed(); } }
     }
 
-    SectionTitle { text: "声音"; }
+    SectionTitle { text: @tr("声音"); }
     SettingRow {
         icon: Icons.volume;
-        title: "声音";
-        help: "把 Windows 里的声音播放到本机";
-        Switch { checked <=> App.set-audio; accessible-label: "声音"; toggled => { App.settings-changed(); } }
+        title: @tr("声音");
+        help: @tr("把 Windows 里的声音播放到本机");
+        Switch { checked <=> App.set-audio; accessible-label: @tr("声音"); toggled => { App.settings-changed(); } }
     }
 }

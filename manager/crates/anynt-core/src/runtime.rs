@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{InstanceConfig, ManagerPaths};
-use crate::{CoreError, HostBinaries, Result};
+use crate::{text, CoreError, HostBinaries, Result};
 
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
@@ -188,7 +188,7 @@ fn read_proc_rss_bytes(statm_path: &Path) -> u64 {
 #[cfg(target_os = "linux")]
 fn extract_windows_prog_label(args: &[String], is_session_host: bool) -> String {
     if is_session_host {
-        return "anynt (会话守护)".to_string();
+        return text!("anynt (会话守护)", "anynt (session host)").to_string();
     }
     // Find last non-flag argument that looks like a Windows program or --child.
     if args.iter().any(|a| a == "--child") {
@@ -198,7 +198,7 @@ fn extract_windows_prog_label(args: &[String], is_session_host: bool) -> String 
                 return short_win_name(last);
             }
         }
-        return "Windows 子进程".to_string();
+        return text!("Windows 子进程", "Windows child process").to_string();
     }
     for a in args.iter().skip(1).rev() {
         if a.ends_with(".exe") || a.ends_with(".EXE") || a.contains('\\') {
@@ -247,8 +247,9 @@ pub fn start_session_background(
     }
 
     if !cfg.rootfs_path.exists() {
-        return Err(CoreError::Other(format!(
+        return Err(CoreError::Other(text!(
             "实例目录不存在: {}",
+            "Instance folder not found: {}",
             cfg.rootfs_path.display()
         )));
     }
@@ -322,7 +323,7 @@ pub fn start_session_background(
 
     let child = cmd
         .spawn()
-        .map_err(|e| CoreError::Other(format!("启动 anynt 会话失败: {e}")))?;
+        .map_err(|e| CoreError::Other(text!("启动 anynt 会话失败: {e}", "Could not start the anynt session: {e}")))?;
     let pid = child.id();
     let _ = fs::write(paths.pid_file(&cfg.id), format!("{pid}\n"));
 
@@ -332,9 +333,10 @@ pub fn start_session_background(
             break;
         }
         if !pid_alive(pid) {
-            return Err(CoreError::Other(
-                "anynt 会话启动后立即退出，请查看日志排查".into(),
-            ));
+            return Err(CoreError::Other(text!(
+                "anynt 会话启动后立即退出，请查看日志排查",
+                "The anynt session ended right after its start. The log may tell why."
+            )));
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -387,7 +389,7 @@ pub fn kill_single_process(pid: u32) -> Result<()> {
     {
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         if rc != 0 {
-            return Err(CoreError::Other(format!("无法结束进程 PID {pid}")));
+            return Err(CoreError::Other(text!("无法结束进程 PID {pid}", "Could not end the process with PID {pid}")));
         }
     }
     Ok(())
@@ -448,7 +450,7 @@ pub fn launch_desktop_viewer(
     }
 
     cmd.spawn()
-        .map_err(|e| CoreError::Other(format!("启动 pntview 失败: {e}")))?;
+        .map_err(|e| CoreError::Other(text!("启动 pntview 失败: {e}", "Could not start pntview: {e}")))?;
     Ok(())
 }
 
@@ -511,9 +513,10 @@ pub fn open_terminal_window(cfg: &InstanceConfig, bins: &HostBinaries, program: 
             return Ok(());
         }
     }
-    Err(CoreError::Other(
-        "未找到可用终端模拟器 (x-terminal-emulator / gnome-terminal / konsole / xterm)".into(),
-    ))
+    Err(CoreError::Other(text!(
+        "未找到可用终端模拟器 (x-terminal-emulator / gnome-terminal / konsole / xterm)",
+        "No terminal program found (x-terminal-emulator / gnome-terminal / konsole / xterm)"
+    )))
 }
 
 /// Whether a program on drive C: is a console program, from the subsystem in its PE header.
@@ -617,7 +620,12 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| CoreError::Other(format!("无法打开文件管理器 ({opener}): {e}")))?;
+        .map_err(|e| {
+            CoreError::Other(text!(
+                "无法打开文件管理器 ({opener}): {e}",
+                "Could not open the file manager ({opener}): {e}"
+            ))
+        })?;
     Ok(())
 }
 

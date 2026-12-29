@@ -32,7 +32,7 @@ component InstanceHeader inherits HorizontalLayout {
         HorizontalLayout {
             spacing: 6px;
             VerticalLayout { alignment: center; StatusDot { on: App.sel.running; } }
-            SoftLabel { horizontal-stretch: 1; text: App.sel.running ? "运行中" : "已停止"; overflow: elide; }
+            SoftLabel { horizontal-stretch: 1; text: App.sel.running ? @tr("运行中") : @tr("已停止"); overflow: elide; }
         }
     }
 }
@@ -42,7 +42,7 @@ component PageScroller inherits ScrollView {
 }
 
 export component MainWindow inherits Window {
-    title: "AnyNT 管理器";
+    title: @tr("AnyNT 管理器");
     icon: Icons.logo;
     preferred-width: 1040px;
     preferred-height: 720px;
@@ -66,9 +66,9 @@ export component MainWindow inherits Window {
                     Image { source: Icons.logo; width: 56px; height: 56px; accessible-role: none; }
                 }
                 Rectangle { height: 6px; }
-                Text { text: "添加第一个 Windows"; color: Theme.text; font-size: 26px; font-weight: 600; }
+                Text { text: @tr("添加第一个 Windows"); color: Theme.text; font-size: 26px; font-weight: 600; }
                 SoftLabel {
-                    text: "不用虚拟机，直接在 Linux 上运行 Windows 11 的桌面和程序。";
+                    text: @tr("不用虚拟机，直接在 Linux 上运行 Windows 11 的桌面和程序。");
                     font-size: Theme.body;
                     wrap: word-wrap;
                 }
@@ -91,19 +91,19 @@ export component MainWindow inherits Window {
             spacing: 3px;
             InstanceHeader {}
             Rectangle { height: 6px; }
-            NavItem { icon: Icons.home; text: "概览"; selected: App.page == Page.overview; clicked => { App.page = Page.overview; } }
-            NavItem { icon: Icons.apps; text: "应用"; selected: App.page == Page.apps; clicked => { App.page = Page.apps; } }
-            NavItem { icon: Icons.history; text: "快照"; selected: App.page == Page.snapshots; clicked => { App.page = Page.snapshots; } }
-            NavItem { icon: Icons.folder; text: "共享与光驱"; selected: App.page == Page.sharing; clicked => { App.page = Page.sharing; } }
-            NavItem { icon: Icons.sliders; text: "显示与声音"; selected: App.page == Page.display; clicked => { App.page = Page.display; } }
-            NavItem { icon: Icons.wrench; text: "高级"; selected: App.page == Page.advanced; clicked => { App.page = Page.advanced; } }
-            NavItem { icon: Icons.log; text: "日志"; selected: App.page == Page.logs; clicked => { App.page = Page.logs; } }
+            NavItem { icon: Icons.home; text: @tr("概览"); selected: App.page == Page.overview; clicked => { App.page = Page.overview; } }
+            NavItem { icon: Icons.apps; text: @tr("page" => "应用"); selected: App.page == Page.apps; clicked => { App.page = Page.apps; } }
+            NavItem { icon: Icons.history; text: @tr("快照"); selected: App.page == Page.snapshots; clicked => { App.page = Page.snapshots; } }
+            NavItem { icon: Icons.folder; text: @tr("共享与光驱"); selected: App.page == Page.sharing; clicked => { App.page = Page.sharing; } }
+            NavItem { icon: Icons.sliders; text: @tr("显示与声音"); selected: App.page == Page.display; clicked => { App.page = Page.display; } }
+            NavItem { icon: Icons.wrench; text: @tr("高级"); selected: App.page == Page.advanced; clicked => { App.page = Page.advanced; } }
+            NavItem { icon: Icons.log; text: @tr("日志"); selected: App.page == Page.logs; clicked => { App.page = Page.logs; } }
             Rectangle { vertical-stretch: 1; }
             Rectangle {
                 height: 9px;
                 Rectangle { y: 0; height: 1px; x: 8px; width: parent.width - 16px; background: Theme.card-border; }
             }
-            NavItem { icon: Icons.back; text: "返回实例列表"; clicked => { App.page = Page.instances; } }
+            NavItem { icon: Icons.back; text: @tr("返回实例列表"); clicked => { App.page = Page.instances; } }
         }
 
         // ---- Page ----
@@ -115,9 +115,9 @@ export component MainWindow inherits Window {
                 padding-right: Theme.gutter;
                 vertical-stretch: 0;
                 InfoStrip {
-                    text: "新设置要重启实例后才生效。";
+                    text: @tr("新设置要重启实例后才生效。");
                     Button {
-                        text: "重启";
+                        text: @tr("重启");
                         enabled: !App.switching;
                         clicked => { App.ask(Question.restart, "", App.sel.name); }
                     }
