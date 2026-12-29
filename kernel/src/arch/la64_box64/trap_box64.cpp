@@ -176,6 +176,8 @@ void context_to_uc(const Context& c, TrapContext* uc) {
         r.rflags = (r.rflags & ~u64{x64abi::kUserEFlagsMask}) |
                    (c.EFlags & x64abi::kUserEFlagsMask) | x64abi::kDefaultEFlags;
         r.seg_cs = (g_wow && c.SegCs == x64abi::kSegCs32) ? x64abi::kSegCs32 : x64abi::kSegCs;
+    } else {
+        r.seg_cs = (g_wow && r.seg_cs == x64abi::kSegCs32) ? x64abi::kSegCs32 : x64abi::kSegCs;
     }
     if ((fl & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
         for (int i = 0; i < 16; ++i) {
@@ -269,6 +271,7 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     cb.gpr[BOX64_REG_RSP] = sp;
     cb.rip = g_ntdll.KiUserCallbackDispatcher;
     cb.rflags = (cb.rflags & ~0x400ull) | x64abi::kDefaultEFlags;
+    cb.seg_cs = x64abi::kSegCs;
     box64_cpu_set_regs(emu, &cb);
 
     box64_cpu_run(emu);
@@ -304,6 +307,7 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
     gc.gpr[BOX64_REG_RSP] = sp;
     gc.rip = fn;
     gc.rflags = (gc.rflags & ~0x400ull) | x64abi::kDefaultEFlags;
+    gc.seg_cs = x64abi::kSegCs;
 
     size_t idx = 0;
     for (u64 a : args) {
@@ -604,6 +608,7 @@ void trap_thread_init(Thread* th) {
     init.fs_base = g_wow ? (th->teb + kWowTeb) : 0;
     box64_cpu_set_regs(emu, &init);
     box64_cpu_set_gs_base(emu, th->teb);
+    if (g_wow) box64_cpu_set_fs_base(emu, th->teb + kWowTeb);
 
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
         box64_cpu_run(emu);

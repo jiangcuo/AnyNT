@@ -22,6 +22,7 @@
 
 #include "boot.hpp"
 #include "fs.hpp"
+#include "image.hpp"
 #include "log.hpp"
 #include "vm.hpp"
 
@@ -43,6 +44,9 @@ constexpr char16_t kVersion[] = u"6.0.28000.1643!";
 constexpr char16_t kDll[] = u"comctl32.dll";
 constexpr char16_t kIdentity[] =
     u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"amd64\","
+    u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.28000.1643\"";
+constexpr char16_t kIdentityWow[] =
+    u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"x86\","
     u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.28000.1643\"";
 #else
 constexpr char16_t kVersion[] = u"6.0.26100.4202!";
@@ -554,7 +558,11 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
     // Section 1: what is known of each assembly.
     u32 info = o.reserve(0x2C), info_list = o.reserve(2 * 0x18);
     for (u32 i = 0; i < 2; ++i) {
+#if defined(POCKETNT_X64_GUEST)
+        std::u16string id = i ? (g_wow ? kIdentityWow : kIdentity) : u"PocketNT.Program,type=\"win32\",version=\"1.0.0.0\"";
+#else
         std::u16string id = i ? kIdentity : u"PocketNT.Program,type=\"win32\",version=\"1.0.0.0\"";
+#endif
         u32 name = o.str(id), bytes = static_cast<u32>(id.size() * 2);
         u32 d = o.reserve(0x78);
         o.put(d, {0x78, i ? 0u : 1u, bytes, name - info});
