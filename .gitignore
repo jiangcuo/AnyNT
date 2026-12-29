@@ -21,6 +21,7 @@ handoff.md
 tasks/
 *.log
 build-apk/
+manager/target/
 *.jks
 *.keystore
 *.p12

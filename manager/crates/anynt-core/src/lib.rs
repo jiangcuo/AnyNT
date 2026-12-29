@@ -1,0 +1,504 @@
+pub mod apps;
+pub mod config;
+pub mod runtime;
+pub mod setup;
+pub mod storage;
+
+use chrono::Utc;
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+use crate::config::{sanitize_slug, InstanceConfig, ManagerPaths, SnapshotKind, SnapshotMeta, StorageKind};
+use crate::runtime::RuntimeStatus;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("配置序列化错误: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("找不到实例: {0}")]
+    InstanceNotFound(String),
+    #[error("实例已存在: {0}")]
+    InstanceExists(String),
+    #[error("找不到 AnyNT 程序 `{0}`，请设置 ANYNT_BIN_DIR 或将 build 目录加入 PATH")]
+    MissingBinary(String),
+    #[error("实例正在运行，请先停止后再执行此操作")]
+    InstanceRunning,
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, CoreError>;
+
+/// Discovered host paths to AnyNT C++ binaries and self-built Windows guest PE overlays.
+#[derive(Debug, Clone, Default)]
+pub struct HostBinaries {
+    pub anynt: Option<PathBuf>,
+    pub pntsetup: Option<PathBuf>,
+    pub pntview: Option<PathBuf>,
+    pub pntgpu: Option<PathBuf>,
+    pub pntsound: Option<PathBuf>,
+    /// Directory containing 64-bit AnyNT guest PE files (pntshell.exe, pntd3d/audio/vk/sxs/wincredui.dll).
+    pub guest_system32: Option<PathBuf>,
+    /// Directory containing 32-bit WOW64 AnyNT guest DLLs.
+    pub guest_syswow64: Option<PathBuf>,
+}
+
+impl HostBinaries {
+    pub fn discover() -> Self {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(dir) = std::env::var("ANYNT_BIN_DIR") {
+            if !dir.trim().is_empty() {
+                search_dirs.push(PathBuf::from(dir));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                search_dirs.push(dir.to_path_buf());
+                // Packaged FHS layout: <prefix>/bin/anynt-manager -> <prefix>/libexec/anynt
+                if let Some(prefix) = dir.parent() {
+                    let libexec = prefix.join("libexec/anynt");
+                    if libexec.is_dir() {
+                        search_dirs.push(libexec);
+                    }
+                }
+                // Common dev layout: AnyNT/manager/target/release/anynt-manager -> AnyNT/build
+                for ancestor in dir.ancestors().take(5) {
+                    let b = ancestor.join("build");
+                    if b.is_dir() {
+                        search_dirs.push(b);
+                    }
+                }
+            }
+        }
+        search_dirs.push(PathBuf::from("/usr/libexec/anynt"));
+        search_dirs.push(PathBuf::from("/usr/local/libexec/anynt"));
+        if let Ok(cwd) = std::env::current_dir() {
+            for ancestor in cwd.ancestors().take(4) {
+                let b = ancestor.join("build");
+                if b.is_dir() {
+                    search_dirs.push(b);
+                }
+            }
+        }
+        search_dirs.push(PathBuf::from("/root/AnyNT/build"));
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+        search_dirs.push(PathBuf::from("/usr/bin"));
+        if let Ok(path_env) = std::env::var("PATH") {
+            for p in std::env::split_paths(&path_env) {
+                search_dirs.push(p);
+            }
+        }
+
+        let find = |name: &str| -> Option<PathBuf> {
+            for d in &search_dirs {
+                let p = d.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        };
+
+        let mut guest_roots: Vec<PathBuf> = Vec::new();
+        if let Ok(dir) = std::env::var("ANYNT_GUEST_DIR") {
+            if !dir.trim().is_empty() {
+                guest_roots.push(PathBuf::from(dir));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if let Some(prefix) = dir.parent() {
+                    guest_roots.push(prefix.join("share/anynt/guest"));
+                }
+                for ancestor in dir.ancestors().take(5) {
+                    guest_roots.push(ancestor.join("build"));
+                }
+            }
+        }
+        guest_roots.push(PathBuf::from("/usr/share/anynt/guest"));
+        guest_roots.push(PathBuf::from("/usr/local/share/anynt/guest"));
+        guest_roots.push(PathBuf::from("/root/AnyNT/build"));
+
+        let find_dir = |subs: &[&str]| -> Option<PathBuf> {
+            for r in &guest_roots {
+                for sub in subs {
+                    let p = r.join(sub);
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        };
+
+        Self {
+            anynt: find("anynt").or_else(|| find("pocketnt")),
+            pntsetup: find("pntsetup"),
+            pntview: find("pntview"),
+            pntgpu: find("pntgpu"),
+            pntsound: find("pntsound"),
+            guest_system32: find_dir(&["System32", "guest64"]),
+            guest_syswow64: find_dir(&["SysWOW64", "guest32"]),
+        }
+    }
+}
+
+/// Host architecture & engine description shown in the manager UI.
+pub fn host_engine_label() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x86_64 SUD"
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        "LoongArch64 Box64 + LBT"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "ARM64"
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64", target_arch = "aarch64")))]
+    {
+        std::env::consts::ARCH
+    }
+}
+
+/// High-level facade shared by both `anyntctl` CLI and `anynt-manager` Slint UI.
+#[derive(Debug, Clone)]
+pub struct Manager {
+    pub paths: ManagerPaths,
+    pub bins: HostBinaries,
+}
+
+impl Manager {
+    pub fn open() -> Result<Self> {
+        let paths = ManagerPaths::discover();
+        paths.ensure_layout()?;
+        let bins = HostBinaries::discover();
+        Ok(Self { paths, bins })
+    }
+
+    pub fn list_instances(&self) -> Result<Vec<InstanceConfig>> {
+        self.paths.list_configs()
+    }
+
+    pub fn get_instance(&self, id: &str) -> Result<InstanceConfig> {
+        self.paths.load_config(id)
+    }
+
+    pub fn save_instance(&self, cfg: &InstanceConfig) -> Result<()> {
+        self.paths.save_config(cfg)
+    }
+
+    pub fn runtime_status(&self, cfg: &InstanceConfig) -> RuntimeStatus {
+        runtime::inspect_runtime(cfg, &self.paths)
+    }
+
+    /// Generate a unique instance slug from a display name.
+    pub fn unique_id(&self, name: &str) -> String {
+        let base = sanitize_slug(name);
+        if !self.paths.config_file(&base).exists() {
+            return base;
+        }
+        for i in 2..1000 {
+            let cand = format!("{base}-{i}");
+            if !self.paths.config_file(&cand).exists() {
+                return cand;
+            }
+        }
+        format!("{base}-{}", Utc::now().timestamp() % 100000)
+    }
+
+    /// Import an existing Windows rootfs directory (either linked in-place or copied into managed storage).
+    pub fn import_directory(
+        &self,
+        name: &str,
+        source_dir: &Path,
+        copy_into_managed: bool,
+    ) -> Result<InstanceConfig> {
+        if !source_dir.is_dir() {
+            return Err(CoreError::Other(format!(
+                "目录不存在: {}",
+                source_dir.display()
+            )));
+        }
+        let id = self.unique_id(name);
+        let (storage, rootfs_path) = if copy_into_managed {
+            let dst = self.paths.managed_rootfs(&id);
+            let kind = storage::detect_storage_kind(&self.paths.instances_dir());
+            storage::copy_tree_cow(source_dir, &dst)?;
+            (kind, dst)
+        } else {
+            let abs = fs::canonicalize(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+            (StorageKind::ExternalLink, abs)
+        };
+
+        let mut cfg = InstanceConfig::new(id, name.trim().to_string(), storage, rootfs_path);
+        let summary = storage::inspect_rootfs(&cfg.rootfs_path);
+        cfg.wow64_enabled = summary.has_wow64;
+        if summary.has_wow64 {
+            cfg.os_label = "Windows 11 x64 + WOW64".into();
+        }
+        self.paths.save_config(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Extract a brand-new instance from a Windows `.iso`, `.esd`, or `.wim` via `pntsetup`.
+    pub fn create_from_image<F>(
+        &self,
+        name: &str,
+        image_path: &Path,
+        edition_selector: &str,
+        os_label: Option<String>,
+        include_edge: bool,
+        on_progress: F,
+    ) -> Result<InstanceConfig>
+    where
+        F: FnMut(u64, u64, &str),
+    {
+        let pntsetup = self
+            .bins
+            .pntsetup
+            .as_ref()
+            .ok_or_else(|| CoreError::MissingBinary("pntsetup".into()))?;
+        let id = self.unique_id(name);
+        let rootfs = self.paths.managed_rootfs(&id);
+        let storage = storage::detect_storage_kind(&self.paths.instances_dir());
+
+        if let Err(e) = setup::extract_rootfs(
+            pntsetup,
+            image_path,
+            edition_selector,
+            &rootfs,
+            include_edge,
+            on_progress,
+        ) {
+            let _ = fs::remove_dir_all(self.paths.instance_dir(&id));
+            return Err(e);
+        }
+
+        let mut cfg = InstanceConfig::new(id, name.trim().to_string(), storage, rootfs);
+        if let Some(lbl) = os_label {
+            if !lbl.trim().is_empty() {
+                cfg.os_label = lbl;
+            }
+        }
+        let summary = storage::inspect_rootfs(&cfg.rootfs_path);
+        cfg.wow64_enabled = summary.has_wow64;
+        self.paths.save_config(&cfg)?;
+        let _ = self.sync_guest_drivers(&cfg.id);
+        Ok(cfg)
+    }
+
+    /// Import a `.tar` / `.tar.gz` / `.tar.zst` rootfs archive as a new managed instance.
+    pub fn create_from_archive(&self, name: &str, archive_path: &Path) -> Result<InstanceConfig> {
+        let id = self.unique_id(name);
+        let rootfs = self.paths.managed_rootfs(&id);
+        let storage = storage::detect_storage_kind(&self.paths.instances_dir());
+        if let Err(e) = setup::extract_tar_rootfs(archive_path, &rootfs) {
+            let _ = fs::remove_dir_all(self.paths.instance_dir(&id));
+            return Err(e);
+        }
+        let mut cfg = InstanceConfig::new(id, name.trim().to_string(), storage, rootfs);
+        let summary = storage::inspect_rootfs(&cfg.rootfs_path);
+        cfg.wow64_enabled = summary.has_wow64;
+        self.paths.save_config(&cfg)?;
+        let _ = self.sync_guest_drivers(&cfg.id);
+        Ok(cfg)
+    }
+
+    /// Clone an existing instance into a new managed instance (uses reflink COW when available).
+    pub fn clone_instance(&self, src_id: &str, new_name: &str) -> Result<InstanceConfig> {
+        let src = self.get_instance(src_id)?;
+        let new_id = self.unique_id(new_name);
+        let dst_rootfs = self.paths.managed_rootfs(&new_id);
+        let storage = storage::detect_storage_kind(&self.paths.instances_dir());
+
+        storage::copy_tree_cow(&src.rootfs_path, &dst_rootfs)?;
+
+        let mut cfg = src.clone();
+        cfg.id = new_id.clone();
+        cfg.name = new_name.trim().to_string();
+        cfg.storage = storage;
+        cfg.rootfs_path = dst_rootfs;
+        cfg.session_name = format!("anynt_{}", sanitize_slug(&new_id));
+        cfg.created_at = Utc::now();
+        cfg.snapshots.clear();
+        self.paths.save_config(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Delete an instance. If `storage == ExternalLink`, ONLY removes manager metadata and
+    /// NEVER deletes the user's external rootfs directory!
+    pub fn delete_instance(&self, id: &str) -> Result<()> {
+        let cfg = self.get_instance(id)?;
+        if self.runtime_status(&cfg).running {
+            return Err(CoreError::InstanceRunning);
+        }
+        let inst_dir = self.paths.instance_dir(id);
+        if inst_dir.exists() {
+            fs::remove_dir_all(&inst_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Create a snapshot of an instance.
+    pub fn create_snapshot(
+        &self,
+        id: &str,
+        snap_name: &str,
+        note: &str,
+        kind: Option<SnapshotKind>,
+    ) -> Result<SnapshotMeta> {
+        let mut cfg = self.get_instance(id)?;
+        let snap_id = format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            sanitize_slug(snap_name)
+        );
+        let snap_dir = self.paths.snapshot_dir(id, &snap_id);
+        let meta = storage::create_snapshot_files(
+            &cfg.rootfs_path,
+            &snap_dir,
+            snap_name.trim().to_string(),
+            note.trim().to_string(),
+            kind,
+        )?;
+        cfg.snapshots.insert(0, meta.clone());
+        self.paths.save_config(&cfg)?;
+        Ok(meta)
+    }
+
+    /// Restore an instance to a saved snapshot (auto-stops if running).
+    pub fn restore_snapshot(&self, id: &str, snap_id: &str) -> Result<()> {
+        let cfg = self.get_instance(id)?;
+        let meta = cfg
+            .snapshots
+            .iter()
+            .find(|s| s.id == snap_id)
+            .cloned()
+            .ok_or_else(|| CoreError::Other(format!("找不到快照: {snap_id}")))?;
+        if self.runtime_status(&cfg).running {
+            runtime::stop_session(&cfg, &self.paths, false)?;
+        }
+        let snap_dir = self.paths.snapshot_dir(id, snap_id);
+        storage::restore_snapshot_files(&cfg.rootfs_path, &snap_dir, meta.kind)?;
+        Ok(())
+    }
+
+    /// Delete a saved snapshot.
+    pub fn delete_snapshot(&self, id: &str, snap_id: &str) -> Result<()> {
+        let mut cfg = self.get_instance(id)?;
+        let snap_dir = self.paths.snapshot_dir(id, snap_id);
+        if snap_dir.exists() {
+            fs::remove_dir_all(&snap_dir)?;
+        }
+        cfg.snapshots.retain(|s| s.id != snap_id);
+        self.paths.save_config(&cfg)?;
+        Ok(())
+    }
+
+    /// Clone a full snapshot directly into a brand-new instance.
+    pub fn clone_from_snapshot(
+        &self,
+        id: &str,
+        snap_id: &str,
+        new_name: &str,
+    ) -> Result<InstanceConfig> {
+        let src = self.get_instance(id)?;
+        let meta = src
+            .snapshots
+            .iter()
+            .find(|s| s.id == snap_id)
+            .cloned()
+            .ok_or_else(|| CoreError::Other(format!("找不到快照: {snap_id}")))?;
+        let snap_dir = self.paths.snapshot_dir(id, snap_id);
+
+        let new_id = self.unique_id(new_name);
+        let dst_rootfs = self.paths.managed_rootfs(&new_id);
+        let storage = storage::detect_storage_kind(&self.paths.instances_dir());
+
+        match meta.kind {
+            SnapshotKind::ReflinkFull | SnapshotKind::FullCopy => {
+                storage::copy_tree_cow(&snap_dir.join("rootfs"), &dst_rootfs)?;
+            }
+            SnapshotKind::FastState => {
+                // Clone base rootfs first, then overlay the fast state snapshot onto the clone.
+                storage::copy_tree_cow(&src.rootfs_path, &dst_rootfs)?;
+                storage::restore_snapshot_files(&dst_rootfs, &snap_dir, SnapshotKind::FastState)?;
+            }
+        }
+
+        let mut cfg = src.clone();
+        cfg.id = new_id.clone();
+        cfg.name = new_name.trim().to_string();
+        cfg.storage = storage;
+        cfg.rootfs_path = dst_rootfs;
+        cfg.session_name = format!("anynt_{}", sanitize_slug(&new_id));
+        cfg.created_at = Utc::now();
+        cfg.snapshots.clear();
+        self.paths.save_config(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Clean Windows/browser temporary caches inside an instance (returns freed bytes).
+    pub fn clean_instance_caches(&self, id: &str) -> Result<u64> {
+        let cfg = self.get_instance(id)?;
+        Ok(storage::cleanup_caches(&cfg.rootfs_path, true))
+    }
+
+    /// Overlay AnyNT's self-built Windows Guest PE files (`pntshell.exe`, `pntd3d.dll`, `pntaudio.dll`,
+    /// `pntvk.dll`, `pntsxs.dll`, `pntwincredui.dll`) into the instance's `System32` & `SysWOW64`.
+    pub fn sync_guest_drivers(&self, id: &str) -> Result<usize> {
+        let cfg = self.get_instance(id)?;
+        let mut copied = 0usize;
+        let copy_pe_dir = |src_dir: &Path, dst_sub: &str, count: &mut usize| -> Result<()> {
+            let dst_dir = cfg.rootfs_path.join("Windows").join(dst_sub);
+            fs::create_dir_all(&dst_dir)?;
+            for entry in fs::read_dir(src_dir)? {
+                let entry = entry?;
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("dll") | Some("exe")) {
+                    fs::copy(&p, dst_dir.join(entry.file_name()))?;
+                    *count += 1;
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(ref s32) = self.bins.guest_system32 {
+            copy_pe_dir(s32, "System32", &mut copied)?;
+        }
+        if let Some(ref wow) = self.bins.guest_syswow64 {
+            if cfg.rootfs_path.join("Windows/SysWOW64").is_dir() {
+                copy_pe_dir(wow, "SysWOW64", &mut copied)?;
+            }
+        }
+        Ok(copied)
+    }
+
+    pub fn start_background(&self, id: &str) -> Result<u32> {
+        let cfg = self.get_instance(id)?;
+        runtime::start_session_background(&cfg, &self.paths, &self.bins)
+    }
+
+    pub fn stop(&self, id: &str, force: bool) -> Result<()> {
+        let cfg = self.get_instance(id)?;
+        runtime::stop_session(&cfg, &self.paths, force)
+    }
+
+    pub fn open_desktop(&self, id: &str, run_program: Option<&str>) -> Result<()> {
+        let cfg = self.get_instance(id)?;
+        runtime::launch_desktop_viewer(&cfg, &self.paths, &self.bins, run_program)
+    }
+}

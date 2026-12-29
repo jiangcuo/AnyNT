@@ -1,0 +1,737 @@
+import { ScrollView } from "std-widgets.slint";
+import { Palette, UtmButton, DetailRow, WinLogo } from "theme.slint";
+import { EditionItem, InstanceItem, ProcessItem, QuickAppItem, SnapshotItem } from "types.slint";
+import { WizardModal, SnapshotsModal, SettingsModal, LogsModal, AppsModal } from "dialogs.slint";
+
+export { EditionItem, InstanceItem, ProcessItem, QuickAppItem, SnapshotItem }
+
+export component MainWindow inherits Window {
+    title: "AnyNT Manager";
+    preferred-width: 980px;
+    preferred-height: 660px;
+    min-width: 820px;
+    min-height: 540px;
+    background: Palette.bg_window;
+
+    // ---- Global & Sidebar State ----
+    in property <string> host_engine: "x86_64 SUD";
+    in property <string> host_fs: "ext4";
+    in property <[InstanceItem]> instances: [];
+    in-out property <int> selected_index: -1;
+
+    // ---- Selected Instance Detail (Single-Page UTM View) ----
+    in property <bool> has_selection: false;
+    in property <string> sel_id: "";
+    in property <string> sel_name: "";
+    in property <bool> sel_running: false;
+    in property <bool> sel_viewer_attached: false;
+    in property <string> sel_status_detail: "";
+    in property <string> sel_os_label: "";
+    in property <string> sel_engine_detail: "";
+    in property <string> sel_storage_detail: "";
+    in property <string> sel_rootfs_path: "";
+    in property <string> sel_iso_display: "未挂载 ISO";
+    in property <bool> sel_has_iso: false;
+    in property <string> sel_share_display: "未设置共享目录";
+    in property <bool> sel_has_share: false;
+    in property <int> sel_snapshot_count: 0;
+    in property <bool> sel_has_preview: false;
+    in property <image> sel_preview_image;
+
+    // ---- Toast & Modal Visibility ----
+    in-out property <string> toast_text: "";
+    in-out property <bool> toast_is_error: false;
+
+    in-out property <bool> show_wizard: false;
+    in-out property <int> wiz_mode: 0;
+    in-out property <string> wiz_name: "";
+    in-out property <string> wiz_image_path: "";
+    in property <[EditionItem]> wiz_editions: [];
+    in-out property <int> wiz_edition_idx: 0;
+    in-out property <bool> wiz_include_edge: false;
+    in-out property <string> wiz_import_dir: "";
+    in-out property <bool> wiz_import_copy: false;
+    in-out property <int> wiz_clone_src_idx: 0;
+    in property <bool> wiz_busy: false;
+    in property <string> wiz_progress_text: "";
+    in property <float> wiz_progress_ratio: 0.0;
+
+    in-out property <bool> show_snapshots: false;
+    in property <[SnapshotItem]> snap_items: [];
+    in property <bool> snap_busy: false;
+    in property <string> snap_busy_text: "";
+    in-out property <string> snap_new_name: "";
+    in-out property <string> snap_new_note: "";
+    in-out property <int> snap_new_kind: 0;
+
+    in-out property <bool> show_settings: false;
+    in-out property <string> set_name: "";
+    in-out property <bool> set_gpu: true;
+    in-out property <bool> set_audio: true;
+    in-out property <bool> set_wow64: true;
+    in-out property <string> set_width: "1440";
+    in-out property <string> set_height: "900";
+    in-out property <string> set_dpi: "96";
+    in-out property <string> set_acp: "0";
+    in-out property <int> set_log_level: 0;
+    in-out property <bool> set_box64_dynarec: true;
+
+    in-out property <bool> show_logs: false;
+    in property <[ProcessItem]> log_processes: [];
+    in property <string> log_text: "";
+
+    in-out property <bool> show_apps: false;
+    in property <[QuickAppItem]> quick_apps: [];
+    in-out property <string> custom_exe: "";
+
+    // ---- Callbacks ----
+    callback select_instance(int);
+    callback refresh_all();
+    callback open_wizard();
+    callback start_background();
+    callback stop_instance();
+    callback open_desktop();
+    callback refresh_preview();
+    callback open_terminal();
+    callback open_c_drive();
+    callback clean_caches();
+    callback clone_selected();
+    callback delete_selected();
+
+    callback pick_iso();
+    callback eject_iso();
+    callback pick_share_dir();
+    callback clear_share_dir();
+
+    callback open_snapshots();
+    callback open_settings();
+    callback open_logs();
+    callback open_apps();
+
+    callback wiz_browse_image();
+    callback wiz_browse_import_dir();
+    callback wiz_submit_extract();
+    callback wiz_submit_import();
+    callback wiz_submit_clone();
+
+    callback snap_create();
+    callback snap_restore(string);
+    callback snap_clone(string);
+    callback snap_delete(string);
+
+    callback settings_save();
+    callback logs_refresh();
+    callback logs_kill_pid(int);
+    callback apps_launch(string);
+
+    VerticalLayout {
+        // ---- Top UTM Toolbar ----
+        Rectangle {
+            height: 48px;
+            background: Palette.bg_toolbar;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 9px;
+                padding-bottom: 9px;
+                alignment: space-between;
+
+                // Left brand + New button
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        WinLogo {
+                            icon_size: 18px;
+                            tile_color: Palette.accent;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: "AnyNT";
+                            color: Palette.text_primary;
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 5px;
+                        background: #232836;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px;
+                            Text {
+                                text: root.host_engine + " · " + root.host_fs;
+                                color: Palette.text_secondary;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    UtmButton {
+                        label: "+ 新建";
+                        primary: true;
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        pad_x: 12px;
+                        clicked => { root.open_wizard(); }
+                    }
+                }
+
+                // Right instance toolbar controls
+                if root.has_selection: HorizontalLayout {
+                    spacing: 7px;
+                    alignment: end;
+
+                    if !root.sel_running: UtmButton {
+                        label: "后台启动";
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.start_background(); }
+                    }
+                    if root.sel_running: UtmButton {
+                        label: "停止";
+                        danger: true;
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.stop_instance(); }
+                    }
+                    UtmButton {
+                        label: root.sel_running ? "连接桌面" : "启动桌面";
+                        primary: true;
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.open_desktop(); }
+                    }
+                    UtmButton {
+                        label: "快照 (" + root.sel_snapshot_count + ")";
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.open_snapshots(); }
+                    }
+                    UtmButton {
+                        label: "配置";
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.open_settings(); }
+                    }
+                    UtmButton {
+                        label: "克隆";
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.clone_selected(); }
+                    }
+                    UtmButton {
+                        label: "删除";
+                        danger: true;
+                        enabled: !root.sel_running;
+                        btn_height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.delete_selected(); }
+                    }
+                }
+            }
+
+            Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Palette.border; }
+        }
+
+        // ---- Main Split: Left Sidebar + Right Single-Page UTM Detail ----
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // Left Instance Sidebar
+            Rectangle {
+                width: 248px;
+                background: Palette.bg_sidebar;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        padding-left: 4px; padding-right: 4px;
+                        alignment: space-between;
+                        Text {
+                            text: "WINDOWS 实例 (" + root.instances.length + ")";
+                            color: Palette.text_muted;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: 44px; height: 22px; border-radius: 5px;
+                            background: ref_ta.has-hover ? Palette.bg_card : transparent;
+                            Text { text: "刷新"; color: Palette.text_secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                            ref_ta := TouchArea { mouse-cursor: pointer; clicked => { root.refresh_all(); } }
+                        }
+                    }
+
+                    if root.instances.length == 0: VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: 8px;
+                        padding: 12px;
+                        Text {
+                            text: "暂无实例";
+                            color: Palette.text_secondary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "点击左上角「+ 新建」提取 ISO 或导入已有目录";
+                            color: Palette.text_muted;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    if root.instances.length > 0: ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 4px;
+                            for inst[idx] in root.instances: Rectangle {
+                                height: 58px;
+                                border-radius: 9px;
+                                background: idx == root.selected_index
+                                    ? Palette.bg_selected
+                                    : (item_ta.has-hover ? Palette.bg_card : transparent);
+                                border-width: idx == root.selected_index ? 1px : 0px;
+                                border-color: #3a5485;
+
+                                HorizontalLayout {
+                                    padding-left: 10px; padding-right: 10px;
+                                    spacing: 10px;
+
+                                    Rectangle {
+                                        width: 34px; height: 34px; border-radius: 8px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: inst.running ? #193529 : #212530;
+                                        WinLogo {
+                                            icon_size: 16px;
+                                            tile_color: inst.running ? Palette.success : #64748b;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 3px;
+                                        Text {
+                                            text: inst.name;
+                                            color: Palette.text_primary;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            Rectangle {
+                                                width: 7px; height: 7px; border-radius: 3.5px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: inst.running ? Palette.success : Palette.text_muted;
+                                            }
+                                            Text {
+                                                text: inst.running
+                                                    ? ("后台运行 · " + inst.rss_label)
+                                                    : inst.status_short;
+                                                color: inst.running ? #86efac : Palette.text_muted;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                item_ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select_instance(idx); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { x: parent.width - 1px; width: 1px; height: parent.height; background: Palette.border; }
+            }
+
+            // Right Single-Page UTM Detail View
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Palette.bg_window;
+
+                if !root.has_selection: VerticalLayout {
+                    alignment: center;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        alignment: center;
+                        WinLogo { icon_size: 48px; tile_color: #334155; }
+                    }
+                    Text {
+                        text: "欢迎使用 AnyNT Manager";
+                        color: Palette.text_primary;
+                        font-size: 18px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "原生运行未修改的 Windows 11 x64 与 32 位 WOW64 应用\n支持 ISO/ESD 提取、后台运行、COW/轻量快照与一键克隆";
+                        color: Palette.text_secondary;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        UtmButton {
+                            label: "+ 新建或导入 Windows 实例";
+                            primary: true;
+                            btn_height: 36px;
+                            pad_x: 18px;
+                            clicked => { root.open_wizard(); }
+                        }
+                    }
+                }
+
+                if root.has_selection: ScrollView {
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+
+                        // ---- UTM Hero Preview Card ----
+                        Rectangle {
+                            height: 208px;
+                            border-radius: 12px;
+                            clip: true;
+                            background: @linear-gradient(135deg, #1b2436 0%, #161b26 55%, #1d2230 100%);
+                            border-width: 1px;
+                            border-color: root.sel_running ? #27523c : Palette.border;
+
+                            if root.sel_has_preview: Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: root.sel_preview_image;
+                                image-fit: cover;
+                                opacity: 0.42;
+                            }
+
+                            // Top-left title & running badge
+                            HorizontalLayout {
+                                x: 16px; y: 14px;
+                                width: parent.width - 32px;
+                                height: 42px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    alignment: start;
+                                    spacing: 3px;
+                                    Text {
+                                        text: root.sel_name;
+                                        color: #ffffff;
+                                        font-size: 17px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: root.sel_os_label;
+                                        color: #cbd5e1;
+                                        font-size: 12px;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+                                    Rectangle {
+                                        height: 24px;
+                                        y: 2px;
+                                        border-radius: 12px;
+                                        background: root.sel_running ? #163b29dd : #222630dd;
+                                        border-width: 1px;
+                                        border-color: root.sel_running ? #22c55e88 : Palette.border;
+                                        HorizontalLayout {
+                                            padding-left: 10px; padding-right: 10px; spacing: 6px;
+                                            Rectangle {
+                                                width: 7px; height: 7px; border-radius: 3.5px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: root.sel_running ? Palette.success : Palette.text_muted;
+                                            }
+                                            Text {
+                                                text: root.sel_running
+                                                    ? (root.sel_viewer_attached ? "桌面已连接" : "后台运行中")
+                                                    : "已停止";
+                                                color: root.sel_running ? #86efac : Palette.text_secondary;
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if root.sel_running && !root.sel_viewer_attached: UtmButton {
+                                        label: "抓取预览";
+                                        btn_height: 24px;
+                                        y: 2px;
+                                        pad_x: 9px;
+                                        clicked => { root.refresh_preview(); }
+                                    }
+                                }
+                            }
+
+                            // Center UTM Play / Connect Hero Button
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                y: 20px;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 66px;
+                                        height: 66px;
+                                        border-radius: 33px;
+                                        background: hero_ta.pressed ? #1d4ed8 : hero_ta.has-hover ? #2563eb : #3b82f6ee;
+                                        border-width: 2px;
+                                        border-color: #93c5fd66;
+                                        drop-shadow-blur: 18px;
+                                        drop-shadow-color: #00000088;
+
+                                        // Play triangle (vector Path) or Monitor box
+                                        if !root.sel_running: Path {
+                                            width: 22px; height: 24px;
+                                            x: 24px; y: 21px;
+                                            fill: #ffffff;
+                                            MoveTo { x: 0; y: 0; }
+                                            LineTo { x: 22; y: 12; }
+                                            LineTo { x: 0; y: 24; }
+                                            Close {}
+                                        }
+                                        if root.sel_running: Rectangle {
+                                            width: 30px; height: 22px;
+                                            x: 18px; y: 20px;
+                                            border-radius: 3px;
+                                            border-width: 2.5px;
+                                            border-color: #ffffff;
+                                            background: transparent;
+                                            Rectangle {
+                                                x: 8px; y: 24px; width: 14px; height: 2.5px;
+                                                border-radius: 1px; background: #ffffff;
+                                            }
+                                        }
+
+                                        hero_ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open_desktop(); }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.sel_running
+                                            ? "点击连接桌面窗口 (关闭窗口后仍在后台持续运行)"
+                                            : "点击启动并打开 Windows 桌面";
+                                        color: #dbe3f0;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- Clean UTM 2-Column Metadata Card ----
+                        Rectangle {
+                            border-radius: 10px;
+                            background: Palette.bg_card;
+                            border-width: 1px;
+                            border-color: Palette.border;
+
+                            VerticalLayout {
+                                DetailRow {
+                                    key_text: "运行状态";
+                                    value_text: root.sel_status_detail;
+                                    value_color: root.sel_running ? #86efac : Palette.text_primary;
+                                }
+                                DetailRow {
+                                    key_text: "图形与引擎";
+                                    value_text: root.sel_engine_detail;
+                                }
+                                DetailRow {
+                                    key_text: "存储与快照";
+                                    value_text: root.sel_storage_detail;
+                                }
+                                DetailRow {
+                                    key_text: "RootFS 路径";
+                                    value_text: root.sel_rootfs_path;
+                                    value_color: Palette.text_secondary;
+                                    show_divider: false;
+                                }
+                            }
+                        }
+
+                        // ---- UTM-Signature Inline Mount Controls (ISO E: & Shared Folder D:) ----
+                        Rectangle {
+                            border-radius: 10px;
+                            background: Palette.bg_card;
+                            border-width: 1px;
+                            border-color: Palette.border;
+
+                            VerticalLayout {
+                                // Virtual CD-ROM E:
+                                Rectangle {
+                                    height: 44px;
+                                    HorizontalLayout {
+                                        padding-left: 14px; padding-right: 12px; spacing: 10px;
+                                        Text { width: 96px; text: "虚拟光驱 E:"; color: Palette.text_secondary; font-size: 12.5px; vertical-alignment: center; }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.sel_iso_display;
+                                            color: root.sel_has_iso ? Palette.text_primary : Palette.text_muted;
+                                            font-size: 12.5px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        UtmButton { label: "选择 ISO..."; btn_height: 26px; y: (parent.height - self.height) / 2; pad_x: 10px; clicked => { root.pick_iso(); } }
+                                        if root.sel_has_iso: UtmButton { label: "弹出"; btn_height: 26px; y: (parent.height - self.height) / 2; pad_x: 10px; clicked => { root.eject_iso(); } }
+                                    }
+                                    Rectangle { x: 14px; y: parent.height - 1px; width: parent.width - 28px; height: 1px; background: Palette.border_subtle; }
+                                }
+
+                                // Shared Folder D:
+                                Rectangle {
+                                    height: 44px;
+                                    HorizontalLayout {
+                                        padding-left: 14px; padding-right: 12px; spacing: 10px;
+                                        Text { width: 96px; text: "共享目录 D:"; color: Palette.text_secondary; font-size: 12.5px; vertical-alignment: center; }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.sel_share_display;
+                                            color: root.sel_has_share ? Palette.text_primary : Palette.text_muted;
+                                            font-size: 12.5px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        UtmButton { label: "选择目录..."; btn_height: 26px; y: (parent.height - self.height) / 2; pad_x: 10px; clicked => { root.pick_share_dir(); } }
+                                        if root.sel_has_share: UtmButton { label: "清除"; btn_height: 26px; y: (parent.height - self.height) / 2; pad_x: 10px; clicked => { root.clear_share_dir(); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- Quick Action Footer Row ----
+                        HorizontalLayout {
+                            spacing: 8px;
+                            UtmButton { horizontal-stretch: 1; label: "打开终端"; btn_height: 34px; clicked => { root.open_terminal(); } }
+                            UtmButton { horizontal-stretch: 1; label: "打开 C 盘"; btn_height: 34px; clicked => { root.open_c_drive(); } }
+                            UtmButton { horizontal-stretch: 1; label: "快捷运行 .exe"; btn_height: 34px; clicked => { root.open_apps(); } }
+                            UtmButton { horizontal-stretch: 1; label: "进程与日志"; btn_height: 34px; clicked => { root.open_logs(); } }
+                            UtmButton { horizontal-stretch: 1; label: "清理缓存"; btn_height: 34px; clicked => { root.clean_caches(); } }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Subtle Bottom Toast / Status Bar ----
+        if root.toast_text != "": Rectangle {
+            height: 32px;
+            background: root.toast_is_error ? #451c22 : #192d22;
+            border-width: 1px;
+            border-color: root.toast_is_error ? #7f1d1d : #14532d;
+            HorizontalLayout {
+                padding-left: 14px; padding-right: 12px; alignment: space-between;
+                Text {
+                    text: root.toast_text;
+                    color: root.toast_is_error ? #fecaca : #bbf7d0;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle {
+                    width: 40px; height: 22px; border-radius: 4px;
+                    Text { text: "关闭"; color: Palette.text_secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.toast_text = ""; } }
+                }
+            }
+        }
+    }
+
+    // ---- Modal Overlays ----
+    if root.show_wizard: WizardModal {
+        width: parent.width; height: parent.height;
+        mode <=> root.wiz_mode;
+        inst_name <=> root.wiz_name;
+        image_path <=> root.wiz_image_path;
+        editions: root.wiz_editions;
+        selected_edition_idx <=> root.wiz_edition_idx;
+        include_edge <=> root.wiz_include_edge;
+        import_dir_path <=> root.wiz_import_dir;
+        import_copy <=> root.wiz_import_copy;
+        existing_instances: root.instances;
+        clone_source_idx <=> root.wiz_clone_src_idx;
+        busy: root.wiz_busy;
+        progress_text: root.wiz_progress_text;
+        progress_ratio: root.wiz_progress_ratio;
+        close => { root.show_wizard = false; }
+        browse_image => { root.wiz_browse_image(); }
+        browse_import_dir => { root.wiz_browse_import_dir(); }
+        submit_extract => { root.wiz_submit_extract(); }
+        submit_import => { root.wiz_submit_import(); }
+        submit_clone => { root.wiz_submit_clone(); }
+    }
+
+    if root.show_snapshots: SnapshotsModal {
+        width: parent.width; height: parent.height;
+        instance_name: root.sel_name;
+        snapshots: root.snap_items;
+        busy: root.snap_busy;
+        busy_text: root.snap_busy_text;
+        new_name <=> root.snap_new_name;
+        new_note <=> root.snap_new_note;
+        new_kind <=> root.snap_new_kind;
+        close => { root.show_snapshots = false; }
+        create_snapshot => { root.snap_create(); }
+        restore_snapshot(sid) => { root.snap_restore(sid); }
+        clone_snapshot(sid) => { root.snap_clone(sid); }
+        delete_snapshot(sid) => { root.snap_delete(sid); }
+    }
+
+    if root.show_settings: SettingsModal {
+        width: parent.width; height: parent.height;
+        name <=> root.set_name;
+        gpu_enabled <=> root.set_gpu;
+        audio_enabled <=> root.set_audio;
+        wow64_enabled <=> root.set_wow64;
+        width_str <=> root.set_width;
+        height_str <=> root.set_height;
+        dpi_str <=> root.set_dpi;
+        acp_str <=> root.set_acp;
+        log_level <=> root.set_log_level;
+        box64_dynarec <=> root.set_box64_dynarec;
+        close => { root.show_settings = false; }
+        save => { root.settings_save(); }
+    }
+
+    if root.show_logs: LogsModal {
+        width: parent.width; height: parent.height;
+        instance_name: root.sel_name;
+        processes: root.log_processes;
+        log_text: root.log_text;
+        close => { root.show_logs = false; }
+        refresh => { root.logs_refresh(); }
+        kill_pid(pid) => { root.logs_kill_pid(pid); }
+    }
+
+    if root.show_apps: AppsModal {
+        width: parent.width; height: parent.height;
+        instance_name: root.sel_name;
+        apps: root.quick_apps;
+        custom_exe <=> root.custom_exe;
+        close => { root.show_apps = false; }
+        launch_app(p) => { root.apps_launch(p); }
+    }
+}

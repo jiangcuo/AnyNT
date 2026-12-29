@@ -1,0 +1,226 @@
+export global Palette {
+    out property <color> bg_window: #17191e;
+    out property <color> bg_sidebar: #131519;
+    out property <color> bg_toolbar: #1b1e25;
+    out property <color> bg_card: #20242c;
+    out property <color> bg_card_hover: #272c36;
+    out property <color> bg_input: #14171c;
+    out property <color> bg_selected: #253654;
+    out property <color> bg_modal: #1e222a;
+    out property <color> bg_backdrop: #000000aa;
+
+    out property <color> border: #2d323e;
+    out property <color> border_subtle: #242832;
+    out property <color> border_accent: #3b82f6;
+
+    out property <color> text_primary: #eef1f6;
+    out property <color> text_secondary: #9aa3b5;
+    out property <color> text_muted: #6e778a;
+
+    out property <color> accent: #3b82f6;
+    out property <color> accent_hover: #2563eb;
+    out property <color> success: #22c55e;
+    out property <color> warning: #f59e0b;
+    out property <color> danger: #ef4444;
+    out property <color> danger_bg: #3b1d22;
+}
+
+export component WinLogo inherits Rectangle {
+    in property <length> icon_size: 20px;
+    in property <color> tile_color: Palette.accent;
+    width: icon_size;
+    height: icon_size;
+    background: transparent;
+
+    property <length> g: 2px;
+    property <length> cell: (root.icon_size - root.g) / 2;
+
+    Rectangle { x: 0; y: 0; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; }
+    Rectangle { x: root.cell + root.g; y: 0; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; opacity: 0.85; }
+    Rectangle { x: 0; y: root.cell + root.g; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; opacity: 0.85; }
+    Rectangle { x: root.cell + root.g; y: root.cell + root.g; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; opacity: 0.7; }
+}
+
+export component UtmButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> pad_x: 12px;
+    in property <length> btn_height: 30px;
+    callback clicked();
+
+    height: btn_height;
+    border-radius: 7px;
+    border-width: primary ? 0px : 1px;
+    border-color: danger ? #5e2730 : Palette.border;
+    background: !enabled ? #1c1f26
+        : primary ? (ta.pressed ? #1d4ed8 : ta.has-hover ? Palette.accent_hover : Palette.accent)
+        : danger ? (ta.pressed ? #5c2028 : ta.has-hover ? #4d2229 : Palette.danger_bg)
+        : (ta.pressed ? #2f3542 : ta.has-hover ? Palette.bg_card_hover : Palette.bg_card);
+
+    HorizontalLayout {
+        padding-left: root.pad_x;
+        padding-right: root.pad_x;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: !root.enabled ? Palette.text_muted
+                : root.primary ? #ffffff
+                : root.danger ? #fca5a5
+                : Palette.text_primary;
+            font-size: 12.5px;
+            font-weight: root.primary ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component UtmToggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> label;
+    in property <string> hint: "";
+    callback toggled(bool);
+
+    height: hint == "" ? 32px : 44px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.label;
+                color: Palette.text_primary;
+                font-size: 13px;
+                font-weight: 500;
+            }
+            if root.hint != "": Text {
+                text: root.hint;
+                color: Palette.text_muted;
+                font-size: 11px;
+            }
+        }
+
+        Rectangle {
+            width: 40px;
+            height: 22px;
+            border-radius: 11px;
+            background: root.checked ? Palette.accent : #323846;
+            animate background { duration: 120ms; }
+
+            Rectangle {
+                x: root.checked ? 20px : 2px;
+                y: 2px;
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: #ffffff;
+                animate x { duration: 120ms; }
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
+            }
+        }
+    }
+}
+
+export component UtmField inherits Rectangle {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> read_only: false;
+
+    height: 54px;
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 5px;
+        Text {
+            text: root.label;
+            color: Palette.text_secondary;
+            font-size: 12px;
+            font-weight: 500;
+        }
+        Rectangle {
+            height: 32px;
+            border-radius: 7px;
+            background: Palette.bg_input;
+            border-width: 1px;
+            border-color: ti.has-focus ? Palette.border_accent : Palette.border;
+
+            ti := TextInput {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                text <=> root.text;
+                read-only: root.read_only;
+                color: Palette.text_primary;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                single-line: true;
+            }
+            if root.text == "" && root.placeholder != "": Text {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                text: root.placeholder;
+                color: Palette.text_muted;
+                font-size: 12.5px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component DetailRow inherits Rectangle {
+    in property <string> key_text;
+    in property <string> value_text;
+    in property <color> value_color: Palette.text_primary;
+    in property <bool> show_divider: true;
+
+    height: 34px;
+    background: transparent;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        Text {
+            width: 96px;
+            text: root.key_text;
+            color: Palette.text_secondary;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.value_text;
+            color: root.value_color;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if root.show_divider: Rectangle {
+        x: 14px;
+        y: parent.height - 1px;
+        width: parent.width - 28px;
+        height: 1px;
+        background: Palette.border_subtle;
+    }
+}

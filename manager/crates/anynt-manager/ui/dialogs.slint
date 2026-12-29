@@ -1,0 +1,807 @@
+import { ScrollView } from "std-widgets.slint";
+import { Palette, UtmButton, UtmField, UtmToggle, WinLogo } from "theme.slint";
+import { EditionItem, InstanceItem, ProcessItem, QuickAppItem, SnapshotItem } from "types.slint";
+
+/// UTM-style 3-card New / Import / Clone Wizard Modal.
+export component WizardModal inherits Rectangle {
+    in-out property <int> mode: 0;  // 0=choose, 1=extract ISO/ESD, 2=import dir, 3=clone
+    in-out property <string> inst_name: "";
+    in-out property <string> image_path: "";
+    in property <[EditionItem]> editions: [];
+    in-out property <int> selected_edition_idx: 0;
+    in-out property <bool> include_edge: false;
+
+    in-out property <string> import_dir_path: "";
+    in-out property <bool> import_copy: false;
+
+    in property <[InstanceItem]> existing_instances: [];
+    in-out property <int> clone_source_idx: 0;
+
+    in property <bool> busy: false;
+    in property <string> progress_text: "";
+    in property <float> progress_ratio: 0.0;
+
+    callback close();
+    callback browse_image();
+    callback browse_import_dir();
+    callback submit_extract();
+    callback submit_import();
+    callback submit_clone();
+
+    background: Palette.bg_backdrop;
+
+    TouchArea {}  // block clicks through to main window
+
+    Rectangle {
+        width: 560px;
+        height: mode == 0 ? 390px : 460px;
+        border-radius: 12px;
+        background: Palette.bg_modal;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 28px;
+        drop-shadow-color: #00000099;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            // Header
+            HorizontalLayout {
+                alignment: space-between;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    if root.mode != 0 && !root.busy: UtmButton {
+                        label: "< 返回";
+                        pad_x: 10px;
+                        btn_height: 28px;
+                        clicked => { root.mode = 0; }
+                    }
+                    Text {
+                        text: root.mode == 0 ? "新建 Windows 实例"
+                            : root.mode == 1 ? "从 ISO / ESD / WIM 提取"
+                            : root.mode == 2 ? "导入已有 RootFS 目录"
+                            : "克隆现有实例";
+                        color: Palette.text_primary;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                UtmButton {
+                    label: "关闭";
+                    enabled: !root.busy;
+                    btn_height: 28px;
+                    clicked => { root.close(); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Palette.border_subtle; }
+
+            // Mode 0: UTM-style 3 big cards
+            if root.mode == 0: VerticalLayout {
+                spacing: 12px;
+
+                Rectangle {
+                    height: 84px;
+                    border-radius: 10px;
+                    background: ta1.has-hover ? Palette.bg_card_hover : Palette.bg_card;
+                    border-width: 1px;
+                    border-color: ta1.has-hover ? Palette.border_accent : Palette.border;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        Rectangle {
+                            width: 44px; height: 44px; border-radius: 10px; background: #1e3152;
+                            WinLogo { icon_size: 22px; tile_color: #60a5fa; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 4px;
+                            Text { text: "从 Windows 11 镜像提取 (ISO / ESD / WIM)"; color: Palette.text_primary; font-size: 14px; font-weight: 600; }
+                            Text { text: "调用 pntsetup 自动解析版本并提取干净的系统底座，带实时进度"; color: Palette.text_secondary; font-size: 12px; }
+                        }
+                    }
+                    ta1 := TouchArea { mouse-cursor: pointer; clicked => { root.mode = 1; } }
+                }
+
+                Rectangle {
+                    height: 84px;
+                    border-radius: 10px;
+                    background: ta2.has-hover ? Palette.bg_card_hover : Palette.bg_card;
+                    border-width: 1px;
+                    border-color: ta2.has-hover ? Palette.border_accent : Palette.border;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        Rectangle {
+                            width: 44px; height: 44px; border-radius: 10px; background: #1c362c;
+                            Text { text: "DIR"; color: #4ade80; font-size: 12px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 4px;
+                            Text { text: "导入已有 RootFS 目录"; color: Palette.text_primary; font-size: 14px; font-weight: 600; }
+                            Text { text: "直接原位纳管现有 Windows 目录（0 复制、卸载不删原文件）或复制一份"; color: Palette.text_secondary; font-size: 12px; }
+                        }
+                    }
+                    ta2 := TouchArea { mouse-cursor: pointer; clicked => { root.mode = 2; } }
+                }
+
+                Rectangle {
+                    height: 84px;
+                    border-radius: 10px;
+                    background: ta3.has-hover ? Palette.bg_card_hover : Palette.bg_card;
+                    border-width: 1px;
+                    border-color: ta3.has-hover ? Palette.border_accent : Palette.border;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        Rectangle {
+                            width: 44px; height: 44px; border-radius: 10px; background: #33274a;
+                            Text { text: "COW"; color: #c084fc; font-size: 12px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 4px;
+                            Text { text: "从现有实例克隆"; color: Palette.text_primary; font-size: 14px; font-weight: 600; }
+                            Text { text: "Btrfs/XFS 上自动使用 reflink 零拷贝秒级克隆，ext4 上标准复制"; color: Palette.text_secondary; font-size: 12px; }
+                        }
+                    }
+                    ta3 := TouchArea { mouse-cursor: pointer; clicked => { root.mode = 3; } }
+                }
+            }
+
+            // Mode 1: Extract ISO/ESD/WIM
+            if root.mode == 1: VerticalLayout {
+                spacing: 10px;
+
+                UtmField {
+                    label: "实例名称";
+                    text <=> root.inst_name;
+                    placeholder: "例如: win11-clean";
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: stretch;
+                    UtmField {
+                        horizontal-stretch: 1;
+                        label: "镜像文件 (.iso / .esd / .wim)";
+                        text <=> root.image_path;
+                        placeholder: "/path/to/Win11_26H1_x64.iso";
+                    }
+                    VerticalLayout {
+                        alignment: end;
+                        UtmButton {
+                            label: "选择文件...";
+                            enabled: !root.busy;
+                            btn_height: 32px;
+                            clicked => { root.browse_image(); }
+                        }
+                    }
+                }
+
+                Text { text: "选择 Windows 版本 (Edition)"; color: Palette.text_secondary; font-size: 12px; }
+                Rectangle {
+                    height: 112px;
+                    border-radius: 7px;
+                    background: Palette.bg_input;
+                    border-width: 1px;
+                    border-color: Palette.border;
+
+                    if root.editions.length == 0: Text {
+                        text: "选择镜像后将自动通过 pntsetup 列出可用版本";
+                        color: Palette.text_muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.editions.length > 0: ScrollView {
+                        VerticalLayout {
+                            padding: 4px;
+                            spacing: 3px;
+                            for ed[idx] in root.editions: Rectangle {
+                                height: 28px;
+                                border-radius: 5px;
+                                background: idx == root.selected_edition_idx ? Palette.bg_selected : transparent;
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text: ed.label;
+                                    color: Palette.text_primary;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.selected_edition_idx = idx; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                UtmToggle {
+                    label: "同时提取 Microsoft Edge";
+                    checked <=> root.include_edge;
+                }
+
+                if root.busy: VerticalLayout {
+                    spacing: 4px;
+                    Text { text: root.progress_text; color: Palette.text_secondary; font-size: 12px; }
+                    Rectangle {
+                        height: 6px; border-radius: 3px; background: Palette.bg_input;
+                        Rectangle {
+                            x: 0; y: 0;
+                            width: parent.width * clamp(root.progress_ratio, 0.0, 1.0);
+                            height: parent.height;
+                            border-radius: 3px;
+                            background: Palette.accent;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    UtmButton {
+                        label: root.busy ? "正在提取..." : "开始提取并创建";
+                        primary: true;
+                        enabled: !root.busy && root.image_path != "" && root.inst_name != "";
+                        clicked => { root.submit_extract(); }
+                    }
+                }
+            }
+
+            // Mode 2: Import Existing RootFS Directory
+            if root.mode == 2: VerticalLayout {
+                spacing: 12px;
+
+                UtmField {
+                    label: "实例名称";
+                    text <=> root.inst_name;
+                    placeholder: "例如: win11-dev-vs2022";
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    UtmField {
+                        horizontal-stretch: 1;
+                        label: "现有 RootFS 目录 (含 Windows/System32)";
+                        text <=> root.import_dir_path;
+                        placeholder: "/root/anynt-data/rootfs-x64";
+                    }
+                    VerticalLayout {
+                        alignment: end;
+                        UtmButton {
+                            label: "选择目录...";
+                            enabled: !root.busy;
+                            btn_height: 32px;
+                            clicked => { root.browse_import_dir(); }
+                        }
+                    }
+                }
+
+                UtmToggle {
+                    label: "复制到管理器目录";
+                    hint: root.import_copy
+                        ? "将使用 reflink/拷贝创建独立副本（原始目录不受影响）"
+                        : "关闭 = 直接原位纳管（0 复制、删除实例仅解除关联，不删原目录）";
+                    checked <=> root.import_copy;
+                }
+
+                Rectangle { vertical-stretch: 1; background: transparent; }
+
+                HorizontalLayout {
+                    alignment: end;
+                    UtmButton {
+                        label: root.busy ? "处理中..." : "确认导入";
+                        primary: true;
+                        enabled: !root.busy && root.import_dir_path != "" && root.inst_name != "";
+                        clicked => { root.submit_import(); }
+                    }
+                }
+            }
+
+            // Mode 3: Clone Existing Instance
+            if root.mode == 3: VerticalLayout {
+                spacing: 12px;
+
+                UtmField {
+                    label: "新实例名称";
+                    text <=> root.inst_name;
+                    placeholder: "例如: win11-dev-copy";
+                }
+
+                Text { text: "选择源实例"; color: Palette.text_secondary; font-size: 12px; }
+                Rectangle {
+                    height: 170px;
+                    border-radius: 7px;
+                    background: Palette.bg_input;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 4px;
+                            spacing: 4px;
+                            for inst[idx] in root.existing_instances: Rectangle {
+                                height: 34px;
+                                border-radius: 6px;
+                                background: idx == root.clone_source_idx ? Palette.bg_selected : transparent;
+                                HorizontalLayout {
+                                    padding-left: 10px; padding-right: 10px; alignment: space-between;
+                                    Text { text: inst.name; color: Palette.text_primary; font-size: 13px; vertical-alignment: center; }
+                                    Text { text: inst.storage_label; color: Palette.text_muted; font-size: 11.5px; vertical-alignment: center; }
+                                }
+                                TouchArea { mouse-cursor: pointer; clicked => { root.clone_source_idx = idx; } }
+                            }
+                        }
+                    }
+                }
+
+                if root.busy: Text { text: root.progress_text; color: Palette.accent; font-size: 12px; }
+
+                HorizontalLayout {
+                    alignment: end;
+                    UtmButton {
+                        label: root.busy ? "正在克隆..." : "开始克隆";
+                        primary: true;
+                        enabled: !root.busy && root.existing_instances.length > 0 && root.inst_name != "";
+                        clicked => { root.submit_clone(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot Manager Modal.
+export component SnapshotsModal inherits Rectangle {
+    in property <string> instance_name;
+    in property <[SnapshotItem]> snapshots: [];
+    in property <bool> busy: false;
+    in property <string> busy_text: "";
+    in-out property <string> new_name: "";
+    in-out property <string> new_note: "";
+    in-out property <int> new_kind: 0;  // 0=auto, 1=fast state, 2=full copy
+
+    callback close();
+    callback create_snapshot();
+    callback restore_snapshot(string);
+    callback clone_snapshot(string);
+    callback delete_snapshot(string);
+
+    background: Palette.bg_backdrop;
+    TouchArea {}
+
+    Rectangle {
+        width: 620px;
+        height: 490px;
+        border-radius: 12px;
+        background: Palette.bg_modal;
+        border-width: 1px;
+        border-color: Palette.border;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "快照管理 — " + root.instance_name;
+                    color: Palette.text_primary;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                UtmButton { label: "关闭"; enabled: !root.busy; btn_height: 28px; clicked => { root.close(); } }
+            }
+
+            Rectangle { height: 1px; background: Palette.border_subtle; }
+
+            // Create snapshot bar
+            Rectangle {
+                border-radius: 9px;
+                background: Palette.bg_card;
+                border-width: 1px;
+                border-color: Palette.border;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        UtmField { horizontal-stretch: 1; label: "快照名称"; text <=> root.new_name; placeholder: "例如: 装好 VS2022 后"; }
+                        UtmField { horizontal-stretch: 1; label: "备注 (可选)"; text <=> root.new_note; placeholder: "说明当前环境状态"; }
+                    }
+                    HorizontalLayout {
+                        alignment: space-between;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            UtmButton {
+                                label: "自动 (优先 COW)";
+                                primary: root.new_kind == 0;
+                                btn_height: 26px;
+                                clicked => { root.new_kind = 0; }
+                            }
+                            UtmButton {
+                                label: "轻量状态 (注册表+Users)";
+                                primary: root.new_kind == 1;
+                                btn_height: 26px;
+                                clicked => { root.new_kind = 1; }
+                            }
+                            UtmButton {
+                                label: "完整备份";
+                                primary: root.new_kind == 2;
+                                btn_height: 26px;
+                                clicked => { root.new_kind = 2; }
+                            }
+                        }
+                        UtmButton {
+                            label: root.busy ? "处理中..." : "+ 创建快照";
+                            primary: true;
+                            enabled: !root.busy && root.new_name != "";
+                            btn_height: 28px;
+                            clicked => { root.create_snapshot(); }
+                        }
+                    }
+                }
+            }
+
+            if root.busy: Text { text: root.busy_text; color: Palette.accent; font-size: 12px; }
+
+            // Snapshot list
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 9px;
+                background: Palette.bg_input;
+                border-width: 1px;
+                border-color: Palette.border;
+
+                if root.snapshots.length == 0: Text {
+                    text: "暂无快照。在上方输入名称即可保存当前系统状态。";
+                    color: Palette.text_muted;
+                    font-size: 12.5px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if root.snapshots.length > 0: ScrollView {
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        for snap in root.snapshots: Rectangle {
+                            height: 58px;
+                            border-radius: 8px;
+                            background: Palette.bg_card;
+                            border-width: 1px;
+                            border-color: Palette.border_subtle;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: snap.name; color: Palette.text_primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                        Rectangle {
+                                            height: 18px; border-radius: 4px; background: #263248;
+                                            HorizontalLayout {
+                                                padding-left: 6px; padding-right: 6px;
+                                                Text { text: snap.kind_label; color: #93c5fd; font-size: 10.5px; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: snap.created_at + "  ·  " + snap.size_label + (snap.note == "" ? "" : "  ·  " + snap.note);
+                                        color: Palette.text_muted;
+                                        font-size: 11.5px;
+                                        overflow: elide;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: center;
+                                    UtmButton { label: "回滚"; enabled: !root.busy; btn_height: 26px; pad_x: 10px; clicked => { root.restore_snapshot(snap.id); } }
+                                    UtmButton { label: "派生克隆"; enabled: !root.busy; btn_height: 26px; pad_x: 10px; clicked => { root.clone_snapshot(snap.id); } }
+                                    UtmButton { label: "删除"; danger: true; enabled: !root.busy; btn_height: 26px; pad_x: 10px; clicked => { root.delete_snapshot(snap.id); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Instance Settings Modal.
+export component SettingsModal inherits Rectangle {
+    in-out property <string> name: "";
+    in-out property <bool> gpu_enabled: true;
+    in-out property <bool> audio_enabled: true;
+    in-out property <bool> wow64_enabled: true;
+    in-out property <string> width_str: "1440";
+    in-out property <string> height_str: "900";
+    in-out property <string> dpi_str: "96";
+    in-out property <string> acp_str: "0";
+    in-out property <int> log_level: 0;
+    in-out property <bool> box64_dynarec: true;
+
+    callback close();
+    callback save();
+
+    background: Palette.bg_backdrop;
+    TouchArea {}
+
+    Rectangle {
+        width: 520px;
+        height: 520px;
+        border-radius: 12px;
+        background: Palette.bg_modal;
+        border-width: 1px;
+        border-color: Palette.border;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text { text: "实例配置"; color: Palette.text_primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                UtmButton { label: "取消"; btn_height: 28px; clicked => { root.close(); } }
+            }
+
+            Rectangle { height: 1px; background: Palette.border_subtle; }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 10px;
+                    padding-right: 6px;
+
+                    UtmField { label: "显示名称"; text <=> root.name; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        UtmField { horizontal-stretch: 1; label: "宽度 (px)"; text <=> root.width_str; }
+                        UtmField { horizontal-stretch: 1; label: "高度 (px)"; text <=> root.height_str; }
+                        UtmField { horizontal-stretch: 1; label: "DPI (96-480)"; text <=> root.dpi_str; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "快捷分辨率:"; color: Palette.text_secondary; font-size: 12px; vertical-alignment: center; }
+                        UtmButton { label: "1280×720"; btn_height: 24px; pad_x: 8px; clicked => { root.width_str = "1280"; root.height_str = "720"; } }
+                        UtmButton { label: "1440×900"; btn_height: 24px; pad_x: 8px; clicked => { root.width_str = "1440"; root.height_str = "900"; } }
+                        UtmButton { label: "1920×1080"; btn_height: 24px; pad_x: 8px; clicked => { root.width_str = "1920"; root.height_str = "1080"; } }
+                    }
+
+                    Rectangle { height: 1px; background: Palette.border_subtle; }
+
+                    UtmToggle {
+                        label: "Vulkan GPU 硬件加速";
+                        hint: "关闭后切换为 CPU WARP 软渲 (POCKETNT_GPU=0)，可解决个别应用花屏";
+                        checked <=> root.gpu_enabled;
+                    }
+                    UtmToggle {
+                        label: "启用音频输出 (PipeWire / ALSA)";
+                        checked <=> root.audio_enabled;
+                    }
+                    UtmToggle {
+                        label: "启用 32 位 WOW64 支持 (POCKETNT_X86)";
+                        checked <=> root.wow64_enabled;
+                    }
+                    UtmToggle {
+                        label: "LoongArch64 Box64 DynaRec 动态翻译";
+                        hint: "仅在龙芯宿主机生效，关闭则退回解释器调试模式";
+                        checked <=> root.box64_dynarec;
+                    }
+
+                    Rectangle { height: 1px; background: Palette.border_subtle; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        UtmField { horizontal-stretch: 1; label: "ANSI 代码页 (--acp，0=自动，936=中文)"; text <=> root.acp_str; }
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text { text: "日志级别"; color: Palette.text_secondary; font-size: 12px; }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                UtmButton { label: "默认"; primary: root.log_level == 0; btn_height: 32px; pad_x: 10px; clicked => { root.log_level = 0; } }
+                                UtmButton { label: "-v"; primary: root.log_level == 1; btn_height: 32px; pad_x: 10px; clicked => { root.log_level = 1; } }
+                                UtmButton { label: "-vv"; primary: root.log_level == 2; btn_height: 32px; pad_x: 10px; clicked => { root.log_level = 2; } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text { text: "提示: 若实例正在运行，新配置将在下次重启会话后生效"; color: Palette.text_muted; font-size: 11.5px; vertical-alignment: center; }
+                UtmButton { label: "保存配置"; primary: true; clicked => { root.save(); } }
+            }
+        }
+    }
+}
+
+/// Processes & Kernel Log Modal.
+export component LogsModal inherits Rectangle {
+    in property <string> instance_name;
+    in property <[ProcessItem]> processes: [];
+    in property <string> log_text: "";
+
+    callback close();
+    callback refresh();
+    callback kill_pid(int);
+
+    background: Palette.bg_backdrop;
+    TouchArea {}
+
+    Rectangle {
+        width: 720px;
+        height: 520px;
+        border-radius: 12px;
+        background: Palette.bg_modal;
+        border-width: 1px;
+        border-color: Palette.border;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text { text: "进程与内核日志 — " + root.instance_name; color: Palette.text_primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    UtmButton { label: "刷新"; btn_height: 28px; clicked => { root.refresh(); } }
+                    UtmButton { label: "关闭"; btn_height: 28px; clicked => { root.close(); } }
+                }
+            }
+
+            Text { text: "活跃进程 (" + root.processes.length + ")"; color: Palette.text_secondary; font-size: 12px; font-weight: 600; }
+            Rectangle {
+                height: 150px;
+                border-radius: 8px;
+                background: Palette.bg_input;
+                border-width: 1px;
+                border-color: Palette.border;
+                if root.processes.length == 0: Text {
+                    text: "当前没有正在运行的进程";
+                    color: Palette.text_muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if root.processes.length > 0: ScrollView {
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 4px;
+                        for proc in root.processes: Rectangle {
+                            height: 28px;
+                            border-radius: 5px;
+                            background: Palette.bg_card;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 8px; spacing: 10px; alignment: space-between;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { width: 70px; text: "PID " + proc.pid; color: Palette.text_muted; font-size: 11.5px; vertical-alignment: center; }
+                                    Text { text: proc.program; color: Palette.text_primary; font-size: 12px; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: proc.rss_label; color: Palette.text_secondary; font-size: 11.5px; vertical-alignment: center; }
+                                    UtmButton { label: "结束"; danger: true; btn_height: 22px; pad_x: 8px; clicked => { root.kill_pid(proc.pid); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text { text: "最近内核日志 (anynt.log)"; color: Palette.text_secondary; font-size: 12px; font-weight: 600; }
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 8px;
+                background: #0e1014;
+                border-width: 1px;
+                border-color: Palette.border;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 10px;
+                        Text {
+                            text: root.log_text == "" ? "(暂无日志输出)" : root.log_text;
+                            color: #cbd5e1;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Quick Windows Application Launcher Modal.
+export component AppsModal inherits Rectangle {
+    in property <string> instance_name;
+    in property <[QuickAppItem]> apps: [];
+    in-out property <string> custom_exe: "";
+
+    callback close();
+    callback launch_app(string);
+
+    background: Palette.bg_backdrop;
+    TouchArea {}
+
+    Rectangle {
+        width: 520px;
+        height: 430px;
+        border-radius: 12px;
+        background: Palette.bg_modal;
+        border-width: 1px;
+        border-color: Palette.border;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text { text: "快捷运行程序 — " + root.instance_name; color: Palette.text_primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                UtmButton { label: "关闭"; btn_height: 28px; clicked => { root.close(); } }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                UtmField { horizontal-stretch: 1; label: "自定义 Windows 程序路径 (.exe)"; text <=> root.custom_exe; placeholder: "C:\\Windows\\System32\\notepad.exe"; }
+                VerticalLayout {
+                    alignment: end;
+                    UtmButton {
+                        label: "运行";
+                        primary: true;
+                        enabled: root.custom_exe != "";
+                        btn_height: 32px;
+                        clicked => { root.launch_app(root.custom_exe); }
+                    }
+                }
+            }
+
+            Text { text: "已发现的常用程序"; color: Palette.text_secondary; font-size: 12px; }
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 8px;
+                background: Palette.bg_input;
+                border-width: 1px;
+                border-color: Palette.border;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 5px;
+                        for app in root.apps: Rectangle {
+                            height: 44px;
+                            border-radius: 7px;
+                            background: ta.has-hover ? Palette.bg_card_hover : Palette.bg_card;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; alignment: space-between;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: app.name; color: Palette.text_primary; font-size: 13px; font-weight: 500; }
+                                    Text { text: app.win_path; color: Palette.text_muted; font-size: 11px; overflow: elide; }
+                                }
+                                Text { text: app.category; color: Palette.text_secondary; font-size: 11.5px; vertical-alignment: center; }
+                            }
+                            ta := TouchArea { mouse-cursor: pointer; clicked => { root.launch_app(app.win_path); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
