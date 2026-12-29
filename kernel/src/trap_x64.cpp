@@ -789,6 +789,27 @@ static int on_box64_fault(void* emu, int sig, void* siginfo_v, void* ucontext,
     const StackGrowth grown = (sig == SIGSEGV) ? grow_stack(fault_addr) : StackGrowth::None;
     if (grown == StackGrowth::Done) return BOX64_FAULT_RETRY;
 
+    // Multi-threaded Box64 PROT_DYNAREC race: two threads can fault simultaneously on an RWX
+    // code page; thread 1 clears PROT_DYNAREC via unprotectDB before thread 2 reads getProtection(),
+    // causing thread 2 to reach here even though the guest page is genuinely writable.
+    if (sig == SIGSEGV && grown == StackGrowth::None &&
+        box64_cpu_fault_access_type(emu, sig, siginfo_v, ucontext, fault_addr) == BOX64_ACCESS_WRITE &&
+        AddressSpace::get().writable(fault_addr, 1)) {
+        static thread_local u64 t_retry_rip = 0, t_retry_addr = 0;
+        static thread_local int t_retry_count = 0;
+        if (t_retry_rip == rip && t_retry_addr == fault_addr) {
+            ++t_retry_count;
+        } else {
+            t_retry_rip = rip;
+            t_retry_addr = fault_addr;
+            t_retry_count = 1;
+        }
+        if (t_retry_count <= 4) {
+            box64_cpu_prepare_host_write(fault_addr, 1);
+            return BOX64_FAULT_RETRY;
+        }
+    }
+
     ExceptionRecord rec{};
     rec.ExceptionAddress = rip;
     switch (sig) {
