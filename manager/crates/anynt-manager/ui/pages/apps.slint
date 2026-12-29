@@ -1,0 +1,43 @@
+import { LineEdit } from "std-widgets.slint";
+import { Icons } from "../theme.slint";
+import { App } from "../app.slint";
+import { Button, EmptyNote, LinkRow, PageTitle, SectionTitle, SettingRow } from "../controls.slint";
+
+export component AppsPage inherits VerticalLayout {
+    spacing: 6px;
+    alignment: start;
+
+    PageTitle { text: "应用"; }
+    Rectangle { height: 8px; }
+
+    SettingRow {
+        icon: Icons.package;
+        title: "运行程序";
+        help: "输入程序在 Windows 里的完整路径";
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                width: 300px;
+                placeholder-text: "例如 C:\\Windows\\System32\\calc.exe";
+                accessible-label: "程序路径";
+                text <=> App.custom-program;
+                accepted(path) => { if (path != "") { App.run-program(path); } }
+            }
+            Button {
+                text: "运行";
+                enabled: App.custom-program != "";
+                clicked => { App.run-program(App.custom-program); }
+            }
+        }
+    }
+
+    SectionTitle { text: "找到的程序"; }
+    if App.programs.length == 0: EmptyNote { text: "没有找到常用程序。可以在上面输入路径直接运行。"; }
+    for program in App.programs: LinkRow {
+        icon: Icons.for-program(program.exe);
+        title: program.name;
+        help: program.path;
+        value: "打开";
+        clicked => { App.run-program(program.path); }
+    }
+}

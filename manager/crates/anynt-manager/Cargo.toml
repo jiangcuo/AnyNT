@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anynt-core = { path = "../anynt-core" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 slint = { version = "1.9", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg", "renderer-software"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1,0 +1,149 @@
+import { Switch } from "std-widgets.slint";
+import { Icons, Theme } from "../theme.slint";
+import { App, Page, Question } from "../app.slint";
+import { Button, Card, Glyph, Label, LinkRow, PageTitle, SectionTitle, SettingRow, SoftLabel, StatusDot } from "../controls.slint";
+
+export component OverviewPage inherits VerticalLayout {
+    spacing: 6px;
+    alignment: start;
+
+    PageTitle { text: "概览"; }
+    Rectangle { height: 8px; }
+
+    Card {
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 20px;
+
+            // The desktop itself, or a quiet stand-in for it.
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 232px;
+                    height: 145px;
+                    border-radius: 6px;
+                    background: Theme.preview;
+                    clip: true;
+                    if App.has-preview: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: App.preview;
+                        image-fit: cover;
+                        opacity: App.sel.running ? 1 : 0.45;
+                        accessible-role: image;
+                        accessible-label: "桌面预览";
+                    }
+                    if !App.has-preview: Glyph { size: 44px; source: Icons.desktop; colorize: Theme.dark ? #7fa3cc : #6f93bd; }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Text {
+                    text: App.sel.name;
+                    color: Theme.text;
+                    font-size: 20px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                SoftLabel { text: App.sel.os-label; font-size: Theme.body; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        StatusDot { on: App.sel.running; }
+                    }
+                    Label { horizontal-stretch: 1; text: App.sel.status; overflow: elide; }
+                }
+                Rectangle { height: 10px; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    Button {
+                        text: "打开桌面";
+                        primary: true;
+                        enabled: !App.switching;
+                        clicked => { App.open-desktop(); }
+                    }
+                    if !App.sel.running: Button {
+                        text: "在后台启动";
+                        enabled: !App.switching;
+                        clicked => { App.start-background(); }
+                    }
+                    if App.sel.running: Button {
+                        text: "停止";
+                        enabled: !App.switching;
+                        clicked => { App.ask(Question.stop, "", App.sel.name); }
+                    }
+                }
+            }
+        }
+    }
+
+    SectionTitle { text: "常用设置"; }
+    SettingRow {
+        icon: Icons.gpu;
+        title: "显卡加速";
+        help: "画面花屏或程序闪退时可以关闭";
+        Switch {
+            checked <=> App.set-gpu;
+            accessible-label: "显卡加速";
+            toggled => { App.settings-changed(); }
+        }
+    }
+    SettingRow {
+        icon: Icons.volume;
+        title: "声音";
+        Switch {
+            checked <=> App.set-audio;
+            accessible-label: "声音";
+            toggled => { App.settings-changed(); }
+        }
+    }
+    LinkRow {
+        icon: Icons.aspect;
+        title: "分辨率";
+        value: App.sel.resolution;
+        clicked => { App.page = Page.display; }
+    }
+    LinkRow {
+        icon: Icons.folder;
+        title: "共享文件夹";
+        help: "在 Windows 里显示为 D 盘";
+        value: App.sel.share == "" ? "未设置" : App.sel.share;
+        clicked => { App.page = Page.sharing; }
+    }
+
+    SectionTitle { text: "工具"; }
+    HorizontalLayout {
+        spacing: 6px;
+        LinkRow {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            icon: Icons.terminal;
+            title: "打开命令行";
+            arrow: false;
+            clicked => { App.open-terminal(); }
+        }
+        LinkRow {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            icon: Icons.drive;
+            title: "打开 C 盘";
+            arrow: false;
+            clicked => { App.open-c-drive(); }
+        }
+        LinkRow {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            icon: Icons.clean;
+            title: "清理缓存";
+            arrow: false;
+            clicked => { App.clean-caches(); }
+        }
+    }
+}

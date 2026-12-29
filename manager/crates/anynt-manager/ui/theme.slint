@@ -1,226 +1,106 @@
-export global Palette {
-    out property <color> bg_window: #17191e;
-    out property <color> bg_sidebar: #131519;
-    out property <color> bg_toolbar: #1b1e25;
-    out property <color> bg_card: #20242c;
-    out property <color> bg_card_hover: #272c36;
-    out property <color> bg_input: #14171c;
-    out property <color> bg_selected: #253654;
-    out property <color> bg_modal: #1e222a;
-    out property <color> bg_backdrop: #000000aa;
+import { Palette } from "std-widgets.slint";
 
-    out property <color> border: #2d323e;
-    out property <color> border_subtle: #242832;
-    out property <color> border_accent: #3b82f6;
+/// Colours and sizes shared by every page. The accent and the scheme come from Slint's Fluent palette, so the
+/// built-in widgets (Switch, ComboBox, LineEdit, Button) always match what is drawn here.
+export global Theme {
+    /// 0 = follow the system, 1 = light, 2 = dark
+    in-out property <int> mode: 0;
 
-    out property <color> text_primary: #eef1f6;
-    out property <color> text_secondary: #9aa3b5;
-    out property <color> text_muted: #6e778a;
-
-    out property <color> accent: #3b82f6;
-    out property <color> accent_hover: #2563eb;
-    out property <color> success: #22c55e;
-    out property <color> warning: #f59e0b;
-    out property <color> danger: #ef4444;
-    out property <color> danger_bg: #3b1d22;
-}
-
-export component WinLogo inherits Rectangle {
-    in property <length> icon_size: 20px;
-    in property <color> tile_color: Palette.accent;
-    width: icon_size;
-    height: icon_size;
-    background: transparent;
-
-    property <length> g: 2px;
-    property <length> cell: (root.icon_size - root.g) / 2;
-
-    Rectangle { x: 0; y: 0; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; }
-    Rectangle { x: root.cell + root.g; y: 0; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; opacity: 0.85; }
-    Rectangle { x: 0; y: root.cell + root.g; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; opacity: 0.85; }
-    Rectangle { x: root.cell + root.g; y: root.cell + root.g; width: root.cell; height: root.cell; border-radius: 1.5px; background: root.tile_color; opacity: 0.7; }
-}
-
-export component UtmButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> primary: false;
-    in property <bool> danger: false;
-    in property <bool> enabled: true;
-    in property <length> pad_x: 12px;
-    in property <length> btn_height: 30px;
-    callback clicked();
-
-    height: btn_height;
-    border-radius: 7px;
-    border-width: primary ? 0px : 1px;
-    border-color: danger ? #5e2730 : Palette.border;
-    background: !enabled ? #1c1f26
-        : primary ? (ta.pressed ? #1d4ed8 : ta.has-hover ? Palette.accent_hover : Palette.accent)
-        : danger ? (ta.pressed ? #5c2028 : ta.has-hover ? #4d2229 : Palette.danger_bg)
-        : (ta.pressed ? #2f3542 : ta.has-hover ? Palette.bg_card_hover : Palette.bg_card);
-
-    HorizontalLayout {
-        padding-left: root.pad_x;
-        padding-right: root.pad_x;
-        alignment: center;
-        Text {
-            text: root.label;
-            color: !root.enabled ? Palette.text_muted
-                : root.primary ? #ffffff
-                : root.danger ? #fca5a5
-                : Palette.text_primary;
-            font-size: 12.5px;
-            font-weight: root.primary ? 600 : 500;
-            vertical-alignment: center;
-        }
+    public function apply(new-mode: int) {
+        mode = new-mode;
+        Palette.color-scheme = new-mode == 1 ? ColorScheme.light : new-mode == 2 ? ColorScheme.dark : ColorScheme.unknown;
     }
 
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
-    }
+    // With ColorScheme.unknown the palette asks the system, and only its colours tell what it found.
+    out property <bool> dark: Palette.accent-foreground == #000000;
+
+    out property <color> window: dark ? #1d2025 : #edf2f9;
+    out property <color> nav-hover: dark ? #272b32 : #e4ebf5;
+    out property <color> nav-selected: dark ? #30353e : #dde6f2;
+    out property <color> card: dark ? #292d34 : #ffffff;
+    out property <color> card-hover: dark ? #30353d : #f6f9fd;
+    out property <color> card-pressed: dark ? #2c3038 : #eef3fa;
+    out property <color> card-border: dark ? #383e47 : #d9e1ec;
+    out property <color> popup: dark ? #2d3139 : #ffffff;
+    out property <color> scrim: dark ? #00000099 : #1b26384d;
+    out property <color> preview: dark ? #20344d : #cfdff2;
+
+    out property <color> text: dark ? #f1f3f6 : #1b1f26;
+    out property <color> text-soft: dark ? #aab2be : #5b6472;
+
+    out property <color> text-off: dark ? #6f7783 : #969eab;
+
+    out property <brush> accent: Palette.accent-background;
+    out property <brush> on-accent: Palette.accent-foreground;
+    out property <color> button: dark ? #353a43 : #ffffff;
+    out property <color> button-border: dark ? #474e59 : #cbd5e3;
+    out property <color> button-off: dark ? #2c3037 : #e9eef5;
+    out property <color> danger-fill: #c42b1c;
+    out property <color> ok: dark ? #6ccb8f : #1a7f45;
+    out property <color> danger: dark ? #ff9f9a : #b3261e;
+    out property <color> danger-card: dark ? #43282a : #fdeceb;
+    out property <color> danger-border: dark ? #6b3a3c : #f0c4c1;
+    out property <color> warn: dark ? #f2c661 : #7a4b00;
+    out property <color> warn-card: dark ? #3b3322 : #fff5d9;
+    out property <color> warn-border: dark ? #5d4f2c : #eed9a0;
+
+    out property <length> radius: 7px;
+    out property <length> gutter: 28px;
+    out property <length> body: 14px;
+    out property <length> small: 12.5px;
 }
 
-export component UtmToggle inherits Rectangle {
-    in-out property <bool> checked;
-    in property <string> label;
-    in property <string> hint: "";
-    callback toggled(bool);
+export global Icons {
+    out property <image> logo: @image-url("icons/logo.svg");
+    out property <image> desktop: @image-url("icons/desktop.svg");
+    out property <image> home: @image-url("icons/home.svg");
+    out property <image> apps: @image-url("icons/apps.svg");
+    out property <image> history: @image-url("icons/history.svg");
+    out property <image> folder: @image-url("icons/folder.svg");
+    out property <image> sliders: @image-url("icons/sliders.svg");
+    out property <image> wrench: @image-url("icons/wrench.svg");
+    out property <image> log: @image-url("icons/log.svg");
+    out property <image> gpu: @image-url("icons/gpu.svg");
+    out property <image> volume: @image-url("icons/volume.svg");
+    out property <image> aspect: @image-url("icons/aspect.svg");
+    out property <image> zoom: @image-url("icons/zoom.svg");
+    out property <image> disc: @image-url("icons/disc.svg");
+    out property <image> drive: @image-url("icons/drive.svg");
+    out property <image> terminal: @image-url("icons/terminal.svg");
+    out property <image> clean: @image-url("icons/clean.svg");
+    out property <image> copy: @image-url("icons/copy.svg");
+    out property <image> trash: @image-url("icons/trash.svg");
+    out property <image> edit: @image-url("icons/edit.svg");
+    out property <image> language: @image-url("icons/language.svg");
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> chevron-right: @image-url("icons/chevron-right.svg");
+    out property <image> chevron-down: @image-url("icons/chevron-down.svg");
+    out property <image> check: @image-url("icons/check.svg");
+    out property <image> close: @image-url("icons/close.svg");
+    out property <image> alert: @image-url("icons/alert.svg");
+    out property <image> info: @image-url("icons/info.svg");
+    out property <image> theme: @image-url("icons/theme.svg");
+    out property <image> code: @image-url("icons/code.svg");
+    out property <image> notes: @image-url("icons/notes.svg");
+    out property <image> registry: @image-url("icons/registry.svg");
+    out property <image> remote: @image-url("icons/remote.svg");
+    out property <image> chart: @image-url("icons/chart.svg");
+    out property <image> box32: @image-url("icons/box32.svg");
+    out property <image> bolt: @image-url("icons/bolt.svg");
+    out property <image> package: @image-url("icons/package.svg");
+    out property <image> import: @image-url("icons/import.svg");
+    out property <image> process: @image-url("icons/process.svg");
 
-    height: hint == "" ? 32px : 44px;
-    background: transparent;
-
-    HorizontalLayout {
-        spacing: 12px;
-        alignment: space-between;
-
-        VerticalLayout {
-            alignment: center;
-            spacing: 2px;
-            Text {
-                text: root.label;
-                color: Palette.text_primary;
-                font-size: 13px;
-                font-weight: 500;
-            }
-            if root.hint != "": Text {
-                text: root.hint;
-                color: Palette.text_muted;
-                font-size: 11px;
-            }
-        }
-
-        Rectangle {
-            width: 40px;
-            height: 22px;
-            border-radius: 11px;
-            background: root.checked ? Palette.accent : #323846;
-            animate background { duration: 120ms; }
-
-            Rectangle {
-                x: root.checked ? 20px : 2px;
-                y: 2px;
-                width: 18px;
-                height: 18px;
-                border-radius: 9px;
-                background: #ffffff;
-                animate x { duration: 120ms; }
-            }
-
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.checked = !root.checked;
-                    root.toggled(root.checked);
-                }
-            }
-        }
-    }
-}
-
-export component UtmField inherits Rectangle {
-    in property <string> label;
-    in-out property <string> text;
-    in property <string> placeholder: "";
-    in property <bool> read_only: false;
-
-    height: 54px;
-    background: transparent;
-
-    VerticalLayout {
-        spacing: 5px;
-        Text {
-            text: root.label;
-            color: Palette.text_secondary;
-            font-size: 12px;
-            font-weight: 500;
-        }
-        Rectangle {
-            height: 32px;
-            border-radius: 7px;
-            background: Palette.bg_input;
-            border-width: 1px;
-            border-color: ti.has-focus ? Palette.border_accent : Palette.border;
-
-            ti := TextInput {
-                x: 10px;
-                width: parent.width - 20px;
-                height: parent.height;
-                text <=> root.text;
-                read-only: root.read_only;
-                color: Palette.text_primary;
-                font-size: 12.5px;
-                vertical-alignment: center;
-                single-line: true;
-            }
-            if root.text == "" && root.placeholder != "": Text {
-                x: 10px;
-                width: parent.width - 20px;
-                height: parent.height;
-                text: root.placeholder;
-                color: Palette.text_muted;
-                font-size: 12.5px;
-                vertical-alignment: center;
-            }
-        }
-    }
-}
-
-export component DetailRow inherits Rectangle {
-    in property <string> key_text;
-    in property <string> value_text;
-    in property <color> value_color: Palette.text_primary;
-    in property <bool> show_divider: true;
-
-    height: 34px;
-    background: transparent;
-
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        spacing: 12px;
-        Text {
-            width: 96px;
-            text: root.key_text;
-            color: Palette.text_secondary;
-            font-size: 12.5px;
-            vertical-alignment: center;
-        }
-        Text {
-            text: root.value_text;
-            color: root.value_color;
-            font-size: 12.5px;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-    }
-
-    if root.show_divider: Rectangle {
-        x: 14px;
-        y: parent.height - 1px;
-        width: parent.width - 28px;
-        height: 1px;
-        background: Palette.border_subtle;
+    /// The picture for a program, from the name of its file.
+    public pure function for-program(exe: string) -> image {
+        if (exe == "explorer.exe") { return folder; }
+        if (exe == "notepad.exe") { return notes; }
+        if (exe == "cmd.exe" || exe == "pwsh.exe" || exe == "ucrt64.exe") { return terminal; }
+        if (exe == "taskmgr.exe") { return chart; }
+        if (exe == "regedit.exe") { return registry; }
+        if (exe == "mstsc.exe") { return remote; }
+        if (exe == "devenv.exe") { return code; }
+        if (exe == "msedge.exe") { return language; }
+        return apps;
     }
 }

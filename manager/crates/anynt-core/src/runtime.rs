@@ -118,7 +118,9 @@ pub fn inspect_runtime(cfg: &InstanceConfig, paths: &ManagerPaths) -> RuntimeSta
                     let matches_session = args
                         .windows(2)
                         .any(|w| (w[0] == "--session" || w[0] == "-s") && w[1] == cfg.session_name);
-                    if matches_session {
+                    // A preview capture has no window, so nobody is looking through it.
+                    let is_capture = args.iter().any(|a| a == "--headless-dump");
+                    if matches_session && !is_capture {
                         st.viewer_attached = true;
                     }
                     continue;
@@ -404,10 +406,15 @@ pub fn launch_desktop_viewer(
         .as_ref()
         .ok_or_else(|| CoreError::MissingBinary("pntview".into()))?;
 
-    let was_running = inspect_runtime(cfg, paths).running;
-    if !was_running {
+    let status = inspect_runtime(cfg, paths);
+    if !status.running {
         start_session_background(cfg, paths, bins)?;
     }
+    // A session started in the background runs without the desktop shell until somebody wants to see it.
+    let has_shell = status
+        .processes
+        .iter()
+        .any(|p| p.program.eq_ignore_ascii_case("pntshell.exe"));
 
     let mut cmd = Command::new(pntview);
     cmd.arg("--session")
@@ -421,7 +428,7 @@ pub fn launch_desktop_viewer(
 
     if let Some(prog) = run_program {
         cmd.arg("--run").arg(prog);
-    } else if !was_running {
+    } else if !has_shell {
         cmd.arg("--run").arg(r"C:\Windows\System32\pntshell.exe");
     }
 
@@ -476,76 +483,61 @@ pub fn exec_in_instance(
     Ok(st.code().unwrap_or(1))
 }
 
-/// Open an interactive host terminal window running `cmd.exe` inside the instance.
-pub fn open_terminal_window(cfg: &InstanceConfig, bins: &HostBinaries) -> Result<()> {
+/// Open `program` in a terminal window of the host. Console programs started through the session have no window
+/// of their own: what they print goes to the session's log.
+pub fn open_terminal_window(cfg: &InstanceConfig, bins: &HostBinaries, program: &str) -> Result<()> {
     let anynt = bins
         .anynt
         .as_ref()
         .ok_or_else(|| CoreError::MissingBinary("anynt".into()))?;
-    let root = cfg.rootfs_path.to_string_lossy().to_string();
-    let anynt_str = anynt.to_string_lossy().to_string();
 
-    let terminals: &[(&str, Vec<String>)] = &[
-        (
-            "x-terminal-emulator",
-            vec![
-                "-e".into(),
-                anynt_str.clone(),
-                "--root".into(),
-                root.clone(),
-                "cmd.exe".into(),
-            ],
-        ),
-        (
-            "gnome-terminal",
-            vec![
-                "--".into(),
-                anynt_str.clone(),
-                "--root".into(),
-                root.clone(),
-                "cmd.exe".into(),
-            ],
-        ),
-        (
-            "konsole",
-            vec![
-                "-e".into(),
-                anynt_str.clone(),
-                "--root".into(),
-                root.clone(),
-                "cmd.exe".into(),
-            ],
-        ),
-        (
-            "xfce4-terminal",
-            vec![
-                "-x".into(),
-                anynt_str.clone(),
-                "--root".into(),
-                root.clone(),
-                "cmd.exe".into(),
-            ],
-        ),
-        (
-            "xterm",
-            vec![
-                "-e".into(),
-                anynt_str,
-                "--root".into(),
-                root,
-                "cmd.exe".into(),
-            ],
-        ),
+    // Each terminal with the option that takes the command to run.
+    let terminals = [
+        ("x-terminal-emulator", "-e"),
+        ("gnome-terminal", "--"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("xterm", "-e"),
     ];
-
-    for (term, targs) in terminals {
-        if let Ok(_) = Command::new(term).args(targs).spawn() {
+    for (terminal, option) in terminals {
+        let started = Command::new(terminal)
+            .arg(option)
+            .arg(anynt)
+            .arg("--root")
+            .arg(&cfg.rootfs_path)
+            .arg(program)
+            .spawn();
+        if started.is_ok() {
             return Ok(());
         }
     }
     Err(CoreError::Other(
         "未找到可用终端模拟器 (x-terminal-emulator / gnome-terminal / konsole / xterm)".into(),
     ))
+}
+
+/// Whether a program on drive C: is a console program, from the subsystem in its PE header.
+pub fn is_console_program(rootfs: &Path, win_path: &str) -> bool {
+    let Some(rest) = win_path
+        .strip_prefix(r"C:\")
+        .or_else(|| win_path.strip_prefix(r"c:\"))
+    else {
+        return false;
+    };
+    let mut head = Vec::new();
+    match fs::File::open(rootfs.join(rest.replace('\\', "/"))) {
+        Ok(file) => file.take(4096).read_to_end(&mut head).is_ok() && pe_subsystem(&head) == Some(3),
+        Err(_) => false,
+    }
+}
+
+/// The `Subsystem` field of a PE file: 2 = windows, 3 = console. It is at the same place for 32 and 64 bit.
+fn pe_subsystem(head: &[u8]) -> Option<u16> {
+    let pe = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if head.get(..2)? != b"MZ" || head.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes(head.get(pe + 92..pe + 94)?.try_into().ok()?))
 }
 
 /// Capture a desktop thumbnail BMP via `pntview --headless-dump` ONLY when the instance is running
@@ -627,4 +619,27 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
         .spawn()
         .map_err(|e| CoreError::Other(format!("无法打开文件管理器 ({opener}): {e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pe(subsystem: u16) -> Vec<u8> {
+        let mut d = vec![0u8; 512];
+        d[..2].copy_from_slice(b"MZ");
+        d[0x3c] = 0x80;
+        d[0x80..0x84].copy_from_slice(b"PE\0\0");
+        d[0x80 + 92..0x80 + 94].copy_from_slice(&subsystem.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn subsystem_comes_from_the_pe_header() {
+        assert_eq!(pe_subsystem(&pe(3)), Some(3));
+        assert_eq!(pe_subsystem(&pe(2)), Some(2));
+        assert_eq!(pe_subsystem(b"MZ"), None);
+        assert_eq!(pe_subsystem(&pe(3)[..200]), None);
+        assert_eq!(pe_subsystem(&[0; 512]), None);
+    }
 }

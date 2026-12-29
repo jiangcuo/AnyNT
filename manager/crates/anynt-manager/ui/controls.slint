@@ -1,0 +1,428 @@
+import { Spinner } from "std-widgets.slint";
+import { Icons, Theme } from "theme.slint";
+
+export component Glyph inherits Image {
+    in property <length> size: 20px;
+    width: size;
+    height: size;
+    colorize: Theme.text;
+    accessible-role: none;
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    vertical-alignment: center;
+}
+
+export component SoftLabel inherits Text {
+    color: Theme.text-soft;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+export component PageTitle inherits Text {
+    color: Theme.text;
+    font-size: 26px;
+    font-weight: 600;
+}
+
+export component SectionTitle inherits VerticalLayout {
+    in property <string> text;
+    padding-top: 14px;
+    padding-bottom: 2px;
+    Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.body;
+        font-weight: 600;
+    }
+}
+
+/// Mouse and keyboard handling for everything clickable that is not a built-in widget.
+export component Pressable inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <length> radius: Theme.radius;
+    out property <bool> has-hover: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: focus;
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if focus.has-focus: Rectangle {
+        border-radius: root.radius;
+        border-width: 2px;
+        border-color: Theme.text;
+    }
+}
+
+/// A push button. `primary` for the one main action of a place, `danger` for what cannot be undone.
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    property <bool> solid: primary || danger;
+    property <brush> base: danger ? Theme.danger-fill : primary ? Theme.accent : Theme.button;
+
+    height: 32px;
+    min-width: max(64px, label.preferred-width + 26px);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 5px;
+    border-width: solid ? 0px : 1px;
+    border-color: enabled ? Theme.button-border : Theme.card-border;
+    background: !enabled ? Theme.button-off
+        : solid ? base
+        : press.pressed ? Theme.card-pressed
+        : press.has-hover ? Theme.card-hover
+        : base;
+
+    if root.solid && root.enabled && (press.has-hover || press.pressed): Rectangle {
+        border-radius: root.border-radius;
+        background: press.pressed ? #00000033 : #ffffff26;
+    }
+    label := Text {
+        text: root.text;
+        font-size: Theme.body;
+        color: !root.enabled ? Theme.text-off : root.danger ? #ffffff : root.primary ? Theme.on-accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    press := Pressable {
+        label: root.text;
+        enabled: root.enabled;
+        radius: root.border-radius;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.card-border;
+}
+
+/// One setting per row: a picture, what it is, one line of help, and its control on the right.
+export component SettingRow inherits Card {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> help;
+    vertical-stretch: 0;
+    min-height: help == "" ? 54px : 64px;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 16px;
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Glyph { source: root.icon; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Label { text: root.title; overflow: elide; }
+            if root.help != "": SoftLabel { text: root.help; wrap: word-wrap; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            @children
+        }
+    }
+}
+
+/// A row that leads somewhere, with a value and an arrow on the right.
+export component LinkRow inherits Card {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> help;
+    in property <string> value;
+    in property <bool> arrow: true;
+    in property <bool> enabled: true;
+    callback clicked();
+    vertical-stretch: 0;
+    min-height: help == "" ? 54px : 64px;
+    background: press.pressed ? Theme.card-pressed : press.has-hover ? Theme.card-hover : Theme.card;
+    animate background { duration: 100ms; }
+
+    press := Pressable {
+        label: root.title;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 14px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 16px;
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Glyph { source: root.icon; colorize: root.enabled ? Theme.text : Theme.text-off; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Label { text: root.title; color: root.enabled ? Theme.text : Theme.text-off; overflow: elide; }
+            if root.help != "": SoftLabel { text: root.help; overflow: elide; }
+        }
+
+        if root.value != "": SoftLabel {
+            text: root.value;
+            font-size: Theme.body;
+            horizontal-stretch: 0;
+            max-width: 280px;
+            overflow: elide;
+        }
+
+        if root.arrow && root.enabled: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Glyph { size: 16px; source: Icons.chevron-right; colorize: Theme.text-soft; }
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 6px;
+    background: selected ? Theme.nav-selected : press.has-hover ? Theme.nav-hover : transparent;
+
+    press := Pressable {
+        label: root.text;
+        radius: 6px;
+        clicked => { root.clicked(); }
+    }
+
+    Rectangle {
+        x: 0;
+        width: 3px;
+        height: root.selected ? 16px : 0px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+        animate height { duration: 120ms; easing: ease-out; }
+    }
+
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 10px;
+        spacing: 13px;
+        VerticalLayout {
+            alignment: center;
+            Glyph { size: 18px; source: root.icon; }
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.text;
+            font-weight: root.selected ? 600 : 400;
+            overflow: elide;
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 5px;
+    background: press.has-hover ? Theme.nav-hover : transparent;
+    press := Pressable {
+        label: root.label;
+        radius: 5px;
+        clicked => { root.clicked(); }
+    }
+    Glyph { size: 16px; source: root.icon; }
+}
+
+export component StatusDot inherits Rectangle {
+    in property <bool> on;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: on ? Theme.ok : transparent;
+    border-width: on ? 0px : 1.5px;
+    border-color: Theme.text-soft;
+}
+
+/// A coloured strip with a message and room for one button.
+export component InfoStrip inherits Rectangle {
+    in property <image> icon: Icons.info;
+    in property <string> text;
+    vertical-stretch: 0;
+    min-height: 48px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.warn-border;
+    background: Theme.warn-card;
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: 16px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            Glyph { source: root.icon; colorize: Theme.warn; }
+        }
+        Label { horizontal-stretch: 1; text: root.text; wrap: word-wrap; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            @children
+        }
+    }
+}
+
+export component EmptyNote inherits Card {
+    in property <string> text;
+    vertical-stretch: 0;
+    min-height: 72px;
+    HorizontalLayout {
+        padding: 16px;
+        SoftLabel { text: root.text; font-size: Theme.body; horizontal-alignment: center; wrap: word-wrap; }
+    }
+}
+
+/// The dimmed layer and the box of a dialog. Escape and the close button call `dismissed`.
+export component DialogFrame inherits Rectangle {
+    in property <string> title;
+    in property <length> box-width: 520px;
+    in property <bool> closable: true;
+    callback dismissed();
+
+    background: Theme.scrim;
+    TouchArea {}
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.closable) {
+                root.dismissed();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: min(root.box-width, root.width - 40px);
+            height: box.preferred-height;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            background: Theme.window;
+            drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #00000040;
+
+            box := VerticalLayout {
+                padding: 24px;
+                spacing: 16px;
+                HorizontalLayout {
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.title;
+                        color: Theme.text;
+                        font-size: 20px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.closable: IconButton {
+                        icon: Icons.close;
+                        label: "关闭";
+                        clicked => { root.dismissed(); }
+                    }
+                }
+                @children
+            }
+        }
+    }
+
+    init => { scope.focus(); }
+}
+
+/// Short messages at the bottom of the window. kind: 0 = done, 1 = failed, 2 = in progress
+export component Toast inherits Rectangle {
+    in property <string> text;
+    in property <int> kind;
+    callback dismissed();
+    height: row.preferred-height;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: kind == 1 ? Theme.danger-border : Theme.card-border;
+    background: kind == 1 ? Theme.danger-card : Theme.popup;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 5px;
+    drop-shadow-color: #00000030;
+
+    TouchArea {}
+
+    row := HorizontalLayout {
+        padding: 8px;
+        padding-left: 16px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            if root.kind != 2: Glyph {
+                source: root.kind == 1 ? Icons.alert : Icons.check;
+                colorize: root.kind == 1 ? Theme.danger : Theme.ok;
+            }
+            if root.kind == 2: Spinner { width: 20px; height: 20px; indeterminate: true; }
+        }
+        Label {
+            horizontal-stretch: 1;
+            min-height: 32px;
+            text: root.text;
+            wrap: word-wrap;
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton { icon: Icons.close; label: "关闭"; clicked => { root.dismissed(); } }
+        }
+    }
+}

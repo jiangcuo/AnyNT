@@ -1,0 +1,166 @@
+/// Everything the pages show and everything they can ask for. The Rust side fills the properties and answers the
+/// callbacks; the pages never talk to it in another way.
+
+export enum Page { overview, apps, snapshots, sharing, display, advanced, logs }
+
+export enum Question { none, stop, restart, delete-instance, restore-snapshot, delete-snapshot, end-process }
+
+export struct InstanceItem {
+    id: string,
+    name: string,
+    running: bool,
+    status: string,
+}
+
+export struct InstanceDetail {
+    id: string,
+    name: string,
+    os-label: string,
+    running: bool,
+    window-open: bool,
+    /// Its files belong to the user and stay when the instance is deleted.
+    external: bool,
+    status: string,
+    resolution: string,
+    engine: string,
+    storage: string,
+    rootfs-path: string,
+    session-name: string,
+    /// Empty when nothing is set.
+    iso: string,
+    share: string,
+    restart-needed: bool,
+}
+
+export struct SnapshotItem {
+    id: string,
+    name: string,
+    note: string,
+    detail: string,
+}
+
+export struct ProcessItem {
+    pid: int,
+    program: string,
+    memory: string,
+    is-host: bool,
+}
+
+export struct ProgramItem {
+    name: string,
+    path: string,
+    exe: string,
+}
+
+export struct EditionItem {
+    index: int,
+    title: string,
+    detail: string,
+}
+
+export global App {
+    // ---- Window ----
+    in-out property <Page> page: Page.overview;
+    in-out property <int> theme-mode: 0;
+    in property <bool> is-loongarch: false;
+    callback theme-changed();
+    callback page-opened();
+
+    in-out property <string> toast-text;
+    in-out property <int> toast-kind: 0;
+
+    // ---- Instances ----
+    in property <[InstanceItem]> instances;
+    in property <[string]> instance-names;
+    in property <int> selected-index: -1;
+    in property <InstanceDetail> sel;
+    in property <bool> has-preview: false;
+    in property <image> preview;
+    /// Starting, stopping or restarting right now.
+    in property <bool> switching: false;
+
+    callback select-instance(int);
+    callback open-desktop();
+    callback start-background();
+    callback stop-instance();
+    callback restart-instance();
+    callback delete-instance();
+    callback open-terminal();
+    callback open-c-drive();
+    callback clean-caches();
+
+    // ---- Programs ----
+    in property <[ProgramItem]> programs;
+    in-out property <string> custom-program;
+    callback run-program(string);
+
+    // ---- Sharing ----
+    callback pick-iso();
+    callback eject-iso();
+    callback pick-share();
+    callback clear-share();
+
+    // ---- Settings: written to disk as soon as one changes ----
+    in-out property <string> set-name;
+    in-out property <bool> set-gpu;
+    in-out property <bool> set-audio;
+    in-out property <bool> set-wow64;
+    in-out property <bool> set-dynarec;
+    in property <[string]> resolutions;
+    in-out property <int> set-resolution;
+    in-out property <string> set-width;
+    in-out property <string> set-height;
+    in property <[string]> scales;
+    in-out property <int> set-scale;
+    in property <[string]> code-pages;
+    in-out property <int> set-code-page;
+    in-out property <int> set-log-level;
+    callback settings-changed();
+
+    // ---- Snapshots ----
+    in property <[SnapshotItem]> snapshots;
+    in property <bool> snapshot-busy: false;
+    in-out property <string> snapshot-name;
+    in-out property <string> snapshot-note;
+    in-out property <int> snapshot-kind: 0;
+    callback create-snapshot();
+    callback restore-snapshot(string);
+    callback clone-snapshot(string);
+    callback delete-snapshot(string);
+
+    // ---- Processes and log ----
+    in property <[ProcessItem]> processes;
+    in property <string> log-text;
+    callback end-process(int);
+
+    // ---- New instance: 0 = choose, 1 = from an image, 2 = from a folder, 3 = copy ----
+    in-out property <bool> wizard-open: false;
+    in-out property <int> wizard-step: 0;
+    in-out property <string> wizard-name;
+    in property <bool> wizard-busy: false;
+    in property <string> wizard-progress-text;
+    /// Below zero while the length is not known.
+    in property <float> wizard-progress: -1;
+    in property <string> wizard-image;
+    in property <bool> wizard-reading-image: false;
+    in property <[EditionItem]> editions;
+    in-out property <int> wizard-edition: 0;
+    in-out property <bool> wizard-edge: false;
+    in property <string> wizard-folder;
+    in-out property <bool> wizard-copy-folder: false;
+    in-out property <int> wizard-source: 0;
+    callback wizard-start(int);
+    callback wizard-pick-image();
+    callback wizard-pick-folder();
+    callback wizard-create();
+
+    // ---- Questions before something that cannot be undone ----
+    in-out property <Question> question: Question.none;
+    in-out property <string> question-id;
+    in-out property <string> question-name;
+    public function ask(what: Question, id: string, name: string) {
+        question-id = id;
+        question-name = name;
+        question = what;
+    }
+}

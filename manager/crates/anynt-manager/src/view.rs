@@ -1,0 +1,340 @@
+//! From what is on the disk and in `/proc` to what the window shows.
+
+use std::collections::HashSet;
+use std::fs;
+use std::time::{Duration, Instant, SystemTime};
+
+use anynt_core::config::{InstanceConfig, SnapshotKind, StorageKind};
+use anynt_core::runtime::{self, RuntimeStatus};
+use anynt_core::setup::ImageEdition;
+use anynt_core::storage::{self, format_bytes};
+use anynt_core::{apps, Manager};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+
+use crate::{choices, preview, App, InstanceDetail, InstanceItem, MainWindow, Page, ProcessItem, ProgramItem, SnapshotItem};
+
+const LOG_TAIL_BYTES: usize = 24 * 1024;
+
+pub struct State {
+    pub mgr: Manager,
+    pub instances: Vec<InstanceConfig>,
+    pub selected: Option<String>,
+    pub editions: Vec<ImageEdition>,
+    /// Running instances whose settings changed since they started.
+    pub restart_needed: HashSet<String>,
+    /// The instance whose settings are in the fields now.
+    shown: Option<String>,
+    /// The picture on the screen: whose it is and when it was written.
+    preview: Option<(String, SystemTime)>,
+    pub capture: Capture,
+}
+
+/// When the picture of the desktop was last asked for.
+#[derive(Default)]
+pub struct Capture {
+    pub busy: bool,
+    pub last: Option<(String, Instant)>,
+}
+
+impl State {
+    pub fn new(mgr: Manager) -> Self {
+        Self {
+            mgr,
+            instances: Vec::new(),
+            selected: None,
+            editions: Vec::new(),
+            restart_needed: HashSet::new(),
+            shown: None,
+            preview: None,
+            capture: Capture::default(),
+        }
+    }
+
+    pub fn selected(&self) -> Option<&InstanceConfig> {
+        let id = self.selected.as_deref()?;
+        self.instances.iter().find(|c| c.id == id)
+    }
+}
+
+// ---- Messages at the bottom of the window ----
+
+thread_local! {
+    static TOAST_TIMER: Timer = Timer::default();
+}
+
+fn toast(ui: &MainWindow, text: String, kind: i32) {
+    let app = ui.global::<App>();
+    app.set_toast_kind(kind);
+    app.set_toast_text(text.into());
+    TOAST_TIMER.with(|timer| {
+        timer.stop();
+        // Errors and work in progress stay until something replaces them.
+        if kind == 0 {
+            let ui = ui.as_weak();
+            timer.start(TimerMode::SingleShot, Duration::from_secs(5), move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.global::<App>().set_toast_text(SharedString::new());
+                }
+            });
+        }
+    });
+}
+
+pub fn done(ui: &MainWindow, text: impl Into<String>) {
+    toast(ui, text.into(), 0);
+}
+
+pub fn failed(ui: &MainWindow, error: impl ToString) {
+    toast(ui, error.to_string(), 1);
+}
+
+pub fn working(ui: &MainWindow, text: impl Into<String>) {
+    toast(ui, text.into(), 2);
+}
+
+// ---- Lists ----
+
+/// Changes only the rows that differ, so that a refresh does not disturb a row under the pointer.
+/// Returns a new model when the number of rows is another one.
+fn updated<T: Clone + PartialEq + 'static>(current: ModelRc<T>, items: Vec<T>) -> Option<ModelRc<T>> {
+    if let Some(model) = current.as_any().downcast_ref::<VecModel<T>>() {
+        if model.row_count() == items.len() {
+            for (i, item) in items.into_iter().enumerate() {
+                if model.row_data(i).as_ref() != Some(&item) {
+                    model.set_row_data(i, item);
+                }
+            }
+            return None;
+        }
+    }
+    Some(ModelRc::new(VecModel::from(items)))
+}
+
+pub fn texts(items: impl IntoIterator<Item = String>) -> Vec<SharedString> {
+    items.into_iter().map(Into::into).collect()
+}
+
+fn snapshot_kind(kind: SnapshotKind) -> &'static str {
+    match kind {
+        SnapshotKind::ReflinkFull | SnapshotKind::FullCopy => "完整",
+        SnapshotKind::FastState => "设置和个人文件",
+    }
+}
+
+fn storage_label(cfg: &InstanceConfig) -> String {
+    let kind = match cfg.storage {
+        StorageKind::ReflinkCow => "写时复制",
+        StorageKind::Directory => "普通文件夹",
+        StorageKind::ExternalLink => "使用已有的文件夹",
+    };
+    format!("{kind}（{}）", storage::filesystem_label(&cfg.rootfs_path))
+}
+
+fn memory_text(rt: &RuntimeStatus) -> String {
+    if rt.total_rss_bytes == 0 {
+        String::new()
+    } else {
+        format!("，占用 {} 内存", format_bytes(rt.total_rss_bytes))
+    }
+}
+
+// ---- The whole window ----
+
+pub fn refresh(ui: &MainWindow, st: &mut State) {
+    let app = ui.global::<App>();
+    if let Ok(list) = st.mgr.list_instances() {
+        st.instances = list;
+    }
+    if st.selected().is_none() {
+        st.selected = st.instances.first().map(|c| c.id.clone());
+    }
+
+    let mut selected = None;
+    let mut rows = Vec::with_capacity(st.instances.len());
+    for (i, cfg) in st.instances.iter().enumerate() {
+        let rt = st.mgr.runtime_status(cfg);
+        rows.push(InstanceItem {
+            id: cfg.id.clone().into(),
+            name: cfg.name.clone().into(),
+            running: rt.running,
+            status: if rt.running { format!("运行中{}", memory_text(&rt)) } else { "已停止".into() }.into(),
+        });
+        if !rt.running {
+            st.restart_needed.remove(&cfg.id);
+        }
+        if st.selected.as_ref() == Some(&cfg.id) {
+            selected = Some((i, cfg.clone(), rt));
+        }
+    }
+    let names = texts(st.instances.iter().map(|c| c.name.clone()));
+    if let Some(model) = updated(app.get_instance_names(), names) {
+        app.set_instance_names(model);
+    }
+    if let Some(model) = updated(app.get_instances(), rows) {
+        app.set_instances(model);
+    }
+
+    let Some((index, cfg, rt)) = selected else {
+        app.set_selected_index(-1);
+        app.set_sel(InstanceDetail::default());
+        app.set_has_preview(false);
+        app.set_page(Page::Overview);
+        st.shown = None;
+        st.preview = None;
+        return;
+    };
+    app.set_selected_index(index as i32);
+    app.set_sel(detail(&cfg, &rt, st.restart_needed.contains(&cfg.id)));
+
+    let snapshots = cfg
+        .snapshots
+        .iter()
+        .map(|s| SnapshotItem {
+            id: s.id.clone().into(),
+            name: s.name.clone().into(),
+            note: s.note.clone().into(),
+            detail: format!(
+                "{}，{}，{}",
+                s.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),
+                format_bytes(s.size_bytes),
+                snapshot_kind(s.kind)
+            )
+            .into(),
+        })
+        .collect();
+    if let Some(model) = updated(app.get_snapshots(), snapshots) {
+        app.set_snapshots(model);
+    }
+
+    if st.shown.as_ref() != Some(&cfg.id) {
+        st.shown = Some(cfg.id.clone());
+        show_settings(ui, &cfg);
+        show_programs(ui, &cfg);
+        app.set_custom_program(SharedString::new());
+        app.set_snapshot_name(SharedString::new());
+        app.set_snapshot_note(SharedString::new());
+    }
+    show_preview(ui, st, &cfg);
+    if app.get_page() == Page::Logs {
+        show_log(ui, st, &cfg, &rt);
+    }
+}
+
+fn detail(cfg: &InstanceConfig, rt: &RuntimeStatus, restart_needed: bool) -> InstanceDetail {
+    let status = match (rt.running, rt.viewer_attached) {
+        (false, _) => "已停止".to_string(),
+        (true, false) => format!("运行中{}", memory_text(rt)),
+        (true, true) => format!("桌面已打开{}", memory_text(rt)),
+    };
+    InstanceDetail {
+        id: cfg.id.clone().into(),
+        name: cfg.name.clone().into(),
+        os_label: cfg.os_label.clone().into(),
+        running: rt.running,
+        window_open: rt.viewer_attached,
+        external: cfg.storage == StorageKind::ExternalLink,
+        status: status.into(),
+        resolution: choices::resolution_label((cfg.width, cfg.height)).into(),
+        engine: anynt_core::host_engine_label().into(),
+        storage: storage_label(cfg).into(),
+        rootfs_path: cfg.rootfs_path.display().to_string().into(),
+        session_name: cfg.session_name.clone().into(),
+        iso: cfg.iso_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into(),
+        share: cfg.primary_shared_dir().map(|p| p.display().to_string()).unwrap_or_default().into(),
+        restart_needed,
+    }
+}
+
+/// Puts the stored settings into the fields. Not part of `refresh`, which would undo what is being typed.
+pub fn show_settings(ui: &MainWindow, cfg: &InstanceConfig) {
+    let app = ui.global::<App>();
+    app.set_set_name(cfg.name.clone().into());
+    app.set_set_gpu(cfg.gpu_enabled);
+    app.set_set_audio(cfg.audio_enabled);
+    app.set_set_wow64(cfg.wow64_enabled);
+    app.set_set_dynarec(cfg.box64_dynarec);
+    app.set_set_log_level(cfg.log_level.min(2) as i32);
+
+    app.set_set_width(cfg.width.to_string().into());
+    app.set_set_height(cfg.height.to_string().into());
+    if let Some(model) = updated(app.get_resolutions(), texts(choices::resolution_labels())) {
+        app.set_resolutions(model);
+    }
+    app.set_set_resolution(choices::resolution_index((cfg.width, cfg.height)) as i32);
+
+    let dpis = choices::dpis(cfg.dpi);
+    app.set_set_scale(dpis.iter().position(|&d| d == cfg.dpi).unwrap_or(0) as i32);
+    if let Some(model) = updated(app.get_scales(), texts(dpis.into_iter().map(choices::dpi_label))) {
+        app.set_scales(model);
+    }
+
+    let pages = choices::code_pages(cfg.acp);
+    app.set_set_code_page(pages.iter().position(|&p| p == cfg.acp).unwrap_or(0) as i32);
+    if let Some(model) = updated(app.get_code_pages(), texts(pages.into_iter().map(choices::code_page_label))) {
+        app.set_code_pages(model);
+    }
+}
+
+pub fn show_programs(ui: &MainWindow, cfg: &InstanceConfig) {
+    let app = ui.global::<App>();
+    let programs = apps::discover_quick_apps(&cfg.rootfs_path)
+        .into_iter()
+        .map(|p| ProgramItem {
+            name: p.name.into(),
+            exe: p.win_path.rsplit('\\').next().unwrap_or_default().to_lowercase().into(),
+            path: p.win_path.into(),
+        })
+        .collect();
+    if let Some(model) = updated(app.get_programs(), programs) {
+        app.set_programs(model);
+    }
+}
+
+fn show_log(ui: &MainWindow, st: &State, cfg: &InstanceConfig, rt: &RuntimeStatus) {
+    let app = ui.global::<App>();
+    let processes = rt
+        .processes
+        .iter()
+        .map(|p| ProcessItem {
+            pid: p.pid as i32,
+            program: p.program.clone().into(),
+            memory: format_bytes(p.rss_bytes).into(),
+            is_host: p.is_session_host,
+        })
+        .collect();
+    if let Some(model) = updated(app.get_processes(), processes) {
+        app.set_processes(model);
+    }
+    let text: SharedString = runtime::read_log_tail(&st.mgr.paths, &cfg.id, LOG_TAIL_BYTES).into();
+    if app.get_log_text() != text {
+        app.set_log_text(text);
+    }
+}
+
+fn show_preview(ui: &MainWindow, st: &mut State, cfg: &InstanceConfig) {
+    let app = ui.global::<App>();
+    let path = st.mgr.paths.preview_bmp(&cfg.id);
+    let Some(written) = fs::metadata(&path).and_then(|m| m.modified()).ok() else {
+        st.preview = None;
+        app.set_has_preview(false);
+        return;
+    };
+    let now = Some((cfg.id.clone(), written));
+    if st.preview == now {
+        return;
+    }
+    // A picture that is only half written fails to load, and the next refresh tries it again.
+    match preview::load(&path) {
+        Some(image) => {
+            app.set_preview(image);
+            app.set_has_preview(true);
+            st.preview = now;
+        }
+        None => {
+            if st.preview.as_ref().map(|p| &p.0) != Some(&cfg.id) {
+                st.preview = None;
+                app.set_has_preview(false);
+            }
+        }
+    }
+}

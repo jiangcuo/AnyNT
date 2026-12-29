@@ -1,13 +1,16 @@
 # AnyNT Manager (Rust + Slint)
 
-Native UTM-style desktop manager and companion CLI for AnyNT (`x86_64` Linux & `LoongArch64` Linux).
+Native desktop manager in the style of the Windows 11 settings app, and companion CLI for AnyNT (`x86_64` Linux & `LoongArch64` Linux).
 It reuses the existing C++ AnyNT binaries (`anynt`, `pntsetup`, `pntview`, `pntgpu`, `pntsound`) without modifying the kernel build.
 
 ## Workspace Layout
 
 - `crates/anynt-core`: Shared management library (instance configs under `~/.local/share/anynt`, auto-detected Btrfs/XFS reflink COW & ext4 fast/full snapshots, `pntsetup` live extraction, detached `setsid` background sessions, passive `/proc` process & RSS monitor, cache cleanup).
 - `crates/anyntctl`: Headless CLI sharing `anynt-core` (for terminal workflows and SSH automation).
-- `crates/anynt-manager`: Single-page UTM-style native Slint GUI (`backend-winit` + `renderer-femtovg` + `renderer-software` — zero Skia/WebView dependency, builds cleanly on both `x86_64` and `LoongArch64`).
+- `crates/anynt-manager`: Native Slint GUI (`backend-winit` + `renderer-femtovg` + `renderer-software` — zero Skia/WebView dependency, builds cleanly on both `x86_64` and `LoongArch64`).
+  - `ui/theme.slint`: colours for light and dark, and the icons. `ui/controls.slint`: buttons, rows, cards and dialogs that every page shares.
+  - `ui/app.slint`: the `App` global, the only connection between the pages and Rust. `ui/pages/`: one file for each page.
+  - `src/main.rs`: answers to the callbacks. `src/view.rs`: from the state on the disk and in `/proc` to what is shown.
 
 ## Build
 
