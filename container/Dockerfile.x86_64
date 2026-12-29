@@ -39,6 +39,7 @@ WORKDIR /src
 COPY kernel/ kernel/
 COPY setup/ setup/
 COPY driver/ driver/
+COPY shell/ shell/
 COPY host/ host/
 
 RUN cmake -S kernel -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
