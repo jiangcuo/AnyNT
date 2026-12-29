@@ -100,7 +100,7 @@ export SDL_RENDER_DRIVER=software
 RES_W="${RES%x*}"
 RES_H="${RES#*x}"
 
-# Launch desktop shell (pntshell.exe + explorer.exe) via pntview.
+# Launch desktop shell (pntshell.exe hosts desktop wallpaper, Recycle Bin, taskbar, Start menu) via pntview.
 /usr/local/bin/pntview \
     --session "$SESSION" \
     --width "$RES_W" \
@@ -110,12 +110,17 @@ RES_H="${RES#*x}"
     >"$LOG_DIR/pntview.log" 2>&1 &
 VIEW_PID=$!
 
-# Start explorer.exe shortly after shell comes up unless disabled.
-if [ "${ANYNT_START_EXPLORER:-1}" = "1" ]; then
+# Optional extra autostart program sent cleanly into the SAME session via abstract socket.
+if [ -n "${ANYNT_AUTOSTART:-}" ]; then
     (
         sleep 2
-        POCKETNT_SESSION="$SESSION" /usr/local/bin/anynt --root "$ROOT" 'C:\Windows\explorer.exe' \
-            >"$LOG_DIR/explorer.log" 2>&1 || true
+        python3 -c "
+import socket, os
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(b'\0' + os.environ['ANYNT_SESSION'].encode())
+s.sendall(b'r\t' + os.environ['ANYNT_AUTOSTART'].encode() + b'\n')
+s.close()
+" 2>/dev/null || true
     ) &
 fi
 
