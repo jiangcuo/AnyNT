@@ -17,6 +17,7 @@
 namespace pn {
 
 class Hive;
+struct AppHive;
 
 struct RegValue {
     std::u16string name;
@@ -39,6 +40,7 @@ struct RegNode {
     bool deleted = false;
     std::vector<std::pair<u64, u64>> later;  // from, to: records of the journal that reg_load applies
     std::u16string link;  // symbolic link target (a full registry path), if this key is a link
+    std::shared_ptr<AppHive> app_hive;  // set on the root node of a dynamically loaded app/external hive
 };
 
 namespace reg {
@@ -77,6 +79,10 @@ NTSTATUS reg_create(const std::u16string& path, u32 options, const std::u16strin
 NTSTATUS reg_delete(RegNode& n);
 // Whether a key is the root of the person's own registry, which is there from the start.
 bool reg_is_users(const RegNode& n);
+NTSTATUS reg_load_hive(const std::u16string& target_path, const std::u16string& source_file, u32 flags,
+                       std::shared_ptr<RegNode>& out);
+NTSTATUS reg_unload_hive(const std::u16string& target_path);
+void reg_flush(const RegNode& n);
 NTSTATUS reg_rename(RegNode& n, const std::u16string& name);
 
 const RegValue* reg_value(RegNode& n, const std::u16string& name);

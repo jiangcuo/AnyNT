@@ -9,6 +9,7 @@
 #include <asm/hwcap.h>
 #endif
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -94,6 +95,18 @@ private:
     u64 size_ = 0;
     u32 root_ = 0;
     u32 minor_ = 0;
+};
+
+struct AppHive {
+    std::string host_path;
+    std::string journal_path;
+    int journal_fd = -1;
+    bool read_only = false;
+    u64 seen = 0;
+    std::unique_ptr<Hive> backing;
+    ~AppHive() {
+        if (journal_fd >= 0) ::close(journal_fd);
+    }
 };
 
 namespace {
@@ -200,8 +213,87 @@ void fix_system_drive(RegValue& v) {
 
 std::shared_ptr<RegNode> g_root;
 std::vector<std::unique_ptr<Hive>> g_hives;
+std::vector<std::weak_ptr<RegNode>> g_app_mounts;
 int g_journal = -1;
 bool g_replaying = false;
+
+std::pair<const RegNode*, std::shared_ptr<AppHive>> find_app_hive(const RegNode& n) {
+    for (const RegNode* p = &n; p; p = p->parent)
+        if (p->app_hive) return {p, p->app_hive};
+    return {nullptr, nullptr};
+}
+
+std::u16string app_relative_path(const RegNode& n, const RegNode& mount_root) {
+    std::vector<const RegNode*> chain;
+    for (const RegNode* p = &n; p && p != &mount_root; p = p->parent) chain.push_back(p);
+    std::u16string s;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        if (!s.empty()) s += u'\\';
+        s += (*it)->name;
+    }
+    return s;
+}
+
+bool write_empty_regf(const std::string& host_path, bool overwrite_empty) {
+    std::vector<u8> buf(0x2000, 0);
+    auto put32 = [&](size_t off, u32 v) { std::memcpy(&buf[off], &v, 4); };
+    auto put16 = [&](size_t off, u16 v) { std::memcpy(&buf[off], &v, 2); };
+    auto put64 = [&](size_t off, u64 v) { std::memcpy(&buf[off], &v, 8); };
+    const u64 now = system_time_100ns();
+    // Base block (4 KB)
+    std::memcpy(&buf[0], "regf", 4);
+    put32(4, 1);         // Primary sequence number
+    put32(8, 1);         // Secondary sequence number
+    put64(12, now);      // Last written timestamp
+    put32(20, 1);        // Major version
+    put32(24, 5);        // Minor version (supports big data)
+    put32(28, 0);        // File type: Primary
+    put32(32, 1);        // File format: Direct memory load
+    put32(36, 0x20);     // Root cell offset
+    put32(40, 0x1000);   // Hive bins data size
+    put32(44, 1);        // Clustering factor
+    u32 csum = 0;
+    for (size_t i = 0; i < 508; i += 4) {
+        u32 w = 0;
+        std::memcpy(&w, &buf[i], 4);
+        csum ^= w;
+    }
+    if (csum == 0) csum = 1;
+    else if (csum == 0xFFFFFFFFu) csum = 0xFFFFFFFEu;
+    put32(508, csum);
+    // First hbin (4 KB)
+    std::memcpy(&buf[0x1000], "hbin", 4);
+    put32(0x1004, 0);       // Offset from start of hive bins
+    put32(0x1008, 0x1000);  // Size of hbin
+    // Root nk cell at offset 0x20 (size = 0x58, allocated => -0x58)
+    constexpr size_t nk_off = 0x1020;
+    put32(nk_off, static_cast<u32>(-0x58));
+    buf[nk_off + 4] = 'n';
+    buf[nk_off + 5] = 'k';
+    put16(nk_off + 4 + nk::Flags, 0x002C);  // KEY_HIVE_ENTRY | KEY_NO_DELETE | KEY_COMP_NAME
+    put64(nk_off + 4 + nk::LastWrite, now);
+    put32(nk_off + 4 + nk::SubKeyCount, 0);
+    put32(nk_off + 4 + nk::SubKeyList, 0xFFFFFFFFu);
+    put32(nk_off + 4 + nk::ValueCount, 0);
+    put32(nk_off + 4 + nk::ValueList, 0xFFFFFFFFu);
+    put32(nk_off + 4 + nk::ClassName, 0xFFFFFFFFu);
+    put16(nk_off + 4 + nk::NameLength, 4);
+    std::memcpy(&buf[nk_off + 4 + nk::Name], "root", 4);
+    // Free cell for remainder of hbin
+    put32(0x1078, 0x1000 - 0x78);
+
+    const int flags = O_WRONLY | O_CREAT | (overwrite_empty ? O_TRUNC : O_EXCL) | O_CLOEXEC;
+    int fd = ::open(host_path.c_str(), flags, 0644);
+    if (fd < 0) return errno == EEXIST;
+    size_t put = 0;
+    while (put < buf.size()) {
+        ssize_t w = ::write(fd, buf.data() + put, buf.size() - put);
+        if (w <= 0) break;
+        put += static_cast<size_t>(w);
+    }
+    ::close(fd);
+    return put == buf.size();
+}
 
 // Names in the order of their upcased form. Some keys have tens of thousands below them, which every process sorts and
 // searches: no upcased copies are made for it.
@@ -305,9 +397,39 @@ bool within(std::u16string_view path, std::u16string_view key) {
 }
 
 void replay();
+void replay_app_hive(RegNode& mount_root);
 
 void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, const u8* data, size_t size) {
-    if (g_replaying || g_journal < 0) return;
+    if (g_replaying) return;
+    if (auto [mount_root, ah] = find_app_hive(n); ah) {
+        if (ah->read_only || ah->journal_fd < 0) return;
+        for (const RegNode* p = &n; p && p != mount_root; p = p->parent)
+            if (p->is_volatile) return;
+        std::u16string rel = app_relative_path(n, *mount_root);
+        std::vector<u8> rec;
+        auto put32 = [&](u32 v) { rec.insert(rec.end(), reinterpret_cast<u8*>(&v), reinterpret_cast<u8*>(&v) + 4); };
+        auto putstr = [&](const std::u16string& s) {
+            put32(static_cast<u32>(s.size() * 2));
+            rec.insert(rec.end(), reinterpret_cast<const u8*>(s.data()), reinterpret_cast<const u8*>(s.data()) + s.size() * 2);
+        };
+        put32(op);
+        put32(type);
+        putstr(rel);
+        putstr(name);
+        put32(static_cast<u32>(size));
+        if (size) rec.insert(rec.end(), data, data + size);
+        flock(ah->journal_fd, LOCK_EX);
+        replay_app_hive(*const_cast<RegNode*>(mount_root));
+        const off_t before_end = lseek(ah->journal_fd, 0, SEEK_END);
+        if (write(ah->journal_fd, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size())) {
+            logf("[registry] app hive change not kept (%s): %s", ah->journal_path.c_str(), strerror(errno));
+            if (before_end >= 0 && ftruncate(ah->journal_fd, before_end) != 0) {}
+        }
+        ah->seen = static_cast<u64>(lseek(ah->journal_fd, 0, SEEK_END));
+        flock(ah->journal_fd, LOCK_UN);
+        return;
+    }
+    if (g_journal < 0) return;
     if (!persistent(n)) op |= kVolatile;
     std::u16string path = reg_path(n);
     std::vector<u8> rec;
@@ -425,6 +547,73 @@ void replay() {
     size_t applied = 0;
     g_seen = apply_records(g_seen, static_cast<u64>(sb.st_size), applied);
     if (applied > 1000) PN_INFO("[registry] replayed %zu journal records", applied);
+}
+
+void replay_app_hive(RegNode& mount_root) {
+    auto ah = mount_root.app_hive;
+    if (!ah || ah->journal_fd < 0) return;
+    struct stat sb;
+    if (fstat(ah->journal_fd, &sb) != 0) return;
+    const u64 to = static_cast<u64>(sb.st_size);
+    if (ah->seen >= to) return;
+    const u64 page = ah->seen & ~u64{0xFFFF};
+    void* map = mmap(nullptr, to - page, PROT_READ, MAP_PRIVATE, ah->journal_fd, static_cast<off_t>(page));
+    if (map == MAP_FAILED) return;
+    const u8* buf = static_cast<const u8*>(map) + (ah->seen - page);
+    const u64 end = to - ah->seen;
+    const std::u16string base = reg_path(mount_root);
+    const bool before = g_replaying;
+    g_replaying = true;
+    u64 at = 0, done = 0;
+    auto get32 = [&](u32& v) {
+        if (at + 4 > end) return false;
+        std::memcpy(&v, buf + at, 4);
+        at += 4;
+        return true;
+    };
+    auto getstr = [&](std::u16string& s) {
+        u32 n;
+        if (!get32(n) || at + n > end) return false;
+        s.resize(n / 2);
+        std::memcpy(s.data(), buf + at, n / 2 * 2);
+        at += n;
+        return true;
+    };
+    size_t applied = 0;
+    for (;;) {
+        u32 op, type, size;
+        std::u16string rel, name;
+        if (!get32(op) || !get32(type) || !getstr(rel) || !getstr(name) || !get32(size) || at + size > end) break;
+        const u8* data = buf + at;
+        at += size;
+        done = at;
+        op &= ~kVolatile;
+        const std::u16string full = rel.empty() ? base : base + u"\\" + rel;
+        std::shared_ptr<RegNode> n;
+        bool created = false;
+        switch (op) {
+            case kCreateKey:
+                reg_create(full, 0, name, n, created);
+                break;
+            case kDeleteKey:
+                if (nt_success(reg_open(full, true, n))) reg_delete(*n);
+                break;
+            case kSetValue:
+                if (nt_success(reg_open(full, true, n))) reg_set_value(*n, name, type, data, size);
+                break;
+            case kDeleteValue:
+                if (nt_success(reg_open(full, true, n))) reg_delete_value(*n, name);
+                break;
+            case kRenameKey:
+                if (nt_success(reg_open(full, true, n))) reg_rename(*n, name);
+                break;
+        }
+        ++applied;
+    }
+    g_replaying = before;
+    munmap(map, to - page);
+    ah->seen += done;
+    if (applied > 1000) PN_INFO("[registry] replayed %zu app hive records into %s", applied, narrow(base).c_str());
 }
 
 // What waits for the key, now that somebody looks into it.
@@ -854,11 +1043,27 @@ std::recursive_mutex& registry_mutex() {
 }
 
 RegistryLock::RegistryLock() : lk_(registry_mutex()) {
-    if (g_journal < 0 || g_replaying || shared().end == g_seen) return;
-    SharedRegistry& sh = shared();
-    sh.lock.lock();
-    replay();
-    sh.lock.unlock();
+    if (g_replaying) return;
+    if (g_journal >= 0 && shared().end != g_seen) {
+        SharedRegistry& sh = shared();
+        sh.lock.lock();
+        replay();
+        sh.lock.unlock();
+    }
+    if (!g_app_mounts.empty()) {
+        std::erase_if(g_app_mounts, [](const std::weak_ptr<RegNode>& w) { return w.expired(); });
+        auto mounts = g_app_mounts;
+        for (auto& w : mounts) {
+            if (auto m = w.lock(); m && !m->deleted && m->app_hive && m->app_hive->journal_fd >= 0) {
+                struct stat sb;
+                if (fstat(m->app_hive->journal_fd, &sb) == 0 && static_cast<u64>(sb.st_size) > m->app_hive->seen) {
+                    flock(m->app_hive->journal_fd, LOCK_SH);
+                    replay_app_hive(*m);
+                    flock(m->app_hive->journal_fd, LOCK_UN);
+                }
+            }
+        }
+    }
 }
 
 // Which of Windows' services run. The rest of those that would start with the system need
@@ -1375,6 +1580,130 @@ bool reg_is_users(const RegNode& n) {
     if (!n.parent || !n.parent->parent || n.parent->parent->parent || upcase(n.parent->name) != u"USER") return false;
     const std::u16string name = upcase(n.name), own = upcase(g_user_sid);
     return name == own || name == own + u"_CLASSES";
+}
+
+NTSTATUS reg_load_hive(const std::u16string& target_path, const std::u16string& source_file, u32 flags,
+                       std::shared_ptr<RegNode>& out) {
+    RegistryLock lk;
+    constexpr u32 REG_APP_HIVE = 0x10;
+    constexpr u32 REG_OPEN_READ_ONLY = 0x2000;
+    constexpr u32 REG_IMMUTABLE = 0x4000;
+
+    auto parts = split(target_path);
+    if (parts.size() < 3 || upcase(parts[0]) != u"REGISTRY") return 0xC0000033;
+
+    // Preserve existing user-profile mount check first.
+    std::shared_ptr<RegNode> existing;
+    if (nt_success(reg_open(target_path, false, existing)) && existing) {
+        if (reg_is_users(*existing)) {
+            out = existing;
+            return st::SUCCESS;
+        }
+        ResolvedPath rp;
+        if (!source_file.empty() && nt_success(resolve_nt_path(source_file, rp)) && existing->app_hive &&
+            existing->app_hive->host_path == rp.host) {
+            replay_app_hive(*existing);
+            out = existing;
+            return st::SUCCESS;
+        }
+        return 0xC0000035;  // STATUS_OBJECT_NAME_COLLISION
+    }
+
+    if (source_file.empty()) return st::INVALID_PARAMETER;
+    ResolvedPath rp;
+    struct stat info{};
+    NTSTATUS rs = resolve_nt_path(source_file, rp, &info);
+    if (!nt_success(rs)) return rs;
+    if (!rp.device.empty()) return st::INVALID_PARAMETER;
+    if (!rp.exists && !rp.parent_exists) return 0xC000003A;  // STATUS_OBJECT_PATH_NOT_FOUND
+
+    const bool is_app = (flags & REG_APP_HIVE) || upcase(parts[1]) == u"A";
+    const bool read_only = (flags & (REG_OPEN_READ_ONLY | REG_IMMUTABLE)) != 0;
+    const bool fresh_file = !rp.exists;
+
+    if (fresh_file) {
+        if (!is_app || read_only) return 0xC0000034;  // STATUS_OBJECT_NAME_NOT_FOUND
+        if (!write_empty_regf(rp.host, false)) return st::ACCESS_DENIED;
+    } else if (info.st_size == 0 && is_app && !read_only) {
+        if (!write_empty_regf(rp.host, true)) return st::ACCESS_DENIED;
+    }
+
+    RegNode* parent = nullptr;
+    NTSTATUS ws = walk(parts, parts.size() - 1, false, parent);
+    if (!nt_success(ws)) return ws;
+    if (parent->deleted) return reg::KEY_DELETED;
+
+    auto ah = std::make_shared<AppHive>();
+    ah->host_path = rp.host;
+    ah->journal_path = rp.host + ".pntj";
+    ah->read_only = read_only;
+    ah->backing = Hive::open(rp.host);
+    if (!ah->backing && !fresh_file) {
+        PN_INFO("[registry] %s is not a valid regf hive; mounting with journal only", rp.host.c_str());
+    }
+    if (fresh_file) {
+        ah->journal_fd = ::open(ah->journal_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    } else if (read_only) {
+        ah->journal_fd = ::open(ah->journal_path.c_str(), O_RDONLY | O_CLOEXEC);
+    } else {
+        ah->journal_fd = ::open(ah->journal_path.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    }
+
+    auto node = std::make_shared<RegNode>();
+    node->name = parts.back();
+    node->is_volatile = false;
+    node->last_write = system_time_100ns();
+    node->app_hive = ah;
+    if (ah->backing) {
+        node->hive = ah->backing.get();
+        node->nk = ah->backing->root();
+        node->loaded = false;
+    } else {
+        node->loaded = true;
+    }
+    insert_kid(*parent, node);
+    std::erase_if(g_app_mounts, [](const std::weak_ptr<RegNode>& w) { return w.expired(); });
+    g_app_mounts.push_back(node);
+
+    reg_load(*node);
+    if (ah->journal_fd >= 0) {
+        flock(ah->journal_fd, LOCK_SH);
+        replay_app_hive(*node);
+        flock(ah->journal_fd, LOCK_UN);
+    }
+
+    PN_INFO("[registry] mounted hive %s at %s (flags=%#x%s)", rp.host.c_str(), narrow(target_path).c_str(), flags,
+            fresh_file ? ", created" : "");
+    out = node;
+    return st::SUCCESS;
+}
+
+NTSTATUS reg_unload_hive(const std::u16string& target_path) {
+    RegistryLock lk;
+    std::shared_ptr<RegNode> n;
+    NTSTATUS s = reg_open(target_path, false, n);
+    if (!nt_success(s) || !n) return s;
+    if (reg_is_users(*n)) return st::SUCCESS;
+    if (!n->app_hive) return st::ACCESS_DENIED;
+    if (n->app_hive->journal_fd >= 0 && !n->app_hive->read_only) fsync(n->app_hive->journal_fd);
+    n->deleted = true;
+    if (n->parent) {
+        auto& sib = n->parent->kids;
+        std::erase_if(sib, [&](const std::shared_ptr<RegNode>& k) { return k.get() == n.get(); });
+    }
+    std::erase_if(g_app_mounts, [&](const std::weak_ptr<RegNode>& w) {
+        auto locked = w.lock();
+        return !locked || locked.get() == n.get();
+    });
+    PN_INFO("[registry] unloaded hive at %s", narrow(target_path).c_str());
+    return st::SUCCESS;
+}
+
+void reg_flush(const RegNode& n) {
+    RegistryLock lk;
+    if (auto [mount_root, ah] = find_app_hive(n); ah && ah->journal_fd >= 0 && !ah->read_only) {
+        fsync(ah->journal_fd);
+    }
 }
 
 void registry_init(const std::string& root, const std::u16string& user_sid) {

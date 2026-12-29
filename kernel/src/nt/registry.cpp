@@ -435,7 +435,13 @@ NTSYS(NtRenameKey) {
     return reg_rename(*k->node, read_ustr(c.arg(1)));
 }
 
-NTSYS(NtFlushKey) { return st::SUCCESS; }  // the journal is written as changes happen
+NTSYS(NtFlushKey) {
+    NTSTATUS s;
+    auto k = key_of(c.arg(0), s);
+    if (!k) return s;
+    reg_flush(*k->node);
+    return st::SUCCESS;
+}
 NTSYS(NtCompactKeys) { return st::SUCCESS; }
 NTSYS(NtSetInformationKey) { return st::SUCCESS; }  // write times, wow64 and control flags
 
@@ -448,31 +454,32 @@ NTSYS(NtQueryOpenSubKeys) {
 NTSYS(NtNotifyChangeKey) { return 0x103; }           // STATUS_PENDING
 NTSYS(NtNotifyChangeMultipleKeys) { return 0x103; }
 
-// No hive can be loaded, but the person's own registry is there from the start, as after a logon. The profile service asks
-// for it when a program loads the user's profile, and makes a temporary profile where it cannot have it.
+// Mounts a registry hive file (including private REG_APP_HIVEs under \REGISTRY\A\{guid} used by VS 2022)
+// or returns the person's already-mounted profile hive.
 static NTSTATUS load_key(u64 target, u64 source, u32 flags, u32 access, u64 handle_out) {
     std::u16string path, file;
     NTSTATUS s = object_path(target, path);
     if (!nt_success(s)) return s;
-    if (source) object_path(source, file);
-    RegistryLock lk;
+    if (source) {
+        s = object_path(source, file);
+        if (!nt_success(s)) return s;
+    }
     std::shared_ptr<RegNode> n;
-    const bool own = nt_success(reg_open(path, false, n)) && n && reg_is_users(*n);
-    PN_INFO("[registry] load %s at %s: %s", narrow(file).c_str(), narrow(path).c_str(), own ? "there already" : "denied");
-    if (!own) return st::ACCESS_DENIED;
+    s = reg_load_hive(path, file, flags, n);
+    PN_INFO("[registry] load %s at %s (flags=%#x): %08x", narrow(file).c_str(), narrow(path).c_str(), flags, s);
+    if (!nt_success(s)) return s;
+    constexpr u32 REG_APP_HIVE = 0x10;
     constexpr u32 REG_LOAD_HIVE_OPEN_HANDLE = 0x800;
-    if ((flags & REG_LOAD_HIVE_OPEN_HANDLE) && handle_out) *gp<u64>(handle_out) = open_handle(n, access, attributes_of(target));
+    if (handle_out && ((flags & (REG_APP_HIVE | REG_LOAD_HIVE_OPEN_HANDLE)) || upcase(path).starts_with(u"\\REGISTRY\\A\\")))
+        *gp<u64>(handle_out) = open_handle(n, access, attributes_of(target));
     return st::SUCCESS;
 }
 
-// The person stays logged on, so their registry stays.
 static NTSTATUS unload_key(u64 target) {
     std::u16string path;
     NTSTATUS s = object_path(target, path);
     if (!nt_success(s)) return s;
-    RegistryLock lk;
-    std::shared_ptr<RegNode> n;
-    return nt_success(reg_open(path, false, n)) && n && reg_is_users(*n) ? st::SUCCESS : st::ACCESS_DENIED;
+    return reg_unload_hive(path);
 }
 
 NTSYS(NtLoadKey) { return load_key(c.arg(0), c.arg(1), 0, 0, 0); }
@@ -481,5 +488,6 @@ NTSYS(NtLoadKeyEx) { return load_key(c.arg(0), c.arg(1), c.arg32(2), c.arg32(5),
 NTSYS(NtLoadKey3) { return load_key(c.arg(0), c.arg(1), c.arg32(2), c.arg32(5), c.arg(6)); }
 NTSYS(NtUnloadKey) { return unload_key(c.arg(0)); }
 NTSYS(NtUnloadKey2) { return unload_key(c.arg(0)); }
+NTSYS(NtUnloadKeyEx) { return unload_key(c.arg(0)); }
 
 }  // namespace pn
