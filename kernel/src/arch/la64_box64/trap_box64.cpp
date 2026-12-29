@@ -2,7 +2,7 @@
 //
 // Shared x64 ABI, WOW64 dual-stack growth, thread registry, and thread-control logic live in
 // arch/x64_common.{hpp,cpp}. This file contains ONLY the Box64-specific execution engine hooks.
-#include "../arch/x64_common.hpp"
+#include "../x64_common.hpp"
 
 #include <pthread.h>
 #include <signal.h>
@@ -16,13 +16,13 @@
 
 #include "box64_cpu.h"
 
-#include "../boot.hpp"
-#include "../debug.hpp"
-#include "../ke.hpp"
-#include "../log.hpp"
-#include "../syscall.hpp"
-#include "../vm.hpp"
-#include "../win32k/session.hpp"
+#include "../../boot.hpp"
+#include "../../debug.hpp"
+#include "../../ke.hpp"
+#include "../../log.hpp"
+#include "../../syscall.hpp"
+#include "../../vm.hpp"
+#include "../../win32k/session.hpp"
 
 namespace pn {
 
