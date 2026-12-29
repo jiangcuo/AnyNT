@@ -43,12 +43,21 @@ Measured on Intel Core i5-12400 (6C/12T) comparing AnyNT (Windows 11 x64 + MSYS2
 | **LoongArch64 Linux (4K)** | Embedded Box64 DynaRec + LBT | Windows 11 x64 + 32-bit WOW64 | Mesa RADV Vulkan / WARP | Supported |
 | **ARM64 Android/Linux** | Upstream seccomp + `svc` (preserved) | Windows 11 ARM64 / Prism | Vulkan / AHardwareBuffer | Upstream |
 
-## Quick Start (x86_64 Linux)
+## Quick Start (Linux)
 
 ### 1. Build Locally on Linux
 
+On **x86_64 Linux**:
+
 ```bash
 cmake -S kernel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+```
+
+On **LoongArch64 Linux (4K kernel)**, patch Box64 with `kernel/src/arch/la64_box64/patches/box64-pocketnt-embed.patch` and pass `-DBOX64_ROOT=/path/to/box64` (see [docs/porting/la64_box64.md](docs/porting/la64_box64.md)):
+
+```bash
+cmake -S kernel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBOX64_ROOT=/path/to/box64
 cmake --build build -j"$(nproc)"
 ```
 

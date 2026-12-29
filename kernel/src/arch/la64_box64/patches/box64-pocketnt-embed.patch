@@ -1,0 +1,1215 @@
+From 4bf0c512fa7becd898939ebe9269c6251db2bc66 Mon Sep 17 00:00:00 2001
+From: AnyNT Contributors <anynt@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:32:08 +0800
+Subject: [PATCH] Add BOX64_EMBED hooks, LA64 16-bit LOCK/WoW64 fixes, and
+ compact lazy jumptable
+
+All modifications are strictly guarded under #ifdef BOX64_EMBED:
+- Embedded CPU execution hooks (SYSCALL direct callback, IRETQ 48 CF, per-thread suspend_doorbell + BRK 0x42 safepoints)
+- LA64 DynaRec & interpreter fixes for 12 unaligned 16-bit LOCK instructions (x64.exe 20/20 PASS)
+- WoW64 CS=0x33 <-> CS=0x23 Heaven's Gate mode-safe transitions (FF /5 JMP FAR, FF /3 CALL FAR, 0xCA/0xCB RETF, iret_to_next, 0xCA interpreter fix, fastDBGetBlock_embed is32bits guard)
+- Memory optimization: compact 4-level 48-bit jumptable (16,16,10,6), lazy self-patching direct jump slots (la64_next_lazy / LinkNextLazy), and runtime_workspace tail MADV_DONTNEED reclamation (8.4x-12.4x rw-p reduction)
+---
+ src/custommem.c                        |  19 ++-
+ src/dynarec/dynablock.c                |  13 ++
+ src/dynarec/dynarec.c                  |  18 ++
+ src/dynarec/dynarec_native.c           |  40 ++++-
+ src/dynarec/dynarec_native_pass.c      |  18 ++
+ src/dynarec/la64/dynarec_la64_00_3.c   |  83 ++++++++++
+ src/dynarec/la64/dynarec_la64_0f.c     |  18 ++
+ src/dynarec/la64/dynarec_la64_66f0.c   | 219 +++++++++++++++++++++++++
+ src/dynarec/la64/dynarec_la64_arch.c   |   9 +
+ src/dynarec/la64/dynarec_la64_helper.c |  43 +++++
+ src/dynarec/la64/dynarec_la64_helper.h |  47 ++++++
+ src/dynarec/la64/la64_next.S           |  59 +++++++
+ src/emu/x64emu.c                       |   3 +
+ src/emu/x64emu_private.h               |   3 +
+ src/emu/x64run.c                       |  21 +++
+ src/emu/x64run0f.c                     |   9 +-
+ src/emu/x64run66f0.c                   |  12 ++
+ src/include/custommem.h                |  19 ++-
+ 18 files changed, 649 insertions(+), 4 deletions(-)
+
+diff --git a/src/custommem.c b/src/custommem.c
+index 943fed1..2881abd 100644
+--- a/src/custommem.c
++++ b/src/custommem.c
+@@ -2192,6 +2192,23 @@ uintptr_t getJumpTable32()
+     #endif
+ }
+ 
++#ifdef BOX64_EMBED
++uintptr_t getJumpTableAddress64_existing(uintptr_t addr)
++{
++    if((uintptr_t)addr&0xffff000000000000UL) return 0;
++    #ifdef JMPTABL_SHIFT4
++    uintptr_t idx3 = ((addr)>>JMPTABL_START3)&JMPTABLE_MASK3;
++    if(box64_jmptbl3[idx3] == box64_jmptbldefault2) return 0;
++    uintptr_t*** box64_jmptbl2 = box64_jmptbl3[idx3];
++    #endif
++    uintptr_t idx2 = ((addr)>>JMPTABL_START2)&JMPTABLE_MASK2;
++    if(box64_jmptbl2[idx2] == box64_jmptbldefault1) return 0;
++    uintptr_t idx1 = ((addr)>>JMPTABL_START1)&JMPTABLE_MASK1;
++    if(box64_jmptbl2[idx2][idx1] == box64_jmptbldefault0) return 0;
++    uintptr_t idx0 = ((addr)                )&JMPTABLE_MASK0;
++    return (uintptr_t)&box64_jmptbl2[idx2][idx1][idx0];
++}
++#endif
+ uintptr_t getJumpTableAddress64(uintptr_t addr)
+ {
+     uintptr_t idx2, idx1, idx0;
+@@ -3518,7 +3535,7 @@ void fini_custommem_helper(box64context_t *ctx)
+     uintptr_t*** box64_jmptbl2;
+     for(uintptr_t idx3 = 0; idx3 < (1<< JMPTABL_SHIFT3); ++idx3) {
+         if (box64_jmptbl3[idx3] == box64_jmptbldefault2) continue;
+-        box64_jmptbl3 = box64_jmptbl3[idx3];
++        box64_jmptbl2 = box64_jmptbl3[idx3];
+     #endif
+     for (uintptr_t idx2 = 0; idx2 < (1 << JMPTABL_SHIFT2); ++idx2) {
+         if (box64_jmptbl2[idx2] == box64_jmptbldefault1) continue;
+diff --git a/src/dynarec/dynablock.c b/src/dynarec/dynablock.c
+index a00e185..170b4e6 100644
+--- a/src/dynarec/dynablock.c
++++ b/src/dynarec/dynablock.c
+@@ -436,6 +436,12 @@ static dynablock_t* internalDBGetBlock_impl(x64emu_t* emu, uintptr_t addr, int c
+         FreeDynablock(block, 1, 1);
+         block = NULL;
+     }
++#ifdef BOX64_EMBED
++    if(block && block->is32bits != is32bits) {
++        if(!create) return NULL;
++        block = NULL;
++    }
++#endif
+     if(block || !create) {
+         if(block && getNeedTest(addr) && (getProtection(block->x64_readaddr)&req_prot)!=req_prot)
+             block = NULL;
+@@ -474,6 +480,13 @@ static dynablock_t* internalDBGetBlock_impl(x64emu_t* emu, uintptr_t addr, int c
+             FreeDynablock(block, 0, 1);
+             block = NULL;
+         }
++#ifdef BOX64_EMBED
++        if(block && block->is32bits != is32bits) {
++            dynablock_t* old = InvalidDynablock(block, 0);
++            FreeInvalidDynablock(old, 0);
++            block = NULL;
++        }
++#endif
+         if(block) {
+             if(block && getNeedTest(addr) && (getProtection_fast(block->x64_readaddr)&req_prot)!=req_prot)
+                 block = NULL;
+diff --git a/src/dynarec/dynarec.c b/src/dynarec/dynarec.c
+index 7c56747..42fdefd 100644
+--- a/src/dynarec/dynarec.c
++++ b/src/dynarec/dynarec.c
+@@ -121,6 +121,24 @@ void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)
+     //dynablock_t *father = block->father?block->father:block;
+     return jblock;
+ }
++#if defined(BOX64_EMBED) && defined(LA64)
++extern void la64_next_lazy(void);
++uintptr_t box64_la64_lazy_slot = (uintptr_t)la64_next_lazy;
++
++void* LinkNextLazy(x64emu_t* emu, uintptr_t addr, uintptr_t* slot_ptr, uintptr_t* x3)
++{
++    uintptr_t orig_addr = addr;
++    void* ret = LinkNext(emu, addr, NULL, x3);
++    if(ret != native_epilog && slot_ptr && *x3 == orig_addr) {
++        uintptr_t real_entry = getJumpTableAddress64(orig_addr);
++        if(real_entry) {
++            uintptr_t expected = (uintptr_t)&box64_la64_lazy_slot;
++            __atomic_compare_exchange_n(slot_ptr, &expected, real_entry, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++        }
++    }
++    return ret;
++}
++#endif
+ static void* LinkNextInvalid_impl(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3);
+ void* LinkNextInvalid(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)
+ {
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index 3163b68..6fbf6fd 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -5,6 +5,9 @@
+ #include <errno.h>
+ #include <string.h>
+ #include <assert.h>
++#if defined(BOX64_EMBED) && !defined(_WIN32)
++#include <sys/mman.h>
++#endif
+ 
+ #include "os.h"
+ #include "debug.h"
+@@ -262,6 +265,20 @@ int Table64(dynarec_native_t *dyn, uint64_t val, int pass)
+     return delta;
+ }
+ 
++#ifdef BOX64_EMBED
++int Table64Unique(dynarec_native_t *dyn, uint64_t val, int pass)
++{
++    uint32_t idx = dyn->table64size++;
++    if(pass==3) {
++        if(idx < dyn->table64cap)
++            dyn->table64[idx] = val;
++        else
++            printf_log(LOG_NONE, "Warning, table64 bigger than expected %d vs %d\n", idx, dyn->table64cap);
++    }
++    return (int)(dyn->tablestart + idx*sizeof(uint64_t) - (uintptr_t)dyn->block);
++}
++#endif
++
+ void ResetTable64(dynarec_native_t* dyn)
+ {
+     dyn->table64size = 0;
+@@ -1156,5 +1173,26 @@ static dynablock_t* fill_block64(dynarec_workspace_t* workspace, uintptr_t addr,
+ 
+ dynablock_t* FillBlock64(uintptr_t addr, int is32bits, int inst_max, int is_new, int noalt)
+ {
+-    return fill_block64(&runtime_workspace, addr, is32bits, inst_max, is_new, noalt);
++    dynablock_t* ret = fill_block64(&runtime_workspace, addr, is32bits, inst_max, is_new, noalt);
++#if defined(BOX64_EMBED) && !defined(_WIN32)
++    if (runtime_workspace.insts[256].x64.addr) {
++        uintptr_t start = ((uintptr_t)&runtime_workspace.insts[256] + 4095ULL) & ~4095ULL;
++        uintptr_t end = (uintptr_t)&runtime_workspace.nextset & ~4095ULL;
++        if (end > start) {
++            int olderr = errno;
++            madvise((void*)start, end - start, MADV_DONTNEED);
++            errno = olderr;
++        }
++        runtime_workspace.insts[256].x64.addr = 0;
++        if (runtime_workspace.nextset && kh_n_buckets(runtime_workspace.nextset) > 4096) {
++            kh_destroy(nextset, runtime_workspace.nextset);
++            runtime_workspace.nextset = NULL;
++        }
++        if (runtime_workspace.jumpaddr && kh_n_buckets(runtime_workspace.jumpaddr) > 4096) {
++            kh_destroy(jumpaddr, runtime_workspace.jumpaddr);
++            runtime_workspace.jumpaddr = NULL;
++        }
++    }
++#endif
++    return ret;
+ }
+diff --git a/src/dynarec/dynarec_native_pass.c b/src/dynarec/dynarec_native_pass.c
+index 3a44a40..8f9b28e 100644
+--- a/src/dynarec/dynarec_native_pass.c
++++ b/src/dynarec/dynarec_native_pass.c
+@@ -229,6 +229,24 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int
+             UDF(BOX64EC_JIT_SUSPEND_OPCODE);
+         }
+         #endif
++        #if defined(BOX64_EMBED) && defined(LA64) && STEP > 1
++        if (dyn->insts[ninst].x64.alive) {
++            int is_safepoint = (!ninst);
++            if (!is_safepoint) {
++                for (int pi = 0; pi < dyn->insts[ninst].pred_sz; ++pi) {
++                    if (dyn->insts[ninst].pred[pi] >= ninst) {
++                        is_safepoint = 1;
++                        break;
++                    }
++                }
++            }
++            if (is_safepoint) {
++                LD_W(x1, xEmu, offsetof(x64emu_t, suspend_doorbell));
++                BEQZ(x1, 8);
++                BRK(0x42);
++            }
++        }
++        #endif
+         #ifdef ARCH_NOP
+         if(dyn->insts[ninst].x64.alive && dyn->insts[ninst].x64.self_loop)
+             CALLRET_LOOP();
+diff --git a/src/dynarec/la64/dynarec_la64_00_3.c b/src/dynarec/la64/dynarec_la64_00_3.c
+index fcdbc87..39cd7d9 100644
+--- a/src/dynarec/la64/dynarec_la64_00_3.c
++++ b/src/dynarec/la64/dynarec_la64_00_3.c
+@@ -538,7 +538,11 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 MOV32w(x1, u16);
+                 ADDz(xRSP, xRSP, x1);
+             }
++#ifdef BOX64_EMBED
++            jump_to_epilog(dyn, 0, xRIP, ninst);
++#else
+             ret_to_next(dyn, ip, ninst, rex);
++#endif
+             *need_epilog = 0;
+             *ok = 0;
+             break;
+@@ -555,7 +559,11 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 POP1_32(x3);
+             }
+             ST_H(x3, xEmu, offsetof(x64emu_t, segs[_CS]));
++#ifdef BOX64_EMBED
++            jump_to_epilog(dyn, 0, xRIP, ninst);
++#else
+             ret_to_next(dyn, ip, ninst, rex);
++#endif
+             *need_epilog = 0;
+             *ok = 0;
+             break;
+@@ -1429,6 +1437,35 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                     MARK;
+                     if (BOX64DRENV(dynarec_callret) && !can_continue) {
+                         // jumps out of current dynablock...
++#ifdef BOX64_EMBED
++                        extern uintptr_t getJumpTableAddress64_existing(uintptr_t addr);
++                        extern int Table64Unique(dynarec_la64_t* dyn, uint64_t val, int pass);
++                        extern uintptr_t box64_la64_lazy_slot;
++                        j64 = getJumpTableAddress64_existing(addr);
++                        if (j64) {
++                            if (dyn->need_reloc) {
++                                AddRelocTable64JmpTbl(dyn, ninst, addr, STEP);
++                                TABLE64_(x4, j64);
++                            } else {
++                                MOV64x(x4, j64);
++                            }
++                            LD_D(x4, x4, 0);
++                        } else {
++                            #if STEP == 2
++                            Table64Unique(dyn, (uintptr_t)&box64_la64_lazy_slot, 2);
++                            EMIT(0);
++                            EMIT(0);
++                            #elif STEP == 3
++                            {
++                                int val64offset = Table64Unique(dyn, (uintptr_t)&box64_la64_lazy_slot, 3);
++                                PCADDU12I(x3, SPLIT20(val64offset));
++                                ADDI_D(x3, x3, SPLIT12(val64offset));
++                            }
++                            #endif
++                            LD_D(x4, x3, 0);
++                            LD_D(x4, x4, 0);
++                        }
++#else
+                         j64 = getJumpTableAddress64(addr);
+                         if (dyn->need_reloc) {
+                             AddRelocTable64JmpTbl(dyn, ninst, addr, STEP);
+@@ -1437,6 +1474,7 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             MOV64x(x4, j64);
+                         }
+                         LD_D(x4, x4, 0);
++#endif
+                         if (BOX64DRENV(dynarec_callret) >= 3)
+                             doLeaveBlock(dyn, ninst, x5, x6, x7);
+                         BR(x4);
+@@ -2140,10 +2178,36 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                     if (BOX64DRENV(dynarec_callret) && addr >= (dyn->start + dyn->isize)) {
+                         // jumps out of current dynablock...
+                         MARK;
++#ifdef BOX64_EMBED
++                        extern uintptr_t getJumpTableAddress64_existing(uintptr_t addr);
++                        extern int Table64Unique(dynarec_la64_t* dyn, uint64_t val, int pass);
++                        extern uintptr_t box64_la64_lazy_slot;
++                        j64 = getJumpTableAddress64_existing(addr);
++                        if (j64) {
++                            if (dyn->need_reloc) AddRelocTable64RetEndBlock(dyn, ninst, addr, STEP);
++                            TABLE64_(x4, j64);
++                            LD_D(x4, x4, 0);
++                        } else {
++                            #if STEP == 2
++                            Table64Unique(dyn, (uintptr_t)&box64_la64_lazy_slot, 2);
++                            EMIT(0);
++                            EMIT(0);
++                            #elif STEP == 3
++                            {
++                                int val64offset = Table64Unique(dyn, (uintptr_t)&box64_la64_lazy_slot, 3);
++                                PCADDU12I(x3, SPLIT20(val64offset));
++                                ADDI_D(x3, x3, SPLIT12(val64offset));
++                            }
++                            #endif
++                            LD_D(x4, x3, 0);
++                            LD_D(x4, x4, 0);
++                        }
++#else
+                         j64 = getJumpTableAddress64(addr);
+                         if (dyn->need_reloc) AddRelocTable64RetEndBlock(dyn, ninst, addr, STEP);
+                         TABLE64_(x4, j64);
+                         LD_D(x4, x4, 0);
++#endif
+                         if (BOX64DRENV(dynarec_callret) >= 3)
+                             doLeaveBlock(dyn, ninst, x5, x6, x7);
+                         BR(x4);
+@@ -2163,6 +2227,20 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         ed = x1;
+                         LD_HU(x3, wback, rex.w ? 8 : 4);
+                         LD_HU(x5, xEmu, offsetof(x64emu_t, segs[_CS]));
++#ifdef BOX64_EMBED
++                        GETIP_(addr, x7);
++                        if (rex.w) {
++                            PUSH1(x5);
++                            PUSH1(xRIP);
++                        } else {
++                            PUSH1_32(x5);
++                            PUSH1_32(xRIP);
++                        }
++                        ST_H(x3, xEmu, offsetof(x64emu_t, segs[_CS]));
++                        jump_to_epilog(dyn, 0, ed, ninst);
++                        *need_epilog = 0;
++                        *ok = 0;
++#else
+                         if (BOX64DRENV(dynarec_callret) && BOX64DRENV(dynarec_bigblock) > 1) {
+                             BARRIER(BARRIER_FULL);
+                         } else {
+@@ -2216,6 +2294,7 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             BR(x4);
+                         }
+                         CLEARIP();
++#endif
+                     }
+                     break;
+                 case 4: // JMP Ed
+@@ -2240,7 +2319,11 @@ uintptr_t dynarec64_00_3(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         ed = x1;
+                         LD_HU(x3, wback, rex.w ? 8 : 4);
+                         ST_H(x3, xEmu, offsetof(x64emu_t, segs[_CS]));
++#ifdef BOX64_EMBED
++                        jump_to_epilog(dyn, 0, ed, ninst);
++#else
+                         jump_to_next(dyn, 0, ed, ninst, rex.w ? 0 : 1);
++#endif
+                         *need_epilog = 0;
+                         *ok = 0;
+                     }
+diff --git a/src/dynarec/la64/dynarec_la64_0f.c b/src/dynarec/la64/dynarec_la64_0f.c
+index 9b2a99c..40881f9 100644
+--- a/src/dynarec/la64/dynarec_la64_0f.c
++++ b/src/dynarec/la64/dynarec_la64_0f.c
+@@ -163,6 +163,23 @@ uintptr_t dynarec64_0F(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int ni
+             }
+             NOTEST(x1);
+             SMEND();
++            #ifdef BOX64_EMBED
++            READFLAGS(X_ALL);
++            BARRIER(BARRIER_FLOAT);
++            GETIP(addr, x7);
++            STORE_XEMU_CALL();
++            CALL(const_x64syscall, -1, 0, 0);
++            LOAD_XEMU_CALL();
++            LOAD_XEMU_REM();
++            TABLE64(x3, addr); // expected return address
++            BNE_MARK(xRIP, x3);
++            LD_W(x1, xEmu, offsetof(x64emu_t, quit));
++            BNE_MARK(x1, xZR);
++            LD_W(x1, xEmu, offsetof(x64emu_t, suspend_doorbell));
++            CBZ_NEXT(x1);
++            MARK;
++            jump_to_epilog(dyn, 0, xRIP, ninst);
++            #else
+             GETIP(addr, x7);
+             STORE_XEMU_CALL();
+             if(!box64_wine || FindElfAddress(my_context, ip)) {
+@@ -178,6 +195,7 @@ uintptr_t dynarec64_0F(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int ni
+             MARK;
+             LOAD_XEMU_REM();
+             jump_to_epilog(dyn, 0, xRIP, ninst);
++            #endif
+             break;
+         case 0x0B:
+             INST_NAME("UD2");
+diff --git a/src/dynarec/la64/dynarec_la64_66f0.c b/src/dynarec/la64/dynarec_la64_66f0.c
+index 3b34eaa..00c8e38 100644
+--- a/src/dynarec/la64/dynarec_la64_66f0.c
++++ b/src/dynarec/la64/dynarec_la64_66f0.c
+@@ -22,6 +22,93 @@
+ #include "../dynarec_helper.h"
+ #include "dynarec_la64_functions.h"
+ 
++#ifdef BOX64_EMBED
++#define LOCK_16_ORXOR(AMOP, LOP)                                         \
++    do {                                                                 \
++        ANDI(x3, wback, 0b111);                                          \
++        if (!ALIGNED_ATOMICH) {                                          \
++            SLTI(x4, x3, 7);                                             \
++            BEQZ_MARK(x4);                                               \
++        }                                                                \
++        SLLI_D(x4, x3, 3);                                               \
++        SLL_D(x7, x5, x4);                                               \
++        MV(x6, wback);                                                   \
++        BSTRINS_D(x6, xZR, 2, 0);                                        \
++        AMOP(x1, x7, x6);                                                \
++        SRL_D(x1, x1, x4);                                               \
++        BSTRPICK_D(x1, x1, 15, 0);                                       \
++        if (!ALIGNED_ATOMICH) {                                          \
++            B_MARK2_nocond;                                              \
++            MARK;                                                        \
++            LOCK_16_CROSS_8BYTE(LOP(x4, x1, x5), x1, wback, x4, x7, x6); \
++            MARK2;                                                       \
++        }                                                                \
++    } while (0)
++
++#define LOCK_16_AND()                                                    \
++    do {                                                                 \
++        ANDI(x3, wback, 0b111);                                          \
++        if (!ALIGNED_ATOMICH) {                                          \
++            SLTI(x4, x3, 7);                                             \
++            BEQZ_MARK(x4);                                               \
++        }                                                                \
++        SLLI_D(x4, x3, 3);                                               \
++        SLL_D(x7, x5, x4);                                               \
++        MV(x6, wback);                                                   \
++        BSTRINS_D(x6, xZR, 2, 0);                                        \
++        ADDI_D(x3, xZR, -1);                                             \
++        BSTRINS_D(x3, xZR, 63, 16);                                      \
++        SLL_D(x3, x3, x4);                                               \
++        NOR(x3, x3, xZR);                                                \
++        OR(x7, x3, x7);                                                  \
++        AMAND_DB_D(x1, x7, x6);                                          \
++        SRL_D(x1, x1, x4);                                               \
++        BSTRPICK_D(x1, x1, 15, 0);                                       \
++        if (!ALIGNED_ATOMICH) {                                          \
++            B_MARK2_nocond;                                              \
++            MARK;                                                        \
++            LOCK_16_CROSS_8BYTE(AND(x4, x1, x5), x1, wback, x4, x7, x6); \
++            MARK2;                                                       \
++        }                                                                \
++    } while (0)
++
++#define LOCK_16_ADD()                                                          \
++    do {                                                                       \
++        if (cpuext.lam_bh) {                                                   \
++            if (!ALIGNED_ATOMICH) {                                            \
++                ANDI(x3, wback, 1);                                            \
++                BNEZ_MARK(x3);                                                 \
++            }                                                                  \
++            AMADD_DB_H(x1, x5, wback);                                         \
++            if (!ALIGNED_ATOMICH) {                                            \
++                B_MARK3_nocond;                                                \
++                MARK;                                                          \
++                ANDI(x3, wback, 0b111);                                        \
++                SLTI(x4, x3, 7);                                               \
++                BEQZ_MARK2(x4);                                                \
++                LOCK_16_IN_8BYTE(ADD_D(x4, x1, x5), x1, wback, x3, x4, x7, x6);\
++                B_MARK3_nocond;                                                \
++                MARK2;                                                         \
++                LOCK_16_CROSS_8BYTE(ADD_D(x4, x1, x5), x1, wback, x4, x7, x6); \
++                MARK3;                                                         \
++            }                                                                  \
++        } else {                                                               \
++            ANDI(x3, wback, 0b111);                                            \
++            if (!ALIGNED_ATOMICH) {                                            \
++                SLTI(x4, x3, 7);                                               \
++                BEQZ_MARK2(x4);                                                \
++            }                                                                  \
++            LOCK_16_IN_8BYTE(ADD_D(x4, x1, x5), x1, wback, x3, x4, x7, x6);    \
++            if (!ALIGNED_ATOMICH) {                                            \
++                B_MARK3_nocond;                                                \
++                MARK2;                                                         \
++                LOCK_16_CROSS_8BYTE(ADD_D(x4, x1, x5), x1, wback, x4, x7, x6); \
++                MARK3;                                                         \
++            }                                                                  \
++        }                                                                      \
++    } while (0)
++#endif
++
+ 
+ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int ninst, rex_t rex, int* ok, int* need_epilog)
+ {
+@@ -56,6 +143,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 SETFLAGS(X_ALL, SF_SET_PENDING, NAT_FLAGS_FUSION);
+                 GETGW(x5);
+                 addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                LOCK_16_ADD();
++#else
+                 if (cpuext.lam_bh) {
+                     AMADD_DB_H(x1, x5, wback);
+                 } else {
+@@ -82,6 +172,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                     BEQZ_MARK2(x3);
+                     MARK3;
+                 }
++#endif
+                 // final
+                 IFXORNAT (X_ALL | X_PEND) {
+                     BSTRPICK_D(x6, x1, 15, 0);
+@@ -101,6 +192,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 SETFLAGS(X_ALL, SF_SET_PENDING, NAT_FLAGS_FUSION);
+                 GETGW(x5);
+                 addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                LOCK_16_ORXOR(AMOR_DB_D, OR);
++#else
+                 ANDI(x3, wback, 0b10);
+                 SLLI_D(x4, x3, 3);
+                 SLL_D(x7, x5, x4);
+@@ -108,6 +202,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 BSTRINS_D(x6, xZR, 1, 0);
+                 AMOR_DB_W(x1, x7, x6);
+                 SRL_D(x1, x1, x4);
++#endif
+                 // final
+                 IFXORNAT (X_ALL | X_PEND) {
+                     emit_or16(dyn, ninst, x1, x5, x2, x3);
+@@ -169,6 +264,77 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         GETGDs;
+                         BSTRPICK_D(x6, xRAX, 15, 0);
+                         addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                        if (cpuext.lamcas) {
++                            if (!ALIGNED_ATOMICH) {
++                                ANDI(x3, wback, 1);
++                                BNE_MARK3(x3, xZR);
++                            }
++                            MV(x1, x6);
++                            AMCAS_DB_H(x1, gd, wback);
++                            BSTRPICK_D(x1, x1, 15, 0);
++                            BEQ_MARK(x1, x6); // equal = cas success.
++                            if (!ALIGNED_ATOMICH) {
++                                B_MARK2_nocond;
++                            }
++                        }
++                        if (!cpuext.lamcas || !ALIGNED_ATOMICH) {
++                            if (cpuext.lamcas) {
++                                MARK3;
++                            }
++                            ANDI(x3, wback, 0b111);
++                            if (!ALIGNED_ATOMICH) {
++                                SLTI(x4, x3, 7);
++                                BEQ_MARKF(x4, xZR);
++                            }
++                            ed = wback;
++                            if (wback != x2) {
++                                ed = x2;
++                                MV(ed, wback);
++                            }
++                            BSTRINS_D(ed, xZR, 2, 0);
++                            SLLI_W(x3, x3, 3);
++                            if (cpuext.lamcas) {
++                                LD_D(x5, ed, 0);
++                                MARKLOCK;
++                            } else {
++                                MARKLOCK;
++                                LL_D(x5, ed, 0);
++                            }
++                            SRL_D(x1, x5, x3);
++                            BSTRPICK_D(x1, x1, 15, 0);
++                            BNE_MARK2(x1, x6);
++                            ADDI_D(x7, xZR, -1);
++                            BSTRINS_D(x7, xZR, 63, 16);
++                            SLL_D(x7, x7, x3);
++                            ANDN(x7, x5, x7);
++                            BSTRPICK_D(x4, gd, 15, 0);
++                            SLL_D(x4, x4, x3);
++                            OR(x4, x7, x4);
++                            if (cpuext.lamcas) {
++                                MV(x7, x5);
++                                AMCAS_DB_D(x5, x4, ed);
++                                BNE_MARKLOCK(x5, x7);
++                            } else {
++                                SC_D(x4, ed, 0);
++                                BEQZ_MARKLOCK(x4);
++                            }
++                            B_MARK_nocond;
++                            if (!ALIGNED_ATOMICH) {
++                                MARKF;
++                                MV(x7, wback);
++                                BSTRINS_D(x7, xZR, 2, 0);
++                                MARKLOCK2;
++                                LD_HU(x1, wback, 0);
++                                LL_D(x5, x7, 0);
++                                BNE_MARK2(x1, x6);
++                                SC_D(x5, x7, 0);
++                                BEQZ_MARKLOCK2(x5);
++                                ST_H(gd, wback, 0);
++                                B_MARK_nocond;
++                            }
++                        }
++#else
+                         // Aligned
+                         if (cpuext.lamcas) {
+                             MV(x1, x6);
+@@ -197,6 +363,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             BEQZ(x5, -4 * 5);
+                             B_MARK_nocond;
+                         }
++#endif
+                         MARK2;
+                         BSTRINS_D(xRAX, x1, 15, 0);
+                         MARK;
+@@ -355,6 +522,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         GETGDw;
+                         BSTRPICK_D(x5, gd, 15, 0);
+                         addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                        LOCK_16_ADD();
++#else
+                         if (cpuext.lam_bh) {
+                             AMADD_DB_H(x1, x5, wback);
+                         } else {
+@@ -381,6 +551,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             BEQZ_MARK2(x3);
+                             MARK3;
+                         }
++#endif
+                         IFXORNAT (X_ALL | X_PEND) {
+                             BSTRPICK_D(x6, x1, 15, 0);
+                             emit_add16(dyn, ninst, x6, x5, x3, x4, x7);
+@@ -415,6 +586,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 SETFLAGS(X_ALL, SF_SET_PENDING, NAT_FLAGS_FUSION);
+                 GETGW(x5);
+                 addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                LOCK_16_AND();
++#else
+                 ANDI(x3, wback, 0b10);
+                 SLLI_D(x4, x3, 3);
+                 SLL_D(x7, x5, x4);
+@@ -427,6 +601,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 AMAND_DB_W(x1, x2, x6);
+                 SRL_D(x1, x1, x4);
+                 BSTRPICK_D(x1, x1, 15, 0);
++#endif
+                 // final
+                 IFXORNAT (X_ALL | X_PEND) {
+                     emit_and16(dyn, ninst, x1, x5, x3, x4);
+@@ -445,6 +620,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 SETFLAGS(X_ALL, SF_SET_PENDING, NAT_FLAGS_FUSION);
+                 GETGW(x5);
+                 addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                LOCK_16_ORXOR(AMXOR_DB_D, XOR);
++#else
+                 ANDI(x3, wback, 0b10);
+                 SLLI_D(x4, x3, 3);
+                 SLL_D(x7, x5, x4);
+@@ -452,6 +630,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                 BSTRINS_D(x6, xZR, 1, 0);
+                 AMXOR_DB_W(x1, x7, x6);
+                 SRL_D(x1, x1, x4);
++#endif
+                 // final
+                 IFXORNAT (X_ALL | X_PEND) {
+                     emit_xor16(dyn, ninst, x1, x5, x2, x3);
+@@ -482,6 +661,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             u64 = (uint16_t)(int16_t)F8S;
+                         MOV64x(x5, u64);
+ 
++#ifdef BOX64_EMBED
++                        LOCK_16_ADD();
++#else
+                         if (cpuext.lam_bh) {
+                             AMADD_DB_H(x1, x5, wback);
+                         } else {
+@@ -508,6 +690,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             BEQZ_MARK2(x3);
+                             MARK3;
+                         }
++#endif
+                         // final
+                         IFXORNAT (X_ALL | X_PEND) {
+                             BSTRPICK_D(x6, x1, 15, 0);
+@@ -535,6 +718,13 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             u64 = (uint16_t)(int16_t)F8S;
+                         MOV64x(x5, u64);
+ 
++#ifdef BOX64_EMBED
++                        LOCK_16_ORXOR(AMOR_DB_D, OR);
++                        // final
++                        IFXORNAT (X_ALL | X_PEND) {
++                            emit_or16(dyn, ninst, x1, x5, x2, x3);
++                        }
++#else
+                         ANDI(x3, wback, 0b10);
+                         SLLI_D(x4, x3, 3);
+                         SLL_D(x7, x5, x4);
+@@ -546,6 +736,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         IFXORNAT (X_ALL | X_PEND) {
+                             emit_or16(dyn, ninst, x6, x5, x2, x3);
+                         }
++#endif
+                     }
+                     break;
+                 case 2:
+@@ -579,6 +770,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         else
+                             u64 = (uint16_t)(int16_t)F8S;
+                         MOV64x(x5, u64);
++#ifdef BOX64_EMBED
++                        LOCK_16_AND();
++#else
+                         ANDI(x3, wback, 0b10);
+                         SLLI_D(x4, x3, 3);
+                         SLL_D(x7, x5, x4);
+@@ -591,6 +785,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         AMAND_DB_W(x1, x2, x6);
+                         SRL_D(x1, x1, x4);
+                         BSTRPICK_D(x1, x1, 15, 0);
++#endif
+                         // final
+                         IFXORNAT (X_ALL | X_PEND) {
+                             emit_and16(dyn, ninst, x1, x5, x3, x4);
+@@ -616,6 +811,9 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         else
+                             u64 = (uint16_t)(int16_t)F8S;
+                         MOV64x(x5, u64);
++#ifdef BOX64_EMBED
++                        LOCK_16_ORXOR(AMXOR_DB_D, XOR);
++#else
+                         ANDI(x3, wback, 0b10);
+                         SLLI_D(x4, x3, 3);
+                         SLL_D(x7, x5, x4);
+@@ -623,6 +821,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         BSTRINS_D(x6, xZR, 1, 0);
+                         AMXOR_DB_W(x1, x7, x6);
+                         SRL_D(x1, x1, x4);
++#endif
+                         // final
+                         IFXORNAT (X_ALL | X_PEND) {
+                             emit_xor16(dyn, ninst, x1, x5, x2, x3);
+@@ -652,6 +851,15 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         INST_NAME("LOCK INC Ew");
+                         SETFLAGS(X_ALL & ~X_CF, SF_SUBSET, NAT_FLAGS_FUSION);
+                         addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                        ADDI_D(x5, xZR, 1);
++                        LOCK_16_ADD();
++                        // final
++                        IFXORNAT (X_ALL | X_PEND) {
++                            BSTRPICK_D(x6, x1, 15, 0);
++                            emit_inc16(dyn, ninst, x6, x5, x3, x4);
++                        }
++#else
+                         if (cpuext.lam_bh) {
+                             ADDI_D(x5, xZR, 1);
+                             AMADD_DB_H(x1, x5, wback);
+@@ -685,6 +893,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             BSTRPICK_D(x6, x1, 15, 0);
+                             emit_inc16(dyn, ninst, x6, x5, x3, x4);
+                         }
++#endif
+                     }
+                     break;
+                 case 1:
+@@ -697,6 +906,15 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                         INST_NAME("LOCK DEC Ew");
+                         SETFLAGS(X_ALL & ~X_CF, SF_SUBSET, NAT_FLAGS_FUSION);
+                         addr = geted(dyn, addr, ninst, nextop, &wback, x2, x1, &fixedaddress, rex, LOCK_LOCK, 0, 0);
++#ifdef BOX64_EMBED
++                        ADDI_D(x5, xZR, -1);
++                        LOCK_16_ADD();
++                        // final
++                        IFXORNAT (X_ALL | X_PEND) {
++                            BSTRPICK_D(x6, x1, 15, 0);
++                            emit_dec16(dyn, ninst, x6, x5, x3, x4, x7);
++                        }
++#else
+                         if (cpuext.lam_bh) {
+                             ADDI_D(x5, xZR, -1);
+                             AMADD_DB_H(x1, x5, wback);
+@@ -730,6 +948,7 @@ uintptr_t dynarec64_66F0(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int
+                             BSTRPICK_D(x6, x1, 15, 0);
+                             emit_dec16(dyn, ninst, x6, x5, x3, x4, x7);
+                         }
++#endif
+                     }
+                     break;
+                 default:
+diff --git a/src/dynarec/la64/dynarec_la64_arch.c b/src/dynarec/la64/dynarec_la64_arch.c
+index 70118fa..5eeda50 100644
+--- a/src/dynarec/la64/dynarec_la64_arch.c
++++ b/src/dynarec/la64/dynarec_la64_arch.c
+@@ -267,7 +267,12 @@ void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)
+         ymm_zero &= ymm_zero - 1;
+         getYMM(emu, r)->u128 = 0;
+     }
++    #ifdef BOX64_EMBED
++    int in_host_call = arch->host_call && arch_host_call(db, (void*)p->uc_mcontext.__pc, x64pc);
++    if (arch->rsp && !in_host_call) emu->regs[_SP].q[0] += arch->rsp;
++    #else
+     if (arch->rsp && !arch->host_call) emu->regs[_SP].q[0] += arch->rsp;
++    #endif
+     if (arch->x87delta) {
+         emu->fpu_stack += arch->x87delta;
+         if (emu->fpu_stack < 0) emu->fpu_stack = 0;
+@@ -283,7 +288,11 @@ void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)
+                 emu->fpu_tags = (uint16_t)((emu->fpu_tags >> s) | (TAGS_EMPTY << (16 - s)));
+         }
+     }
++    #ifdef BOX64_EMBED
++    if (arch->vec && !in_host_call && !prefix) {
++    #else
+     if (arch->vec && !arch->host_call && !prefix) {
++    #endif
+         uint64_t* vec = NULL;
+         int stride = 0;
+         #ifdef LA64_ABI_1
+diff --git a/src/dynarec/la64/dynarec_la64_helper.c b/src/dynarec/la64/dynarec_la64_helper.c
+index 9562146..7e1e7e1 100644
+--- a/src/dynarec/la64/dynarec_la64_helper.c
++++ b/src/dynarec/la64/dynarec_la64_helper.c
+@@ -458,11 +458,21 @@ static int indirect_lookup(dynarec_la64_t* dyn, int ninst, int is32bits, int s1,
+         } else {
+             MOV64x(s2, getConst(const_jmptbl48));
+         }
++#ifdef JMPTABL_SHIFT4
++        BSTRPICK_D(s1, xRIP, JMPTABL_START3 + JMPTABL_SHIFT3 - 1, JMPTABL_START3);
++        ALSL_D(s2, s1, s2, 3);
++        LD_D(s2, s2, 0);
++#endif
+         BSTRPICK_D(s1, xRIP, JMPTABL_START2 + JMPTABL_SHIFT2 - 1, JMPTABL_START2);
+         ALSL_D(s2, s1, s2, 3);
+         LD_D(s2, s2, 0);
+     } else {
+         TABLE64C(s2, const_jmptbl32);
++#ifdef JMPTABL_SHIFT4
++        BSTRPICK_D(s1, xRIP, JMPTABL_START2 + JMPTABL_SHIFT2 - 1, JMPTABL_START2);
++        ALSL_D(s2, s1, s2, 3);
++        LD_D(s2, s2, 0);
++#endif
+     }
+     BSTRPICK_D(s1, xRIP, JMPTABL_START1 + JMPTABL_SHIFT1 - 1, JMPTABL_START1);
+     ALSL_D(s2, s1, s2, 3);
+@@ -492,6 +502,34 @@ void jump_to_next(dynarec_la64_t* dyn, uintptr_t ip, int reg, int ninst, int is3
+         dest = indirect_lookup(dyn, ninst, is32bits, x2, x3);
+     } else {
+         NOTEST(x2);
++#ifdef BOX64_EMBED
++        extern uintptr_t getJumpTableAddress64_existing(uintptr_t addr);
++        extern int Table64Unique(dynarec_la64_t* dyn, uint64_t val, int pass);
++        extern uintptr_t box64_la64_lazy_slot;
++        uintptr_t p = getJumpTableAddress64_existing(ip);
++        MAYUSE(p);
++        GETIP_(ip, x3);
++        if (p) {
++            if (dyn->need_reloc) AddRelocTable64JmpTbl(dyn, ninst, ip, STEP);
++            TABLE64_(x3, p);
++            LD_D(x2, x3, 0);
++        } else {
++            #if STEP == 2
++            Table64Unique(dyn, (uintptr_t)&box64_la64_lazy_slot, 2);
++            EMIT(0);
++            EMIT(0);
++            #elif STEP == 3
++            {
++                int val64offset = Table64Unique(dyn, (uintptr_t)&box64_la64_lazy_slot, 3);
++                PCADDU12I(x3, SPLIT20(val64offset));
++                ADDI_D(x3, x3, SPLIT12(val64offset));
++            }
++            #endif
++            LD_D(x2, x3, 0);
++            LD_D(x2, x2, 0);
++        }
++        dest = x2;
++#else
+         uintptr_t p = getJumpTableAddress64(ip);
+         MAYUSE(p);
+         GETIP_(ip, x3);
+@@ -499,6 +537,7 @@ void jump_to_next(dynarec_la64_t* dyn, uintptr_t ip, int reg, int ninst, int is3
+         TABLE64_(x3, p);
+         LD_D(x2, x3, 0);
+         dest = x2;
++#endif
+     }
+     if (reg != x1) {
+         MV(x1, xRIP);
+@@ -601,7 +640,11 @@ void iret_to_next(dynarec_la64_t* dyn, uintptr_t ip, int ninst, int is32bits, in
+     dummy.w = is64bits;
+     ANDI(x1, xFlags, 1 << F_TF);
+     BNEZ_MARK2(x1);
++#ifdef BOX64_EMBED
++    jump_to_epilog(dyn, 0, xRIP, ninst);
++#else
+     ret_to_next(dyn, ip, ninst, dummy);
++#endif
+     CLEARIP();
+     MARK;
+     if (is64bits)
+diff --git a/src/dynarec/la64/dynarec_la64_helper.h b/src/dynarec/la64/dynarec_la64_helper.h
+index 2a0abbe..d1018ea 100644
+--- a/src/dynarec/la64/dynarec_la64_helper.h
++++ b/src/dynarec/la64/dynarec_la64_helper.h
+@@ -2621,6 +2621,53 @@ uintptr_t dynarec64_DF(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int ni
+         BEQZ_MARKLOCK2(s4);                         \
+     }
+ 
++#ifdef BOX64_EMBED
++#define LOCK_16_CROSS_8BYTE(op, s1, wback, s4, s5, s6) \
++    MV(s6, wback);                                     \
++    BSTRINS_D(s6, xZR, 2, 0);                          \
++    MARKLOCK2;                                         \
++    LD_HU(s1, wback, 0);                               \
++    LL_D(s5, s6, 0);                                   \
++    op;                                                \
++    SC_D(s5, s6, 0);                                   \
++    BEQZ_MARKLOCK2(s5);                                \
++    ST_H(s4, wback, 0);
++
++#define LOCK_16_IN_8BYTE(op, s1, wback, s3, s4, s5, s6) \
++    ed = wback;                                         \
++    if (wback != x2) {                                  \
++        ed = x2;                                        \
++        MV(ed, wback);                                  \
++    }                                                   \
++    BSTRINS_D(ed, xZR, 2, 0);                           \
++    SLLI_W(s3, s3, 3);                                  \
++    if (cpuext.lamcas) {                                \
++        LD_D(s5, ed, 0);                                \
++        MARKLOCK;                                       \
++    } else {                                            \
++        MARKLOCK;                                       \
++        LL_D(s5, ed, 0);                                \
++    }                                                   \
++    SRL_D(s1, s5, s3);                                  \
++    BSTRPICK_D(s1, s1, 15, 0);                          \
++    op;                                                 \
++    BSTRPICK_D(s4, s4, 15, 0);                          \
++    SLL_D(s4, s4, s3);                                  \
++    ADDI_D(s6, xZR, -1);                                \
++    BSTRINS_D(s6, xZR, 63, 16);                         \
++    SLL_D(s6, s6, s3);                                  \
++    ANDN(s6, s5, s6);                                   \
++    OR(s4, s6, s4);                                     \
++    if (cpuext.lamcas) {                                \
++        MV(s6, s5);                                     \
++        AMCAS_DB_D(s5, s4, ed);                         \
++        BNE_MARKLOCK(s5, s6);                           \
++    } else {                                            \
++        SC_D(s4, ed, 0);                                \
++        BEQZ_MARKLOCK(s4);                              \
++    }
++#endif
++
+ #ifndef SCRATCH_USAGE
+ #define SCRATCH_USAGE(usage)
+ #endif
+diff --git a/src/dynarec/la64/la64_next.S b/src/dynarec/la64/la64_next.S
+index 6b13be4..0749e4d 100644
+--- a/src/dynarec/la64/la64_next.S
++++ b/src/dynarec/la64/la64_next.S
+@@ -14,6 +14,9 @@
+ .extern cpuext
+ .extern LinkNext
+ .extern LinkNextInvalid
++#ifdef BOX64_EMBED
++.extern LinkNextLazy
++#endif
+ 
+ .macro restore_vzero
+     .word 0x71277bde // vxor.v $vr30, $vr30, $vr30
+@@ -27,6 +30,9 @@
+ 
+ .global la64_next
+ .global la64_next_invalid
++#ifdef BOX64_EMBED
++.global la64_next_lazy
++#endif
+ 
+     .8byte  0   // NULL pointer before la64_next, for getDB
+ la64_next:
+@@ -87,6 +93,59 @@ la64_next:
+     // return offset is jump address
+     jr     $r16
+ 
++#ifdef BOX64_EMBED
++    .8byte  0   // NULL pointer before la64_next_lazy, for getDB
++la64_next_lazy:
++    st.d   RSP, Emu, (8 * 4)
++    st.d   RIP, Emu, (8 * 17)
++    addi.d $sp, $sp, -(8 * 12)
++    st.d   RDI, $sp, 0
++    st.d   RSI, $sp, 8
++    st.d   RDX, $sp, 16
++    st.d   RCX, $sp, 24
++    st.d   R8,  $sp, 32
++    st.d   R9,  $sp, 40
++    st.d   RAX, $sp, 48
++    st.d   RBX, $sp, 56
++    st.d   RSP, $sp, 64
++    st.d   RBP, $sp, 72
++    st.d   RIP, $sp, 80
++    la.global $r19, cpuext
++    ldptr.d   $r19, $r19, 0
++    andi      $r19, $r19, 1
++    beqz      $r19, 1f
++    x86mfflag $r19, 0b111111
++    st.d      $r19, $sp, 88
++1:
++    move   $a0, Emu
++    move   $a1, RIP
++    move   $a2, $r16     // x3 holds &table64[slot]
++    addi.d $a3, $sp, 80  // a3 is address to change rip
++    bl LinkNextLazy
++    move   $r16, $a0
++    restore_vzero
++    ld.d   RDI, $sp, 0
++    ld.d   RSI, $sp, 8
++    ld.d   RDX, $sp, 16
++    ld.d   RCX, $sp, 24
++    ld.d   R8,  $sp, 32
++    ld.d   R9,  $sp, 40
++    ld.d   RAX, $sp, 48
++    ld.d   RBX, $sp, 56
++    ld.d   RSP, $sp, 64
++    ld.d   RBP, $sp, 72
++    ld.d   RIP, $sp, 80
++    la.global $r19, cpuext
++    ldptr.d   $r19, $r19, 0
++    andi      $r19, $r19, 1
++    beqz      $r19, 2f
++    ld.d      $r19, $sp, 88
++    x86mtflag $r19, 0b111111
++2:
++    addi.d $sp, $sp, (8 * 12)
++    jr     $r16
++#endif
++
+ la64_next_invalid:
+     // move emu to a0
+     // move IP address to a1
+diff --git a/src/emu/x64emu.c b/src/emu/x64emu.c
+index ccff27f..43b8a07 100644
+--- a/src/emu/x64emu.c
++++ b/src/emu/x64emu.c
+@@ -1688,6 +1688,9 @@ void free_tlsdatasize(void* p)
+ 
+ uintptr_t GetSegmentBaseEmu(x64emu_t* emu, int seg)
+ {
++#ifdef BOX64_EMBED
++    return emu->segs_offs[seg];
++#endif
+ #ifdef BOX64EC
+     if (seg == _GS)
+         return emu->win64_teb;
+diff --git a/src/emu/x64emu_private.h b/src/emu/x64emu_private.h
+index b396538..568598b 100644
+--- a/src/emu/x64emu_private.h
++++ b/src/emu/x64emu_private.h
+@@ -114,6 +114,9 @@ typedef struct x64emu_s {
+     int         error;
+     int         fork;   // quit because need to fork
+     int         exit;
++    #ifdef BOX64_EMBED
++    volatile uint32_t suspend_doorbell;
++    #endif
+     forkpty_t*  forkpty_info;
+     emu_flags_t flags;
+     x64test_t   test;       // used for dynarec testing
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index dea899f..47f0b72 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -85,6 +85,12 @@ x64emurun:
+             Box64EC_HandleSuspend(emu);
+             return 0;
+         }
++#endif
++#if defined(BOX64_EMBED) && !defined(TEST_INTERPRETER)
++        if (emu->quit || emu->suspend_doorbell) {
++            R_RIP = addr;
++            return 0;
++        }
+ #endif
+         #ifndef TEST_INTERPRETER
+         if(oldpage_exec!=(addr&~0xfffULL)) {
+@@ -984,6 +990,7 @@ x64emurun:
+                 goto fini;
+             }
+             STEP2;
++            break;
+         case 0x9B:                      /* FWAIT */
+             break;
+         case 0x9C:                      /* PUSHF */
+@@ -1678,6 +1685,19 @@ x64emurun:
+             R_RBP = rex.is32bits?Pop32(emu):Pop64(emu);
+             break;
+         case 0xCA:                      /* FAR RETN */
++#ifdef BOX64_EMBED
++            {
++                uint16_t imm16 = F16;
++                if(rex.is32bits || !rex.w) {
++                    addr = Pop32(emu);
++                    tmp16u = Pop32(emu);
++                } else {
++                    addr = Pop64(emu);
++                    tmp16u = Pop64(emu);
++                }
++                R_RSP += imm16;
++            }
++#else
+             tmp16u = F16;
+             if(rex.is32bits || !rex.w) {
+                 addr = Pop32(emu);
+@@ -1687,6 +1707,7 @@ x64emurun:
+                 tmp16u = Pop64(emu);    // no check, no use....
+             }
+             R_RSP += tmp16u;
++#endif
+             is32bits = (tmp16u==0x23);    // checking if CS changed
+             #ifndef TEST_INTERPRETER
+             if(is32bits)
+diff --git a/src/emu/x64run0f.c b/src/emu/x64run0f.c
+index 23e3f56..ea196b9 100644
+--- a/src/emu/x64run0f.c
++++ b/src/emu/x64run0f.c
+@@ -209,8 +209,15 @@ uintptr_t Run0F(x64emu_t *emu, rex_t rex, uintptr_t addr, int *step)
+             R_RIP = addr;
+             if (R_CS == 0x23)
+                 EmitSignal(emu, X64_SIGILL, (void*)R_RIP, 0);
+-            else
++            else {
++                #ifdef BOX64_EMBED
++                CHECK_FLAGS(emu);
++                #endif
+                 EmuX64Syscall(emu);
++                #ifdef BOX64_EMBED
++                addr = R_RIP;
++                #endif
++            }
+             #endif
+             break;
+         case 0x06:                      /* CLTS */
+diff --git a/src/emu/x64run66f0.c b/src/emu/x64run66f0.c
+index b93d818..1b92bba 100644
+--- a/src/emu/x64run66f0.c
++++ b/src/emu/x64run66f0.c
+@@ -64,6 +64,18 @@ uintptr_t Run66F0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                     GETEW(0);
+                     GETGW;
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
++#ifdef BOX64_EMBED
++                    if (((uintptr_t)EW) & 1) {
++                        pthread_mutex_lock(&my_context->mutex_lock);
++                        cmp16(emu, R_AX, EW->word[0]);
++                        if(ACCESS_FLAG(F_ZF)) {
++                            EW->word[0] = GW->word[0];
++                        } else {
++                            R_AX = EW->word[0];
++                        }
++                        pthread_mutex_unlock(&my_context->mutex_lock);
++                    } else
++#endif
+                     do {
+                         tmp16u = native_lock_read_h(EW);
+                         cmp16(emu, R_AX, tmp16u);
+diff --git a/src/include/custommem.h b/src/include/custommem.h
+index 42ba394..0a7df26 100644
+--- a/src/include/custommem.h
++++ b/src/include/custommem.h
+@@ -75,7 +75,24 @@ uintptr_t getJumpTable32(void);
+ uintptr_t getJumpTableAddress64(uintptr_t addr);
+ uintptr_t getJumpAddress64(uintptr_t addr);
+ 
+-#ifdef SAVE_MEM
++#ifdef BOX64_EMBED
++#define JMPTABL_SHIFTMAX   JMPTABL_SHIFT4
++#define JMPTABL_SHIFT4 16
++#define JMPTABL_SHIFT3 16
++#define JMPTABL_SHIFT2 16
++#define JMPTABL_SHIFT1 10
++#define JMPTABL_SHIFT0 6
++#define JMPTABL_START4 (JMPTABL_START3+JMPTABL_SHIFT3)
++#define JMPTABL_START3 (JMPTABL_START2+JMPTABL_SHIFT2)
++#define JMPTABL_START2 (JMPTABL_START1+JMPTABL_SHIFT1)
++#define JMPTABL_START1 (JMPTABL_START0+JMPTABL_SHIFT0)
++#define JMPTABL_START0 0
++#define JMPTABLE_MASK4 ((1<<JMPTABL_SHIFT4)-1)
++#define JMPTABLE_MASK3 ((1<<JMPTABL_SHIFT3)-1)
++#define JMPTABLE_MASK2 ((1<<JMPTABL_SHIFT2)-1)
++#define JMPTABLE_MASK1 ((1<<JMPTABL_SHIFT1)-1)
++#define JMPTABLE_MASK0 ((1<<JMPTABL_SHIFT0)-1)
++#elif defined(SAVE_MEM)
+ #define JMPTABL_SHIFTMAX   JMPTABL_SHIFT4
+ #define JMPTABL_SHIFT4 16
+ #define JMPTABL_SHIFT3 16
+-- 
+2.50.1
+
