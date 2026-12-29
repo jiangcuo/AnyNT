@@ -41,7 +41,7 @@ Multiple containers can share one read-only Windows 11 rootfs simultaneously wit
 ```bash
 docker run --rm \
   --cap-add=SYS_PTRACE --cap-add=SYS_ADMIN \
-  --security-opt seccomp=unconfined \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   --shm-size=1g \
   -v /path/to/win11-rootfs:/rootfs:ro \
   anynt:x86_64 cmd.exe /c "echo ephemeral > C:\test.txt && type C:\test.txt"

@@ -8,17 +8,21 @@ DPI="${ANYNT_DPI:-96}"
 VNC_PORT="${ANYNT_VNC_PORT:-5901}"
 
 # If /rootfs is mounted read-only and CAP_SYS_ADMIN is available (or ANYNT_OVERLAY=1),
-# automatically layer a writable tmpfs overlay so stateless Windows containers work cleanly.
+# automatically layer a writable tmpfs-backed OverlayFS so stateless Windows containers work
+# even when the container's own /tmp resides on Docker's overlay2 filesystem.
 if [ "${ANYNT_OVERLAY:-0}" = "1" ] || { [ -d "$ROOT" ] && ! [ -w "$ROOT" ]; }; then
+    OVL_BASE="/tmp/anynt-ovl"
     MERGED="/tmp/anynt-rootfs"
-    UPPER="/tmp/anynt-upper"
-    WORK="/tmp/anynt-work"
-    mkdir -p "$MERGED" "$UPPER" "$WORK"
+    mkdir -p "$OVL_BASE" "$MERGED"
+    mount -t tmpfs tmpfs "$OVL_BASE" 2>/dev/null || true
+    UPPER="$OVL_BASE/upper"
+    WORK="$OVL_BASE/work"
+    mkdir -p "$UPPER" "$WORK"
     if mount -t overlay overlay -o "lowerdir=$ROOT,upperdir=$UPPER,workdir=$WORK" "$MERGED" 2>/dev/null; then
         echo "[anynt-container] Mounted writable OverlayFS over $ROOT -> $MERGED" >&2
         ROOT="$MERGED"
     else
-        echo "[anynt-container] Warning: $ROOT is read-only and overlay mount failed (add --cap-add=SYS_ADMIN for stateless overlay); continuing directly" >&2
+        echo "[anynt-container] Warning: $ROOT is read-only and overlay mount failed (add --cap-add=SYS_ADMIN --security-opt apparmor=unconfined); continuing directly" >&2
     fi
 fi
 

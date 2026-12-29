@@ -73,38 +73,8 @@ RUN if [ -n "$APT_MIRROR" ]; then \
 
 # Build Android-compatible /system/usr/share/zoneinfo/tzdata from Debian's /usr/share/zoneinfo
 # so AnyNT's timezone loader maps Linux TZ -> Windows Registry timezones cleanly.
-RUN python3 -c '\
-import os, struct\n\
-src = "/usr/share/zoneinfo"\n\
-out = "/system/usr/share/zoneinfo/tzdata"\n\
-os.makedirs(os.path.dirname(out), exist_ok=True)\n\
-entries = []\n\
-for root, dirs, files in os.walk(src):\n\
-    dirs[:] = sorted(d for d in dirs if d not in ("posix", "right"))\n\
-    for f in sorted(files):\n\
-        if f.endswith((".tab", ".list", ".zi")) or f in ("leapseconds", "tzdata.zi", "leap-seconds.list", "+VERSION"):\n\
-            continue\n\
-        p = os.path.join(root, f)\n\
-        if not os.path.isfile(p):\n\
-            continue\n\
-        rel = os.path.relpath(p, src)\n\
-        data = open(p, "rb").read()\n\
-        if data[:4] == b"TZif" and len(rel) < 40:\n\
-            entries.append((rel, data))\n\
-header_size = 24\n\
-index_size = len(entries) * 52\n\
-data_offset = header_size + index_size\n\
-buf = bytearray()\n\
-index = bytearray()\n\
-for name, data in entries:\n\
-    index += name.encode("ascii").ljust(40, b"\x00") + struct.pack(">III", len(buf), len(data), 0)\n\
-    buf += data\n\
-ztab_offset = data_offset + len(buf)\n\
-header = b"tzdata2024a\x00" + struct.pack(">III", header_size, data_offset, ztab_offset)\n\
-with open(out, "wb") as fp:\n\
-    fp.write(header + index + buf)\n\
-print(f"Generated {out}: {len(entries)} zones, {len(header)+len(index)+len(buf)} bytes")\n\
-'
+COPY container/gen_tzdata.py /usr/local/share/anynt/gen_tzdata.py
+RUN python3 /usr/local/share/anynt/gen_tzdata.py
 
 COPY --from=builder /build/anynt /usr/local/bin/anynt
 COPY --from=builder /build/pntsetup /usr/local/bin/pntsetup
