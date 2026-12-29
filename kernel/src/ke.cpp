@@ -186,6 +186,7 @@ int slot() { return g_slot; }
 
 u32 handle_count(Cell* c) {
     if (!c) return 0;
+    reap_dead();
     Guard g;
     u32 total = c->in_flight.load();
     for (u64 h = c->holders; h; h &= h - 1)
