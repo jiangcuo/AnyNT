@@ -483,7 +483,7 @@ static void registry_environment(std::vector<std::u16string>& env, const std::u1
     RegistryLock lk;
     std::shared_ptr<RegNode> key;
     if (!nt_success(reg_open(path, false, key))) return;
-    reg_load(*key);
+    reg_load_meta(*key);
     for (const RegValue& v : key->values) {
         std::u16string name = upcase(v.name);
         // Those are the user's own, not the system account's.
@@ -619,7 +619,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     // After the program: what follows --single-argument is an address, whatever it is.
     size_t at = line.rfind(u'"', 0) == 0 ? line.find(u'"', 1) : line.find(u' ');
     at = at == line.npos ? line.size() : at + (line[at] == u'"');
-    return line.substr(0, at) + u" --renderer-process-limit=3 --enable-features=NetworkServiceInProcess2 --disable-features=RendererAppContainer,"
+    return line.substr(0, at) + u" --renderer-process-limit=3 --disable-component-extensions-with-background-pages --enable-features=NetworkServiceInProcess2 --disable-features=RendererAppContainer,"
            u"SpareRendererForSitePerProcess,AudioServiceOutOfProcess,StorageServiceOutOfProcess,msEntityExtraction" + line.substr(at);
 }
 

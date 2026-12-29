@@ -83,12 +83,21 @@ struct Stats {
 };
 
 Stats stats_of(RegNode& n) {
-    reg_load(n);
+    reg_load_meta(n);
     Stats s;
-    for (auto& k : n.kids) {
-        ++s.subkeys;
-        s.max_name = std::max<u32>(s.max_name, static_cast<u32>(k->name.size() * 2));
-        s.max_class = std::max<u32>(s.max_class, static_cast<u32>(k->cls.size() * 2));
+    bool pure_hive = !n.loaded && n.hive && !n.deleted_hive_kids;
+    if (pure_hive)
+        for (auto& k : n.kids)
+            if (!k->hive || k->deleted) { pure_hive = false; break; }
+    if (pure_hive && reg_hive_subkey_stats(n, s.subkeys, s.max_name, s.max_class)) {
+        // Read directly from hive nk header without materializing sibling RegNodes.
+    } else {
+        reg_load(n);
+        for (auto& k : n.kids) {
+            ++s.subkeys;
+            s.max_name = std::max<u32>(s.max_name, static_cast<u32>(k->name.size() * 2));
+            s.max_class = std::max<u32>(s.max_class, static_cast<u32>(k->cls.size() * 2));
+        }
     }
     for (auto& v : n.values) {
         ++s.values;
@@ -310,7 +319,7 @@ NTSYS(NtEnumerateKey) {
     u32 index = c.arg32(1);
     if (index >= k->node->kids.size()) return st::NO_MORE_ENTRIES;
     RegNode& kid = *k->node->kids[index];
-    reg_load(kid);
+    reg_load_meta(kid);
     std::vector<u8> blob;
     u32 fixed;
     s = key_info(kid, c.arg32(2), blob, fixed);
@@ -364,7 +373,7 @@ NTSYS(NtEnumerateValueKey) {
     auto k = key_of(c.arg(0), s);
     if (!k) return s;
     RegistryLock lk;
-    reg_load(*k->node);
+    reg_load_meta(*k->node);
     u32 index = c.arg32(1);
     if (index >= k->node->values.size()) return st::NO_MORE_ENTRIES;
     std::vector<u8> blob;

@@ -31,8 +31,10 @@ struct RegNode {
     // Backing hive cell, if any; children and values are read from it on first use.
     Hive* hive = nullptr;
     u32 nk = 0;
-    bool loaded = false;
+    bool meta_loaded = false;  // metadata, values, symlink target loaded from hive
+    bool loaded = false;       // all hive subkeys materialized in kids
     std::vector<std::shared_ptr<RegNode>> kids;  // sorted by upcased name
+    std::unique_ptr<std::vector<std::u16string>> deleted_hive_kids;  // upcased names suppressed before kids load
     std::vector<RegValue> values;
     std::u16string cls;
     u64 last_write = 0;
@@ -64,8 +66,12 @@ void registry_init(const std::string& root, const std::u16string& user_sid);
 // The build number of the installed Windows, 0 if its registry has none.
 u32 installed_build();
 
+// Loads a node's metadata and values from its hive without materializing all subkeys.
+void reg_load_meta(RegNode& n);
 // Loads a node's children and values from its hive, once.
 void reg_load(RegNode& n);
+// Reads subkey count / max name & class lengths directly from hive nk cell.
+bool reg_hive_subkey_stats(const RegNode& n, u32& subkeys, u32& max_name, u32& max_class);
 std::u16string reg_path(const RegNode& n);  // \REGISTRY\...
 // Whether lsass.exe has made its policy and accounts, which it does the first time it runs. Locked.
 bool security_database_exists();

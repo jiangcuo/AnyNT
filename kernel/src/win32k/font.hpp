@@ -26,8 +26,14 @@ struct FontSignature {
 
 class FontFile {
 public:
-    static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index);
+    struct Mapping {
+        const u8* base = nullptr;
+        size_t size = 0;
+        ~Mapping();
+    };
+    static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index, std::shared_ptr<Mapping> shared = nullptr);
     ~FontFile();
+    std::shared_ptr<Mapping> mapping() const { return map_; }
 
     u16 glyph_index(u32 cp) const;
     u16 units_per_em = 2048;
@@ -64,6 +70,7 @@ public:
     u32 u32_(u32 o) const { return (u32(u16_(o)) << 16) | u16_(o + 2); }
 
 private:
+    std::shared_ptr<Mapping> map_;
     const u8* base_ = nullptr;
     size_t size_ = 0;
     u32 cmap_ = 0, cmap_format_ = 0, glyf_ = 0, loca_ = 0, hmtx_ = 0;

@@ -20,21 +20,30 @@
 
 namespace pn::win32k {
 
-FontFile::~FontFile() {
-    if (base_) munmap(const_cast<u8*>(base_), size_);
+FontFile::Mapping::~Mapping() {
+    if (base) munmap(const_cast<u8*>(base), size);
 }
 
-std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index) {
-    int fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return nullptr;
-    struct stat stt{};
-    fstat(fd, &stt);
-    void* p = mmap(nullptr, stt.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED) return nullptr;
+FontFile::~FontFile() = default;
+
+std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index, std::shared_ptr<Mapping> shared) {
+    if (!shared) {
+        int fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return nullptr;
+        struct stat stt{};
+        fstat(fd, &stt);
+        void* p = mmap(nullptr, stt.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) return nullptr;
+        madvise(p, stt.st_size, MADV_RANDOM);
+        shared = std::make_shared<Mapping>();
+        shared->base = static_cast<const u8*>(p);
+        shared->size = stt.st_size;
+    }
     auto f = std::make_shared<FontFile>();
-    f->base_ = static_cast<const u8*>(p);
-    f->size_ = stt.st_size;
+    f->map_ = std::move(shared);
+    f->base_ = f->map_->base;
+    f->size_ = f->map_->size;
     f->path = host_path;
     f->index = face_index;
     u32 dir = 0;
@@ -606,7 +615,7 @@ static std::vector<std::shared_ptr<FontFile>>& font_list() {
             fonts.push_back(first);
             u32 count = first->u32_(0) == 0x74746366 ? first->u32_(8) : 1;
             for (u32 i = 1; i < count && i < 16; ++i)
-                if (auto f = FontFile::open(rp.host + "/" + n, i)) fonts.push_back(f);
+                if (auto f = FontFile::open(rp.host + "/" + n, i, first->mapping())) fonts.push_back(f);
         }
     });
     return fonts;
@@ -625,7 +634,7 @@ int add_fonts(const std::string& host_path) {
     if (!first || !first->num_glyphs || first->families.empty()) return 0;
     const u32 count = first->u32_(0) == 0x74746366 ? std::min(first->u32_(8), 16u) : 1;
     for (u32 i = 0; i < count && list.size() < list.capacity(); ++i)
-        if (auto f = i ? FontFile::open(host_path, i) : first) list.push_back(f), ++n;
+        if (auto f = i ? FontFile::open(host_path, i, first->mapping()) : first) list.push_back(f), ++n;
     return n;
 }
 
