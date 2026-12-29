@@ -54,7 +54,11 @@ static void wait_for_room() {
 }
 
 int run(bool all) {
+#if defined(__x86_64__) || defined(_M_AMD64)
+    const std::wstring net = framework(L"Framework64"), ngen = net + L"\\ngen.exe";
+#else
     const std::wstring net = framework(L"FrameworkArm64"), ngen = net + L"\\ngen.exe";
+#endif
     if ((!all && done() >= kList) || GetFileAttributesW(ngen.c_str()) == INVALID_FILE_ATTRIBUTES) return 0;
     ULARGE_INTEGER room;
     if (!GetDiskFreeSpaceExW(windows().c_str(), &room, nullptr, nullptr) || room.QuadPart < 1ull << 30) return 1;

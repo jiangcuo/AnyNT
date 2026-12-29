@@ -10,6 +10,7 @@
 // what it is, and in the end "ok" or "no" and the reason; a driver that crashes ends it before that.
 #include <android/hardware_buffer.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -178,15 +180,40 @@ u32 memory_type(u32 bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoi
     return t;
 }
 
+VkPhysicalDevice pick_physical_device(VkInstance inst) {
+    u32 count = 0;
+    if (vkEnumeratePhysicalDevices(inst, &count, nullptr) != VK_SUCCESS || !count) return VK_NULL_HANDLE;
+    std::vector<VkPhysicalDevice> devs(count);
+    if (vkEnumeratePhysicalDevices(inst, &count, devs.data()) != VK_SUCCESS || !count) return VK_NULL_HANDLE;
+    auto rank = [](VkPhysicalDeviceType t) {
+        switch (t) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 4;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 3;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
+        case VK_PHYSICAL_DEVICE_TYPE_OTHER: return 1;
+        default: return 0;  // VK_PHYSICAL_DEVICE_TYPE_CPU (llvmpipe) last
+        }
+    };
+    VkPhysicalDevice best = devs[0];
+    int best_rank = -1;
+    for (VkPhysicalDevice d : devs) {
+        VkPhysicalDeviceProperties pr{};
+        vkGetPhysicalDeviceProperties(d, &pr);
+        int r = rank(pr.deviceType);
+        if (r > best_rank) { best_rank = r; best = d; }
+    }
+    return best;
+}
+
 void init_device() {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ic.pApplicationInfo = &app;
     VK(vkCreateInstance(&ic, nullptr, &g_instance));
-    u32 n = 1;
-    vkEnumeratePhysicalDevices(g_instance, &n, &g_physical);
-    if (!n) die("no Vulkan device");
+    u32 n = 0;
+    g_physical = pick_physical_device(g_instance);
+    if (!g_physical) die("no Vulkan device");
     vkGetPhysicalDeviceProperties(g_physical, &g_props);
     if (g_probe) {
         auto v = g_props.apiVersion;
@@ -852,6 +879,7 @@ struct CacheRanges {
     void sync() {
         if (spans.empty()) return;
         std::sort(spans.begin(), spans.end(), [](auto a, auto b) { return a.first < b.first; });
+#if defined(__aarch64__)
         uintptr_t ctr;
         asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
         const uintptr_t line = 4u << ((ctr >> 16) & 15);  // DminLine, in words
@@ -861,6 +889,9 @@ struct CacheRanges {
             for (; next < s.end; next += line) asm volatile("dc civac, %0" :: "r"(next) : "memory");
         }
         asm volatile("dsb sy" ::: "memory");
+#else
+        __sync_synchronize();
+#endif
         spans.clear();
     }
 };
@@ -3019,7 +3050,15 @@ void run(const Command* c) {
         if (head == tail) {
             // A little patience first: waking takes longer than most waits.
             for (int i = 0; i < 2000 && head == tail; ++i) {
+#if defined(__aarch64__)
                 asm volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+                asm volatile("pause");
+#elif defined(__loongarch__)
+                asm volatile("dbar 0" ::: "memory");
+#else
+                std::this_thread::yield();
+#endif
                 head = __atomic_load_n(&g_header->head, __ATOMIC_ACQUIRE);
             }
             while (head == tail) {
@@ -3242,17 +3281,11 @@ static DeviceInfo query_device_info() {
     VkInstance instance = VK_NULL_HANDLE;
     if (vkCreateInstance(&ic, nullptr, &instance) != VK_SUCCESS || !instance) return out;
 
-    u32 count = 0;
-    if (vkEnumeratePhysicalDevices(instance, &count, nullptr) != VK_SUCCESS || !count) {
+    VkPhysicalDevice physical = pick_physical_device(instance);
+    if (!physical) {
         vkDestroyInstance(instance, nullptr);
         return out;
     }
-    std::vector<VkPhysicalDevice> devices(count);
-    if (vkEnumeratePhysicalDevices(instance, &count, devices.data()) != VK_SUCCESS || !count) {
-        vkDestroyInstance(instance, nullptr);
-        return out;
-    }
-    VkPhysicalDevice physical = devices[0];
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
 
