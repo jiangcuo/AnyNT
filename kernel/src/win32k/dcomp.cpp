@@ -42,8 +42,24 @@ enum : u32 {
     kSection = 156, kTranslate = 176, kVisual = 182,
     kSprite = 2164, kSurfaceBrush = 2167,  // of Windows.UI.Composition, 26H2 only
 };
-// 26H2 has other numbers for some of the types, and the same for properties and commands.
+// 26H1 (28000) and 26H2 (26300) have other numbers for resource types (and 26H1 shifts Root/Brush from 52 to 51).
 u32 known_type(u32 t) {
+    if (g_config.build >= 28000) {
+        switch (t) {
+        case 3: return kAnimation;
+        case 31: return kSurfaceRef;
+        case 48: return kEffectGroup;
+        case 103: return kRectangleClip;
+        case 111: return kRotate;
+        case 115: return kScale;
+        case 132: return kSection;
+        case 139: return kSprite;
+        case 142: return kSurfaceBrush;
+        case 151: return kTranslate;
+        case 156: return kVisual;
+        default: return t + 1000;
+        }
+    }
     if (g_config.build < 26300 || t == kAnimation || t == kSurfaceRef) return t;
     switch (t) {
     case 56: return kEffectGroup;
@@ -361,8 +377,8 @@ Matrix transform_of(const Resource& t, Canvas& cv) {
 
 // A sprite whose brush is a surface. The picture is as large as fits the sprite, in its middle.
 void sprite_content(Canvas& cv, const Resource& v, const Matrix& m, const Box& clip, float opacity) {
-    auto b = v.ref(sprite::Brush);
-    auto from = b ? b->ref(brush::Surface) : nullptr;
+    auto b = v.ref(g_config.build >= 28000 ? 51u : sprite::Brush);
+    auto from = b ? (g_config.build >= 28000 ? (b->ref(2) ? b->ref(2) : b->ref(brush::Surface)) : b->ref(brush::Surface)) : nullptr;
     auto s = from && b->type == kSurfaceBrush ? as<Surface>(from->object) : nullptr;
     auto f = s ? s->get() : nullptr;
     auto z = v.buffers.find(vis::Size);
@@ -680,7 +696,7 @@ NTSYS(NtDCompositionCommitChannel) {
         std::lock_guard lk(ch->mu);
         ++ch->commits;
         for (auto& [id, r] : ch->resources)
-            if (auto t = as<Target>(r->object)) ch->roots[t->hwnd] = r->ref(vis::Root);
+            if (auto t = as<Target>(r->object)) ch->roots[t->hwnd] = r->ref(g_config.build >= 28000 ? 51u : vis::Root);
         if (c.arg(1)) *gp<u32>(c.arg(1)) = ch->commits;
         if (c.arg(2)) *gp<u32>(c.arg(2)) = 0;
     }

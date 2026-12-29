@@ -540,6 +540,10 @@ NTSYS(NtGdiDdDDICreateAllocation) {
         o->memory = *gp<u64>(a + 8);
         PN_TRACE("    allocation kind %u %ux%u format %u pitch %u: %u bytes", o->what.kind, o->what.width, o->what.height, o->what.format,
                  o->what.pitch, o->what.size);
+        if (o->what.kind == 3 && (o->what.format == 87 || o->what.format == 88) && o->what.width && o->what.height && o->what.pitch < o->what.width * 4) {
+            o->what.pitch = o->what.width * 4;
+            if (u64(o->what.pitch) * o->what.height > o->size) o->size = u64(o->what.pitch) * o->what.height;
+        }
         if (!o->memory) {
             u64 size = o->size ? o->size : 4096;
             o->owned = nt_success(AddressSpace::get().allocate(o->memory, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));

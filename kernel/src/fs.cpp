@@ -309,6 +309,9 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     const bool windows_own = system && ieq(comps[2], u"pntsxs1.dll");
     if (windows_own) comps[2] = u"sxs.dll";
     const bool sxs = system && ieq(comps[2], u"sxs.dll");
+    const bool wincredui_own = system && ieq(comps[2], u"pntwincredui1.dll");
+    if (wincredui_own) comps[2] = u"wincredui.dll";
+    const bool wincredui = system && ieq(comps[2], u"wincredui.dll");
 
     // Let the host walk the whole path once when the spelling matches. On a miss
     // we still need to resolve case and distinguish a missing leaf from a missing parent.
@@ -375,6 +378,7 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
         }
     }
     if (sxs && !windows_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec && ieq(comps[1], u"System32") ? "pntsxs64.dll" : "pntsxs.dll"));
+    if (wincredui && !wincredui_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec && ieq(comps[1], u"System32") ? "pntwincredui64.dll" : "pntwincredui.dll"));
     // The Windows Update Agent ends the program that asks it if its other files are missing, as in a root made before 0.2.6:
     // there, there is no such agent, which programs take for an answer.
     struct stat agent;

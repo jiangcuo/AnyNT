@@ -887,18 +887,29 @@ static int on_box64_fault(void* emu, int sig, void* siginfo_v, void* ucontext,
 
 // ---- initialization & reporting -------------------------------------------------------------
 
+extern "C" char __executable_start;
+
 void trap_report_init() {
     struct sigaction sa{};
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
-    sa.sa_sigaction = [](int, siginfo_t*, void*) {
+    sa.sa_sigaction = [](int, siginfo_t*, void* ucv) {
         int e = errno;
+        auto* uc = static_cast<ucontext_t*>(ucv);
+        const u64 base = reinterpret_cast<u64>(&__executable_start);
+        const u64 pc = uc ? static_cast<u64>(uc->uc_mcontext.__pc) : 0;
+        const u64 ra = uc ? static_cast<u64>(uc->uc_mcontext.__gregs[1]) : 0;
         void* emu = box64_cpu_current_emu();
         if (emu) {
             u64 rip = box64_cpu_get_rip(emu);
-            logf("[session] thread %d guest rip=%llx", static_cast<int>(gettid()), (unsigned long long)rip);
+            logf("[session] thread %d host pc=%llx (off %llx) ra=%llx (off %llx) in_guest=%d guest rip=%llx",
+                 static_cast<int>(gettid()), (unsigned long long)pc, (unsigned long long)(pc - base),
+                 (unsigned long long)ra, (unsigned long long)(ra - base), box64_cpu_in_guest(emu),
+                 (unsigned long long)rip);
         } else {
-            logf("[session] thread %d in kernel", static_cast<int>(gettid()));
+            logf("[session] thread %d in kernel host pc=%llx (off %llx) ra=%llx (off %llx)",
+                 static_cast<int>(gettid()), (unsigned long long)pc, (unsigned long long)(pc - base),
+                 (unsigned long long)ra, (unsigned long long)(ra - base));
         }
         errno = e;
     };
