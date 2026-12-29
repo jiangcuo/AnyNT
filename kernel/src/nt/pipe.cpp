@@ -504,7 +504,14 @@ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& 
                 std::lock_guard lk(f->pipe->mu);
                 state = f->pipe->state;
             }
-            if (f->fd >= 0 && state == PipeState::Connected) ioctl(f->fd, FIONREAD, &avail);
+            u32 np_state = static_cast<u32>(state);
+            if (f->fd >= 0 && state == PipeState::Connected) {
+                if (ioctl(f->fd, FIONREAD, &avail) != 0) avail = 0;
+                pollfd pfd{f->fd, POLLIN | POLLRDHUP, 0};
+                if ((::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLRDHUP | POLLERR))) ||
+                    (f->sock && avail == 0 && next_message(f->fd) == -2))
+                    np_state = 4;  // FILE_PIPE_CLOSING_STATE
+            }
             auto* p = gp<u32>(buf);
             p[0] = f->messages;                              // NamedPipeType
             p[1] = 2;                                        // NamedPipeConfiguration: full duplex
@@ -514,7 +521,7 @@ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& 
             p[5] = static_cast<u32>(avail) + static_cast<u32>(f->rest.size());  // ReadDataAvailable
             p[6] = f->pipe ? f->pipe->out_quota : 4096;
             p[7] = 4096;                                     // WriteQuotaAvailable
-            p[8] = static_cast<u32>(state);                  // NamedPipeState
+            p[8] = np_state;                                 // NamedPipeState (1..4)
             p[9] = f->pipe ? 1 : 0;                          // NamedPipeEnd: 0 client, 1 server
             return s = st::SUCCESS, true;
         }

@@ -55,6 +55,7 @@ struct Cell {
     bool manual = false, state = false, abandoned = false;
     std::atomic<u32> in_flight{0};  // references on their way to a process
     u64 holders = 0;                // process slots with a proxy
+    std::atomic<u16> slot_handles[kMaxProcesses] = {};  // open handle count per process slot
     i32 count = 0, max = 0;
     u64 owner = 0;  // the thread that has the mutant
     u32 recursion = 0;
@@ -128,6 +129,8 @@ void mail_self();
 u32 mail_seen();
 void wait_mail(u32 seen, const std::chrono::steady_clock::time_point* deadline);  // no lock held
 u64 my_slot_bit();
+int slot();
+u32 handle_count(Cell* c);
 // Mutants a thread that ended still had.
 void thread_ended(u64 tid);
 

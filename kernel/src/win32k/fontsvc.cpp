@@ -98,7 +98,9 @@ NTSYS(NtGdiGetCharWidthW) {
         u32 ch = chars ? gp<u16>(chars)[i] : first + i;
         i32 w = flags & 8 ? f->glyph_by_id(static_cast<u16>(ch)).advance : f->advance(ch);
         if (flags & 2) gp<i32>(out)[i] = w;
-        else gp<float>(out)[i] = static_cast<float>(w);
+        // Windows GetCharWidthFloatW (and NtGdiGetCharWidthW without GCW_INT) returns widths scaled
+        // by 1/16 (28.4 fixed-point factor applied twice in gdi32full/win32k); apps like mintty multiply by 16.
+        else gp<float>(out)[i] = static_cast<float>(w) / 16.0f;
     }
     return 1;
 }

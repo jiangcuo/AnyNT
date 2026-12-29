@@ -143,7 +143,9 @@ Window* new_root(const char16_t* name, u16 atom, u32 fnid) {
     *gp<u64>(k->cls + kClassNameA) = ansi_name(name);
     Window* w = new_window(k, 0);
     w->server_proc = true;
-    w->style() = WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    // Only the desktop root (FNID_DESKTOP) is visible; message-only root (HWND_MESSAGE, 0x29F)
+    // must NOT have WS_VISIBLE, otherwise user32!IsWindowVisible walks past it to spwndParent=NULL and faults.
+    w->style() = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | (fnid == FNID_DESKTOP ? WS_VISIBLE : 0);
     w->f<u16>(wnd::fnid) = static_cast<u16>(fnid);
     w->f<u8>(wnd::state + 2) |= 4;  // server-side window procedure
     w->f<u32>(wnd::pid) = 0x38;

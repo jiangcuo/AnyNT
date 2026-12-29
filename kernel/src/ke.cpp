@@ -91,6 +91,7 @@ void leave_jobs(Cell* process) {
 }
 
 void drop(Cell* c, u64 bits) {
+    for (u64 b = bits; b; b &= b - 1) c->slot_handles[__builtin_ctzll(b)].store(0, std::memory_order_relaxed);
     c->holders &= ~bits;
     if (c->holders || c->in_flight.load()) return;
     State& s = state();
@@ -181,6 +182,16 @@ void end_members(Job* job, u32 status, i32 but) {
 void lock() { state().lock.lock(); }
 void unlock() { state().lock.unlock(); }
 u64 my_slot_bit() { return g_slot < 0 ? 0 : 1ull << g_slot; }
+int slot() { return g_slot; }
+
+u32 handle_count(Cell* c) {
+    if (!c) return 0;
+    Guard g;
+    u32 total = c->in_flight.load();
+    for (u64 h = c->holders; h; h &= h - 1)
+        total += c->slot_handles[__builtin_ctzll(h)].load(std::memory_order_acquire);
+    return total;
+}
 
 void wake_holders(u64 slots) {
     slots &= ~my_slot_bit();
@@ -226,7 +237,7 @@ void wait_mail(u32 seen, const std::chrono::steady_clock::time_point* deadline) 
 // ---- proxies ------------------------------------------------------------------------------
 
 static void adopt(Cell* c, const std::shared_ptr<Object>& o) {
-    o->cell = c;
+    handles().attach_cell(o.get(), c);
     c->holders |= my_slot_bit();
     proxies()[c] = o;
     if (!c->name.empty()) o->name = str(c->name);
@@ -262,6 +273,12 @@ bool share(const std::shared_ptr<Object>& o) {
             c = new_cell(o->type);
             c->job = shm_new<Job>();
             c->job->cell = c;
+            break;
+        }
+        case ObjType::SymbolicLink: {
+            auto* l = static_cast<SymbolicLink*>(o.get());
+            c = new_cell(o->type);
+            c->nt_path = sstr(l->target);
             break;
         }
         default: return false;
@@ -332,6 +349,7 @@ std::shared_ptr<Object> proxy(Cell* c) {
         }
         case ObjType::Port: o = alpc_port_object(c); break;
         case ObjType::Job: o = std::make_shared<Generic>(ObjType::Job); break;
+        case ObjType::SymbolicLink: o = std::make_shared<SymbolicLink>(str(c->nt_path)); break;
         default: fatal("ke: no proxy for a %s", type_name(c->type));
     }
     adopt(c, o);
@@ -581,11 +599,18 @@ bool encode_object(const std::shared_ptr<Object>& o, SpecHandle& h, std::vector<
     switch (o->type) {
         case ObjType::File: {
             auto* f = static_cast<File*>(o.get());
+            auto attach_file_cell = [&]() {
+                Guard g;
+                if (!o->cell) adopt(new_cell(ObjType::File), o);
+                h.cell = reinterpret_cast<u64>(o->cell);
+                o->cell->in_flight++;
+            };
             h.options = f->options;
             h.dev = static_cast<u8>(f->dev);
             if (f->dev == Device::Console) {
                 h.kind = 1;
                 h.con = f->con;
+                attach_file_cell();
                 return true;
             }
             h.kind = 0;
@@ -597,10 +622,13 @@ bool encode_object(const std::shared_ptr<Object>& o, SpecHandle& h, std::vector<
                 h.host_path = pipe_encode(*f, channel);
                 const bool ok = send_fd(channel >= 0 ? channel : f->fd);
                 if (channel >= 0) ::close(channel);
+                if (ok) attach_file_cell();
                 return ok;
             }
             h.host_path = f->dev == Device::Afd ? afd_encode(*f) : f->dev == Device::ConDrv ? condrv_encode(*f) : f->host_path;
-            return send_fd(f->fd);
+            if (!send_fd(f->fd)) return false;
+            attach_file_cell();
+            return true;
         }
         case ObjType::Token: {
             h.kind = 4;
@@ -661,6 +689,22 @@ std::shared_ptr<Object> decode_object(const SpecHandle& h, std::vector<int>& fds
     switch (h.kind) {
         case 0: {
             int fd = take_fd();
+            if (h.cell) {
+                Guard g;
+                Cell* c = reinterpret_cast<Cell*>(h.cell);
+                if (fd < 0) {
+                    c->in_flight--;
+                    drop(c, 0);
+                    return nullptr;
+                }
+                if (auto it = proxies().find(c); it != proxies().end()) {
+                    if (auto existing = it->second.lock()) {
+                        ::close(fd);
+                        c->in_flight--;
+                        return existing;
+                    }
+                }
+            }
             if (fd < 0) return nullptr;
             auto f = make_fd_file(fd, true, static_cast<Device>(h.dev));
             f->host_path = h.host_path;
@@ -671,12 +715,34 @@ std::shared_ptr<Object> decode_object(const SpecHandle& h, std::vector<int>& fds
             if (f->dev == Device::Afd) afd_decode(*f, h.host_path), f->host_path.clear();
             if (f->dev == Device::ConDrv) f->con = h.con, condrv_decode(*f, h.host_path), f->host_path.clear();
             if (f->dev == Device::Pipe) pipe_decode(*f, h.host_path), f->host_path.clear();
+            if (h.cell) {
+                Guard g;
+                Cell* c = reinterpret_cast<Cell*>(h.cell);
+                adopt(c, f);
+                c->in_flight--;
+            }
             return f;
         }
         case 1: {
+            if (h.cell) {
+                Guard g;
+                Cell* c = reinterpret_cast<Cell*>(h.cell);
+                if (auto it = proxies().find(c); it != proxies().end()) {
+                    if (auto existing = it->second.lock()) {
+                        c->in_flight--;
+                        return existing;
+                    }
+                }
+            }
             auto f = console_file(static_cast<ConKind>(h.con));
             f->access = h.access;
             f->options = h.options;
+            if (h.cell) {
+                Guard g;
+                Cell* c = reinterpret_cast<Cell*>(h.cell);
+                adopt(c, f);
+                c->in_flight--;
+            }
             return f;
         }
         case 2: {

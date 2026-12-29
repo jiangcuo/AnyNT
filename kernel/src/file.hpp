@@ -60,7 +60,7 @@ struct File : Object {
     std::shared_ptr<Object> wait_on;     // a console input handle: the event of its console host
     bool waitable() const override { return wait_on || directory || dev == Device::Afd || dev == Device::Pipe; }
     bool signaled(Thread*) const override { return wait_on ? wait_on->signaled(nullptr) : io_done; }
-    bool shared() const override { return wait_on != nullptr || Object::shared(); }
+    bool shared() const override { return wait_on != nullptr; }
 
     std::mutex mu;
     // The current offset is the host descriptor's, which duplicates share, in other processes too.

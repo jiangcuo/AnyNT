@@ -697,8 +697,10 @@ NTSYS(NtQueryObject) {
             std::memset(gp<void>(buf), 0, 0x38);
             *gp<u32>(buf + 0) = e.attributes;
             *gp<u32>(buf + 4) = obj->type == ObjType::File ? file_rights(e.access) : e.access;
-            *gp<u32>(buf + 8) = 1;  // HandleCount
-            *gp<u32>(buf + 12) = 2;  // PointerCount
+            u32 hc = obj->cell ? ke::handle_count(obj->cell) : handles().count_of(obj.get());
+            if (!hc) hc = 1;
+            *gp<u32>(buf + 8) = hc;       // HandleCount
+            *gp<u32>(buf + 12) = hc + 1;  // PointerCount
             if (ret) *ret = 0x38;
             return st::SUCCESS;
         }

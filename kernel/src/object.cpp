@@ -225,6 +225,9 @@ u64 HandleTable::insert(std::shared_ptr<Object> obj, u32 access, u32 attributes)
         entries_.emplace_back();
     }
     entries_[idx] = HandleEntry{std::move(obj), access, attributes};
+    if (Object* raw = entries_[idx].obj.get(); raw && raw->cell)
+        if (int s = ke::slot(); s >= 0)
+            raw->cell->slot_handles[s].store(static_cast<u16>(count_unlocked(raw)), std::memory_order_release);
     return (static_cast<u64>(idx) + 1) * 4;
 }
 
@@ -240,6 +243,9 @@ bool HandleTable::insert_at(u64 handle, std::shared_ptr<Object> obj, u32 access,
     if (entries_[idx].obj) return false;
     free_.erase(std::remove(free_.begin(), free_.end(), static_cast<u32>(idx)), free_.end());
     entries_[idx] = HandleEntry{std::move(obj), access, attributes};
+    if (Object* raw = entries_[idx].obj.get(); raw && raw->cell)
+        if (int s = ke::slot(); s >= 0)
+            raw->cell->slot_handles[s].store(static_cast<u16>(count_unlocked(raw)), std::memory_order_release);
     return true;
 }
 
@@ -281,9 +287,28 @@ bool HandleTable::entry(u64 handle, HandleEntry& out) {
     return true;
 }
 
+u32 HandleTable::count_unlocked(const Object* obj) const {
+    u32 n = 0;
+    for (const auto& e : entries_)
+        if (e.obj.get() == obj) ++n;
+    return n;
+}
+
 bool HandleTable::holds(const Object* obj) {
     std::lock_guard lk(mu_);
     return std::any_of(entries_.begin(), entries_.end(), [&](auto& e) { return e.obj.get() == obj; });
+}
+
+u32 HandleTable::count_of(const Object* obj) {
+    std::lock_guard lk(mu_);
+    return count_unlocked(obj);
+}
+
+void HandleTable::attach_cell(Object* obj, ke::Cell* c) {
+    std::lock_guard lk(mu_);
+    obj->cell = c;
+    if (int s = ke::slot(); c && s >= 0)
+        c->slot_handles[s].store(static_cast<u16>(count_unlocked(obj)), std::memory_order_release);
 }
 
 NTSTATUS HandleTable::close(u64 handle) {
@@ -297,6 +322,10 @@ NTSTATUS HandleTable::close(u64 handle) {
         dropped = std::move(entries_[idx].obj);
         entries_[idx] = {};
         free_.push_back(static_cast<u32>(idx));
+        if (dropped && dropped->cell)
+            if (int s = ke::slot(); s >= 0)
+                dropped->cell->slot_handles[s].store(static_cast<u16>(count_unlocked(dropped.get())),
+                                                     std::memory_order_release);
     }
     return st::SUCCESS;
 }

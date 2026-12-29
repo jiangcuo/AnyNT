@@ -133,8 +133,11 @@ public:
     bool entry(u64 handle, HandleEntry& out);
     NTSTATUS close(u64 handle);
     bool holds(const Object* obj);
+    u32 count_of(const Object* obj);
+    void attach_cell(Object* obj, ke::Cell* c);
 
 private:
+    u32 count_unlocked(const Object* obj) const;
     std::mutex mu_;
     std::vector<HandleEntry> entries_;  // index = handle / 4 - 1
     std::vector<u32> free_;

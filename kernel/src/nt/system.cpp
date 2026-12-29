@@ -732,6 +732,10 @@ void ensure_namespace() {
         for (const std::u16string& name : {v.drive(), v.name()})
             for (const char16_t* d : {u"\\??\\", u"\\GLOBAL??\\"})
                 Namespace::get().insert(d + name, std::make_shared<SymbolicLink>(v.device()), ex);
+    for (const char16_t* d : {u"\\??\\", u"\\GLOBAL??\\"})
+        Namespace::get().insert(std::u16string(d) + u"NUL", std::make_shared<SymbolicLink>(u"\\Device\\Null"), ex);
+    static auto null_dev = std::make_shared<Generic>(ObjType::File);
+    Namespace::get().insert(u"\\Device\\Null", null_dev, ex);
     // The loader reads the directory of known DLLs from here; their sections are optional.
     // The memory manager's conditions: memory is never low and never plentiful to the limit.
     static std::vector<std::shared_ptr<Object>> conditions;
@@ -834,10 +838,15 @@ NTSYS(NtOpenSymbolicLinkObject) {
     std::u16string path;
     NTSTATUS s = object_path(c.arg(2), path);
     if (!nt_success(s)) return s;
+    PN_TRACE("    symlink %s", narrow(path).c_str());
     auto o = Namespace::get().lookup(path);
+    if (!o) {
+        ke::Guard g;
+        if (ke::Cell* cell = ke::find_name(path)) o = ke::proxy(cell);
+    }
     if (!o) return st::OBJECT_NAME_NOT_FOUND;
     if (o->type != ObjType::SymbolicLink) return st::OBJECT_TYPE_MISMATCH;
-    put_word(c.arg(0), handles().insert(o, c.arg32(1)));
+    put_word(c.arg(0), handles().insert(o, c.arg32(1), handle_attributes(c.arg(2))));
     return st::SUCCESS;
 }
 
@@ -856,13 +865,31 @@ NTSYS(NtQuerySymbolicLinkObject) {
 }
 
 NTSYS(NtCreateSymbolicLinkObject) {
+    ensure_namespace();
     std::u16string path;
     NTSTATUS s = object_path(c.arg(2), path);
     if (!nt_success(s)) return s;
+    const u32 obj_attrs = c.arg(2) ? gp<ObjectAttributes>(c.arg(2))->Attributes : 0;
     auto l = std::make_shared<SymbolicLink>(read_ustr(c.arg(3)));
-    std::shared_ptr<Object> ex;
-    if (!path.empty() && !Namespace::get().insert(path, l, ex)) return st::OBJECT_NAME_COLLISION;
-    put_word(c.arg(0), handles().insert(l, c.arg32(1)));
+    if (!path.empty()) {
+        ke::Guard g;
+        std::shared_ptr<Object> existing = Namespace::get().lookup(path);
+        if (!existing) {
+            if (ke::Cell* cell = ke::find_name(path)) existing = ke::proxy(cell);
+        }
+        if (existing) {
+            if (!(obj_attrs & OBJ_OPENIF)) return st::OBJECT_NAME_COLLISION;
+            if (existing->type != ObjType::SymbolicLink) return st::OBJECT_TYPE_MISMATCH;
+            put_word(c.arg(0), handles().insert(existing, c.arg32(1), handle_attributes(c.arg(2))));
+            return st::OBJECT_NAME_EXISTS;
+        }
+        if (ke::share(l)) ke::set_name(l->cell, path);
+        else {
+            std::shared_ptr<Object> ex;
+            if (!Namespace::get().insert(path, l, ex)) return st::OBJECT_NAME_COLLISION;
+        }
+    }
+    put_word(c.arg(0), handles().insert(l, c.arg32(1), handle_attributes(c.arg(2))));
     return st::SUCCESS;
 }
 
