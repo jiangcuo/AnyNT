@@ -88,7 +88,7 @@ Stats stats_of(RegNode& n) {
     bool pure_hive = !n.loaded && n.hive && !n.deleted_hive_kids;
     if (pure_hive)
         for (auto& k : n.kids)
-            if (!k->hive || k->deleted) { pure_hive = false; break; }
+            if (k->hive != n.hive || k->deleted) { pure_hive = false; break; }
     if (pure_hive && reg_hive_subkey_stats(n, s.subkeys, s.max_name, s.max_class)) {
         // Read directly from hive nk header without materializing sibling RegNodes.
     } else {
