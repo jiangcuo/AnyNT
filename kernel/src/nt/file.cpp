@@ -1071,12 +1071,14 @@ static void write_dir_entry(u32 cls, u64 at, const struct stat& sb, const std::s
     std::memcpy(gp<void>(at + name_off), wname.data(), nb);
 }
 
+extern std::vector<std::string> pipe_list_names(const std::u16string& mask);
+
 static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32 cls, bool single,
                                 u64 mask_ptr, bool restart) {
     NTSTATUS s;
     auto f = file_of(h, s);
     if (!f) return s;
-    if (!f->directory) return st::INVALID_PARAMETER;
+    if (!f->directory && !f->pipe_dir) return st::INVALID_PARAMETER;
     if (!dir_entry_size(cls, 0)) {
         PN_INFO("[file] directory class %u not supported", cls);
         return st::INVALID_INFO_CLASS;
@@ -1085,19 +1087,23 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32 
     bool first = !f->listed;
     if (!f->listed || restart) {
         f->entries.clear();
-        DIR* d = opendir(f->host_path.c_str());
-        if (!d) return errno_status(errno);
-        while (dirent* e = readdir(d)) f->entries.emplace_back(e->d_name);
-        closedir(d);
-        std::sort(f->entries.begin(), f->entries.end(), [](const std::string& a, const std::string& b) {
-            auto rank = [](const std::string& n) { return n == "." ? 0 : n == ".." ? 1 : 2; };  // programs count on these coming first
-            if (rank(a) != rank(b)) return rank(a) < rank(b);
-            return upcase(widen(a)) < upcase(widen(b));
-        });
+        f->mask = mask_ptr ? read_ustr(mask_ptr) : u"";
+        if (f->pipe_dir) {
+            f->entries = pipe_list_names(f->mask);
+        } else {
+            DIR* d = opendir(f->host_path.c_str());
+            if (!d) return errno_status(errno);
+            while (dirent* e = readdir(d)) f->entries.emplace_back(e->d_name);
+            closedir(d);
+            std::sort(f->entries.begin(), f->entries.end(), [](const std::string& a, const std::string& b) {
+                auto rank = [](const std::string& n) { return n == "." ? 0 : n == ".." ? 1 : 2; };  // programs count on these coming first
+                if (rank(a) != rank(b)) return rank(a) < rank(b);
+                return upcase(widen(a)) < upcase(widen(b));
+            });
+        }
         f->listed = true;
         f->next_entry = 0;
-        f->mask = mask_ptr ? read_ustr(mask_ptr) : u"";
-        PN_TRACE("    list %s for '%s'", f->host_path.c_str(), narrow(f->mask).c_str());
+        PN_TRACE("    list %s for '%s'", f->pipe_dir ? "\\Device\\NamedPipe\\" : f->host_path.c_str(), narrow(f->mask).c_str());
     }
     u64 at = buf, prev = 0;
     u32 used = 0;
@@ -1119,10 +1125,16 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32 
             break;
         }
         struct stat sb {};
-        const std::string entry = f->host_path + "/" + name;
-        if (lstat(entry.c_str(), &sb) == 0 && S_ISLNK(sb.st_mode)) {
-            if (tag_of(sb, entry)) sb.st_size = 0;
-            else stat(entry.c_str(), &sb);
+        std::string entry;
+        if (f->pipe_dir) {
+            sb.st_mode = S_IFREG | 0666;
+            sb.st_size = 1;
+        } else {
+            entry = f->host_path + "/" + name;
+            if (lstat(entry.c_str(), &sb) == 0 && S_ISLNK(sb.st_mode)) {
+                if (tag_of(sb, entry)) sb.st_size = 0;
+                else stat(entry.c_str(), &sb);
+            }
         }
         write_dir_entry(cls, at, sb, entry, w);
         if (prev) *gp<u32>(prev) = static_cast<u32>(at - prev);

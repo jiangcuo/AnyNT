@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -54,13 +55,60 @@ struct PipeInstance {
     u32 max_instances = 0;
     u32 in_quota = 0, out_quota = 0;
     std::vector<int> peers;  // channels to the other processes that have it, while it listens
+    int table_slot = -1;     // row in shared PipeTable
 
-    ~PipeInstance() {
-        for (int p : peers) ::close(p);
-        if (client_fd >= 0) ::close(client_fd);
-        if (marker >= 0) ::close(marker);
-    }
+    ~PipeInstance();
 };
+
+namespace {
+
+constexpr u32 kPipeSlots = 512;
+struct PipeSlot {
+    i32 owner;
+    char name[256];
+};
+struct PipeTable {
+    win32k::ShmLock lock;
+    PipeSlot row[kPipeSlots];
+};
+PipeTable& pipe_table() { return win32k::shared_state<PipeTable>(win32k::SLOT_PIPES); }
+bool pipe_owner_lives(i32 host_pid) { return host_pid > 0 && (kill(host_pid, 0) == 0 || errno == EPERM); }
+
+int register_pipe_name(const std::u16string& name) {
+    std::string utf8 = narrow(name);
+    if (utf8.empty() || utf8.size() >= sizeof(PipeSlot::name)) return -1;
+    PipeTable& t = pipe_table();
+    std::lock_guard lk(t.lock);
+    static u32 next = 0;
+    for (u32 i = 0; i < kPipeSlots; ++i, ++next) {
+        PipeSlot& s = t.row[next % kPipeSlots];
+        if (!s.owner || !pipe_owner_lives(s.owner)) {
+            s.owner = getpid();
+            std::memcpy(s.name, utf8.data(), utf8.size() + 1);
+            return static_cast<int>(next % kPipeSlots);
+        }
+    }
+    return -1;
+}
+
+void unregister_pipe_name(int slot) {
+    if (slot < 0 || slot >= static_cast<int>(kPipeSlots)) return;
+    PipeTable& t = pipe_table();
+    std::lock_guard lk(t.lock);
+    if (t.row[slot].owner == getpid()) {
+        t.row[slot].owner = 0;
+        t.row[slot].name[0] = '\0';
+    }
+}
+
+}  // namespace
+
+PipeInstance::~PipeInstance() {
+    unregister_pipe_name(table_slot);
+    for (int p : peers) ::close(p);
+    if (client_fd >= 0) ::close(client_fd);
+    if (marker >= 0) ::close(marker);
+}
 
 namespace {
 
@@ -397,6 +445,7 @@ NTSYS(NtCreateNamedPipeFile) {
             inst->state = PipeState::Disconnected;
         }
         if (fd < 0) return st::INSUFFICIENT_RESOURCES;
+        inst->table_slot = register_pipe_name(name);
     }
     auto f = pipe_file(fd, name, c.arg32(6), messages);
     f->read_messages = c.arg32(8) & 1;
@@ -695,6 +744,43 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
         }
     }
     return st::INVALID_DEVICE_REQUEST;
+}
+
+std::vector<std::string> pipe_list_names(const std::u16string& mask) {
+    std::vector<std::string> out;
+    auto has_name = [&](const std::string& n) {
+        std::u16string un = upcase(widen(n));
+        for (const auto& e : out)
+            if (upcase(widen(e)) == un) return true;
+        return false;
+    };
+    auto is_live = [&](const std::u16string& wname) {
+        std::string base = address_base(wname);
+        for (u32 i = 0; i < 4; ++i)
+            if (address_taken(base + std::to_string(i))) return true;
+        return false;
+    };
+    {
+        PipeTable& t = pipe_table();
+        std::lock_guard lk(t.lock);
+        for (u32 i = 0; i < kPipeSlots; ++i) {
+            PipeSlot& s = t.row[i];
+            if (!s.owner) continue;
+            if (!pipe_owner_lives(s.owner)) {
+                s.owner = 0;
+                s.name[0] = '\0';
+                continue;
+            }
+            std::string n(s.name);
+            if (!n.empty() && !has_name(n) && is_live(widen(n))) out.push_back(std::move(n));
+        }
+    }
+    // Also probe exact non-wildcard mask directly in case a pipe exceeded PipeTable capacity.
+    if (!mask.empty() && mask.find_first_of(u"*?<>\"") == std::u16string::npos) {
+        std::string n = narrow(mask);
+        if (!has_name(n) && is_live(mask)) out.push_back(std::move(n));
+    }
+    return out;
 }
 
 }  // namespace pn
