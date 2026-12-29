@@ -721,7 +721,7 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
             auto t = make_token(0);
             t->impersonation = true;
             t->level = 2;
-            c.th->token = t;
+            if (c.th) set_thread_token(*c.th, std::move(t));
             return st::SUCCESS;
         }
         case FSCTL_PIPE_GET_PIPE_ATTRIBUTE:          // "ServerProcessId", "ServerSessionId"

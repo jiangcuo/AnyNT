@@ -1431,7 +1431,7 @@ static NTSTATUS impersonate(Call& c) {
     auto t = make_token(token);
     t->impersonation = true;
     t->level = 2;
-    c.th->token = t;
+    if (c.th) set_thread_token(*c.th, std::move(t));
     return st::SUCCESS;
 }
 

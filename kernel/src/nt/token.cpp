@@ -202,6 +202,15 @@ std::shared_ptr<Token> effective_token() {
     return process_token();
 }
 
+void set_thread_token(Thread& th, std::shared_ptr<Object> tok) {
+    const u32 active = tok ? 1u : 0u;
+    th.token = std::move(tok);
+    if (!th.remote && th.teb && AddressSpace::get().writable(th.teb + 0x179C, 4))
+        *gp<u32>(th.teb + 0x179C) = active;  // TEB->IsImpersonating
+    if (g_wow && !th.remote && th.teb && AddressSpace::get().writable(th.teb + kWowTeb + 0xF9C, 4))
+        *gp<u32>(th.teb + kWowTeb + 0xF9C) = active;
+}
+
 u32 write_sid(u64 at, u8 auth, std::initializer_list<u32> subs) {
     gp<u8>(at)[0] = 1;
     gp<u8>(at)[1] = static_cast<u8>(subs.size());

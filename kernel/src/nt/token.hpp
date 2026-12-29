@@ -35,7 +35,9 @@ u64 system_token_state(u32 session = 0);
 u64 user_token_state();  // what the user's programs start with
 std::shared_ptr<Token> process_token();  // the one this process runs with
 void set_process_token(u64 state);
+struct Thread;
 std::shared_ptr<Token> effective_token();  // the thread's, else the process's
+void set_thread_token(Thread& th, std::shared_ptr<Object> tok);
 
 // What a security descriptor allows a token. generic: what the generic rights to read, write, execute and
 // everything mean for the type of the object.
