@@ -86,12 +86,22 @@ void x64_merge_context(const Context& from, Context& to) {
 
 // ---- Stack frame builders -------------------------------------------------------------------
 
+static void write_machine_frame(u64 at, u64 rip, u16 cs, u64 rflags, u64 rsp, u16 ss) {
+    u64* mf = gp<u64>(at);
+    mf[0] = rip;
+    mf[1] = cs;
+    mf[2] = rflags;
+    mf[3] = rsp;
+    mf[4] = ss;
+}
+
 bool x64_write_exception_frame(const Context& ctx, const ExceptionRecord& rec, u64& out_sp) {
     const u64 sp = align_down(ctx.Rsp - x64abi::kExcFrameSize, 16);
     if (!AddressSpace::get().writable(sp, x64abi::kExcFrameSize)) return false;
     std::memset(gp<void>(sp), 0, x64abi::kExcFrameSize);
     std::memcpy(gp<void>(sp), &ctx, sizeof(ctx));
     std::memcpy(gp<void>(sp + x64abi::kExcRecordOffset), &rec, sizeof(rec));
+    write_machine_frame(sp + x64abi::kExcMachineFrameOffset, ctx.Rip, ctx.SegCs, ctx.EFlags, ctx.Rsp, ctx.SegSs);
     out_sp = sp;
     return true;
 }
@@ -121,11 +131,13 @@ bool x64_prepare_apc_frame(Context& ctx, u32 status_for_rax, u64& out_sp) {
     std::memcpy(gp<void>(sp), &ctx, sizeof(ctx));
     *gp<u32>(sp + x64abi::kApcContinueArgOffset + 0) = 1;  // KCONTINUE_RESUME
     *gp<u32>(sp + x64abi::kApcContinueArgOffset + 4) = 1;  // KCONTINUE_FLAG_TEST_ALERT
+    write_machine_frame(sp + x64abi::kApcMachineFrameOffset, ctx.Rip, ctx.SegCs, ctx.EFlags, ctx.Rsp, ctx.SegSs);
     out_sp = sp;
     return true;
 }
 
-NTSTATUS x64_write_callback_frame(u64 cur_rsp, u32 api, const void* in, u32 len, u64& out_sp) {
+NTSTATUS x64_write_callback_frame(u64 cur_rip, u16 cur_cs, u64 cur_rflags, u64 cur_rsp, u16 cur_ss,
+                                  u32 api, const void* in, u32 len, u64& out_sp) {
     const u64 need = 0x100 + align_up(len, 16);
     const u64 sp = align_down(cur_rsp - need, 16);
     if (!AddressSpace::get().writable(sp, need)) return st::STACK_OVERFLOW;
@@ -135,6 +147,9 @@ NTSTATUS x64_write_callback_frame(u64 cur_rsp, u32 api, const void* in, u32 len,
     *gp<u64>(sp + x64abi::kCbInputBufferOffset) = len ? buf : 0;
     *gp<u32>(sp + x64abi::kCbInputLengthOffset) = len;
     *gp<u32>(sp + x64abi::kCbApiNumberOffset) = api;
+    write_machine_frame(sp + x64abi::kCbMachineFrameOffset, cur_rip,
+                        cur_cs ? cur_cs : x64abi::kSegCs, cur_rflags, cur_rsp,
+                        cur_ss ? cur_ss : x64abi::kSegSs);
     out_sp = sp;
     return st::SUCCESS;
 }

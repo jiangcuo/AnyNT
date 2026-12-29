@@ -259,7 +259,9 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     box64_cpu_get_regs(emu, &saved);
 
     u64 sp = 0;
-    NTSTATUS s = x64_write_callback_frame(saved.gpr[BOX64_REG_RSP], api, in, len, sp);
+    NTSTATUS s = x64_write_callback_frame(saved.rip, saved.seg_cs, saved.rflags,
+                                          saved.gpr[BOX64_REG_RSP], saved.seg_ss,
+                                          api, in, len, sp);
     if (!nt_success(s)) return s;
 
     Thread::Callout co;
@@ -382,6 +384,8 @@ static int on_box64_fault(void* emu, int sig, void* siginfo_v, void* ucontext,
             const StackGrowth grown = grow_stack(fault_addr);
             if (grown == StackGrowth::Done || grown == StackGrowth::Overflow)
                 return BOX64_FAULT_RETRY;
+            if (AddressSpace::get().commit_extended_view(fault_addr))
+                return BOX64_FAULT_RETRY;
         }
         logf("[crash] host %s at addr=%llx on thread %d",
              strsignal(sig), (unsigned long long)fault_addr, static_cast<int>(gettid()));
@@ -423,6 +427,8 @@ static int on_box64_fault(void* emu, int sig, void* siginfo_v, void* ucontext,
 
     const StackGrowth grown = (sig == SIGSEGV) ? grow_stack(fault_addr) : StackGrowth::None;
     if (grown == StackGrowth::Done) return BOX64_FAULT_RETRY;
+    if (sig == SIGSEGV && grown == StackGrowth::None && AddressSpace::get().commit_extended_view(fault_addr))
+        return BOX64_FAULT_RETRY;
 
     // Multi-threaded Box64 PROT_DYNAREC write-fault race for .NET/PowerShell.
     if (sig == SIGSEGV && grown == StackGrowth::None &&
