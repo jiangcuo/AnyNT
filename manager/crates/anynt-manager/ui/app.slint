@@ -1,15 +1,19 @@
 /// Everything the pages show and everything they can ask for. The Rust side fills the properties and answers the
 /// callbacks; the pages never talk to it in another way.
 
-export enum Page { overview, apps, snapshots, sharing, display, advanced, logs }
+export enum Page { instances, overview, apps, snapshots, sharing, display, advanced, logs }
 
 export enum Question { none, stop, restart, delete-instance, restore-snapshot, delete-snapshot, end-process }
 
 export struct InstanceItem {
     id: string,
     name: string,
+    os-label: string,
     running: bool,
+    window-open: bool,
     status: string,
+    has-preview: bool,
+    preview: image,
 }
 
 export struct InstanceDetail {
@@ -60,7 +64,7 @@ export struct EditionItem {
 
 export global App {
     // ---- Window ----
-    in-out property <Page> page: Page.overview;
+    in-out property <Page> page: Page.instances;
     in-out property <int> theme-mode: 0;
     in property <bool> is-loongarch: false;
     callback theme-changed();
@@ -71,6 +75,8 @@ export global App {
 
     // ---- Instances ----
     in property <[InstanceItem]> instances;
+    /// How many there are and what they use together.
+    in property <string> summary;
     in property <[string]> instance-names;
     in property <int> selected-index: -1;
     in property <InstanceDetail> sel;

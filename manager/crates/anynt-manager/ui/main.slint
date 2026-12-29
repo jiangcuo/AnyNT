@@ -1,8 +1,9 @@
 import { ScrollView } from "std-widgets.slint";
 import { Icons, Theme } from "theme.slint";
 import { App, Page, Question } from "app.slint";
-import { Button, Glyph, InfoStrip, Label, NavItem, Pressable, SoftLabel, StatusDot, Toast } from "controls.slint";
+import { Button, InfoStrip, Label, NavItem, SoftLabel, StatusDot, Toast } from "controls.slint";
 import { NewInstanceChoices, QuestionDialog, WizardDialog } from "dialogs.slint";
+import { InstancesPage } from "pages/instances.slint";
 import { OverviewPage } from "pages/overview.slint";
 import { AppsPage } from "pages/apps.slint";
 import { SnapshotsPage } from "pages/snapshots.slint";
@@ -13,98 +14,25 @@ import { LogsPage } from "pages/logs.slint";
 
 export { App, Theme }
 
-component InstanceRow inherits Rectangle {
-    in property <string> name;
-    in property <string> status;
-    in property <bool> running;
-    in property <bool> selected;
-    callback clicked();
-    height: 48px;
-    border-radius: 5px;
-    background: press.has-hover ? Theme.nav-hover : selected ? Theme.nav-selected : transparent;
-    press := Pressable { label: root.name; radius: 5px; clicked => { root.clicked(); } }
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        spacing: 12px;
-        VerticalLayout { alignment: center; StatusDot { on: root.running; } }
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 1;
-            Label { text: root.name; font-weight: root.selected ? 600 : 400; overflow: elide; }
-            SoftLabel { text: root.status; overflow: elide; }
-        }
-    }
-}
-
-/// Shows which instance the pages are about; a click lists the others and offers a new one.
-component InstanceSwitcher inherits Rectangle {
+/// Which instance the menu below is about.
+component InstanceHeader inherits HorizontalLayout {
     height: 56px;
-    border-radius: 7px;
-    background: press.has-hover ? Theme.nav-hover : transparent;
-
-    press := Pressable {
-        label: "切换实例";
-        clicked => { list.show(); }
+    padding-left: 10px;
+    padding-right: 10px;
+    spacing: 11px;
+    VerticalLayout {
+        alignment: center;
+        Image { source: Icons.logo; width: 32px; height: 32px; accessible-role: none; }
     }
-
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 11px;
-        VerticalLayout {
-            alignment: center;
-            Image { source: Icons.logo; width: 32px; height: 32px; accessible-role: none; }
-        }
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 1;
-            spacing: 1px;
-            Label { text: App.sel.name; font-weight: 600; overflow: elide; }
-            HorizontalLayout {
-                spacing: 6px;
-                VerticalLayout { alignment: center; StatusDot { on: App.sel.running; } }
-                SoftLabel { horizontal-stretch: 1; text: App.sel.running ? "运行中" : "已停止"; overflow: elide; }
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            Glyph { size: 16px; source: Icons.chevron-down; colorize: Theme.text-soft; }
-        }
-    }
-
-    list := PopupWindow {
-        x: 0;
-        y: root.height + 4px;
-        width: 270px;
-        height: min(App.instances.length * 50px, 300px) + 59px;
-        Rectangle {
-            background: Theme.popup;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.card-border;
-            VerticalLayout {
-                padding: 5px;
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        alignment: start;
-                        spacing: 2px;
-                        for instance[i] in App.instances: InstanceRow {
-                            name: instance.name;
-                            status: instance.status;
-                            running: instance.running;
-                            selected: i == App.selected-index;
-                            clicked => { App.select-instance(i); }
-                        }
-                    }
-                }
-                Rectangle {
-                    height: 9px;
-                    Rectangle { height: 1px; background: Theme.card-border; }
-                }
-                NavItem { icon: Icons.plus; text: "新建实例"; clicked => { App.wizard-start(0); } }
-            }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        spacing: 1px;
+        Label { text: App.sel.name; font-weight: 600; overflow: elide; }
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout { alignment: center; StatusDot { on: App.sel.running; } }
+            SoftLabel { horizontal-stretch: 1; text: App.sel.running ? "运行中" : "已停止"; overflow: elide; }
         }
     }
 }
@@ -150,14 +78,18 @@ export component MainWindow inherits Window {
         }
     }
 
-    if !root.empty: HorizontalLayout {
-        // ---- Navigation ----
+    // ---- The first page: every instance, over the whole window ----
+    if !root.empty && App.page == Page.instances: PageScroller {
+        VerticalLayout { padding: Theme.gutter; padding-top: 22px; InstancesPage {} }
+    }
+
+    // ---- One instance: its menu and its pages ----
+    if !root.empty && App.page != Page.instances: HorizontalLayout {
         VerticalLayout {
             width: 224px;
             padding: 10px;
             spacing: 3px;
-            alignment: start;
-            InstanceSwitcher {}
+            InstanceHeader {}
             Rectangle { height: 6px; }
             NavItem { icon: Icons.home; text: "概览"; selected: App.page == Page.overview; clicked => { App.page = Page.overview; } }
             NavItem { icon: Icons.apps; text: "应用"; selected: App.page == Page.apps; clicked => { App.page = Page.apps; } }
@@ -166,6 +98,12 @@ export component MainWindow inherits Window {
             NavItem { icon: Icons.sliders; text: "显示与声音"; selected: App.page == Page.display; clicked => { App.page = Page.display; } }
             NavItem { icon: Icons.wrench; text: "高级"; selected: App.page == Page.advanced; clicked => { App.page = Page.advanced; } }
             NavItem { icon: Icons.log; text: "日志"; selected: App.page == Page.logs; clicked => { App.page = Page.logs; } }
+            Rectangle { vertical-stretch: 1; }
+            Rectangle {
+                height: 9px;
+                Rectangle { y: 0; height: 1px; x: 8px; width: parent.width - 16px; background: Theme.card-border; }
+            }
+            NavItem { icon: Icons.back; text: "返回实例列表"; clicked => { App.page = Page.instances; } }
         }
 
         // ---- Page ----

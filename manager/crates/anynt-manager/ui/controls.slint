@@ -79,9 +79,12 @@ export component Pressable inherits Rectangle {
     }
 }
 
-/// A push button. `primary` for the one main action of a place, `danger` for what cannot be undone.
+/// A push button. `primary` for the one main action of a place, `danger` for what cannot be undone. With `icon-only`
+/// it shows its picture, and the text is what a screen reader says.
 export component Button inherits Rectangle {
     in property <string> text;
+    in property <image> icon;
+    in property <bool> icon-only;
     in property <bool> primary;
     in property <bool> danger;
     in property <bool> enabled: true;
@@ -91,7 +94,7 @@ export component Button inherits Rectangle {
     property <brush> base: danger ? Theme.danger-fill : primary ? Theme.accent : Theme.button;
 
     height: 32px;
-    min-width: max(64px, label.preferred-width + 26px);
+    min-width: icon-only ? 36px : max(64px, label.preferred-width + 26px);
     horizontal-stretch: 0;
     vertical-stretch: 0;
     border-radius: 5px;
@@ -107,8 +110,13 @@ export component Button inherits Rectangle {
         border-radius: root.border-radius;
         background: press.pressed ? #00000033 : #ffffff26;
     }
+    if root.icon-only: Glyph {
+        size: 18px;
+        source: root.icon;
+        colorize: root.enabled ? Theme.text : Theme.text-off;
+    }
     label := Text {
-        text: root.text;
+        text: root.icon-only ? "" : root.text;
         font-size: Theme.body;
         color: !root.enabled ? Theme.text-off : root.danger ? #ffffff : root.primary ? Theme.on-accent : Theme.text;
         horizontal-alignment: center;

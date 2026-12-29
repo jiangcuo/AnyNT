@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anynt_core::config::{InstanceConfig, SnapshotKind};
 use anynt_core::storage::{self, format_bytes};
 use anynt_core::{runtime, setup, Manager, Result};
-use slint::{ComponentHandle, LogicalSize, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 
 mod choices;
 mod preview;
@@ -76,7 +76,7 @@ impl Ctx {
             move |ui, st, (id, result)| {
                 ui.global::<App>().set_switching(false);
                 // The next picture should not wait for the usual pause.
-                st.capture.last = None;
+                st.capture.last.remove(&id);
                 match result {
                     Ok(()) => {
                         st.restart_needed.remove(&id);
@@ -146,35 +146,35 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Takes a new picture of the desktop now and then while the first page shows it. With a desktop window open the
-/// last picture stays: a second viewer could change the size of what the user is looking at.
+/// Takes a new picture of a desktop now and then, one at a time: of every running instance while the list shows them,
+/// else of the selected one. With a desktop window open the last picture stays: a second viewer could change the size
+/// of what the user is looking at.
 fn capture_preview(ctx: &Ctx) {
     let job = ctx.with(|ui, st| {
         let app = ui.global::<App>();
-        let sel = app.get_sel();
-        if st.capture.busy
-            || !sel.running
-            || sel.window_open
-            || app.get_switching()
-            || app.get_page() != Page::Overview
-            || ui.window().is_minimized()
-        {
+        let page = app.get_page();
+        if st.capture.busy || app.get_switching() || ui.window().is_minimized() {
             return None;
         }
-        if let Some((id, at)) = &st.capture.last {
-            if *id == sel.id.as_str() && at.elapsed() < CAPTURE_EVERY {
-                return None;
-            }
-        }
-        let cfg = st.selected()?.clone();
+        let selected = app.get_sel().id;
+        let id = app
+            .get_instances()
+            .iter()
+            .filter(|i| i.running && !i.window_open)
+            .filter(|i| page == Page::Instances || (page == Page::Overview && i.id == selected))
+            .map(|i| i.id.to_string())
+            .filter(|id| st.capture.last.get(id).is_none_or(|at| at.elapsed() >= CAPTURE_EVERY))
+            // Who waits longest is next; without a picture yet comes first.
+            .min_by_key(|id| st.capture.last.get(id).copied())?;
+        let cfg = st.instances.iter().find(|c| c.id == id)?.clone();
         st.capture.busy = true;
-        st.capture.last = Some((cfg.id.clone(), Instant::now()));
+        st.capture.last.insert(id, Instant::now());
         Some((st.mgr.clone(), cfg))
     });
     if let Some(Some((mgr, cfg))) = job {
         ctx.run(
             move || runtime::capture_preview_if_detached(&cfg, &mgr.paths, &mgr.bins),
-            // Without a picture the page keeps the one it has.
+            // Without a picture the pages keep the one they have.
             |_, st, _| st.capture.busy = false,
         );
     }
@@ -253,7 +253,7 @@ fn connect_instances(ui: &MainWindow, ctx: &Ctx) {
                     Ok(()) => {
                         if st.selected.as_ref() == Some(&cfg.id) {
                             st.selected = None;
-                            ui.global::<App>().set_page(Page::Overview);
+                            ui.global::<App>().set_page(Page::Instances);
                         }
                         done(ui, format!("「{}」已删除。", cfg.name));
                     }

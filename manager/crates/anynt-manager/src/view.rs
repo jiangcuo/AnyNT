@@ -1,15 +1,16 @@
 //! From what is on the disk and in `/proc` to what the window shows.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{Duration, Instant, SystemTime};
 
-use anynt_core::config::{InstanceConfig, SnapshotKind, StorageKind};
+use anynt_core::config::{InstanceConfig, ManagerPaths, SnapshotKind, StorageKind};
 use anynt_core::runtime::{self, RuntimeStatus};
 use anynt_core::setup::ImageEdition;
 use anynt_core::storage::{self, format_bytes};
 use anynt_core::{apps, Manager};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::{choices, preview, App, InstanceDetail, InstanceItem, MainWindow, Page, ProcessItem, ProgramItem, SnapshotItem};
 
@@ -24,16 +25,14 @@ pub struct State {
     pub restart_needed: HashSet<String>,
     /// The instance whose settings are in the fields now.
     shown: Option<String>,
-    /// The picture on the screen: whose it is and when it was written.
-    preview: Option<(String, SystemTime)>,
     pub capture: Capture,
 }
 
-/// When the picture of the desktop was last asked for.
+/// The pictures of the desktops: whether one is being taken, and when each instance had its turn.
 #[derive(Default)]
 pub struct Capture {
     pub busy: bool,
-    pub last: Option<(String, Instant)>,
+    pub last: HashMap<String, Instant>,
 }
 
 impl State {
@@ -45,7 +44,6 @@ impl State {
             editions: Vec::new(),
             restart_needed: HashSet::new(),
             shown: None,
-            preview: None,
             capture: Capture::default(),
         }
     }
@@ -60,6 +58,8 @@ impl State {
 
 thread_local! {
     static TOAST_TIMER: Timer = Timer::default();
+    /// Each instance's picture and when its file was written. Images belong to the window's thread.
+    static PREVIEWS: RefCell<HashMap<String, (SystemTime, Image)>> = RefCell::default();
 }
 
 fn toast(ui: &MainWindow, text: String, kind: i32) {
@@ -138,6 +138,23 @@ fn memory_text(rt: &RuntimeStatus) -> String {
     }
 }
 
+fn status_text(rt: &RuntimeStatus) -> String {
+    match (rt.running, rt.viewer_attached) {
+        (false, _) => "已停止".to_string(),
+        (true, false) => format!("运行中{}", memory_text(rt)),
+        (true, true) => format!("桌面已打开{}", memory_text(rt)),
+    }
+}
+
+/// The line above the list of instances.
+fn summary(count: usize, running: usize, memory: u64) -> String {
+    match running {
+        0 => format!("共 {count} 个，都已停止"),
+        _ if memory == 0 => format!("共 {count} 个，{running} 个正在运行"),
+        _ => format!("共 {count} 个，{running} 个正在运行，占用 {} 内存", format_bytes(memory)),
+    }
+}
+
 // ---- The whole window ----
 
 pub fn refresh(ui: &MainWindow, st: &mut State) {
@@ -151,21 +168,31 @@ pub fn refresh(ui: &MainWindow, st: &mut State) {
 
     let mut selected = None;
     let mut rows = Vec::with_capacity(st.instances.len());
+    let (mut running, mut memory) = (0, 0);
     for (i, cfg) in st.instances.iter().enumerate() {
         let rt = st.mgr.runtime_status(cfg);
+        let preview = preview_of(&st.mgr.paths, &cfg.id);
         rows.push(InstanceItem {
             id: cfg.id.clone().into(),
             name: cfg.name.clone().into(),
+            os_label: cfg.os_label.clone().into(),
             running: rt.running,
-            status: if rt.running { format!("运行中{}", memory_text(&rt)) } else { "已停止".into() }.into(),
+            window_open: rt.viewer_attached,
+            status: status_text(&rt).into(),
+            has_preview: preview.is_some(),
+            preview: preview.unwrap_or_default(),
         });
-        if !rt.running {
+        if rt.running {
+            running += 1;
+            memory += rt.total_rss_bytes;
+        } else {
             st.restart_needed.remove(&cfg.id);
         }
         if st.selected.as_ref() == Some(&cfg.id) {
             selected = Some((i, cfg.clone(), rt));
         }
     }
+    app.set_summary(summary(st.instances.len(), running, memory).into());
     let names = texts(st.instances.iter().map(|c| c.name.clone()));
     if let Some(model) = updated(app.get_instance_names(), names) {
         app.set_instance_names(model);
@@ -178,9 +205,8 @@ pub fn refresh(ui: &MainWindow, st: &mut State) {
         app.set_selected_index(-1);
         app.set_sel(InstanceDetail::default());
         app.set_has_preview(false);
-        app.set_page(Page::Overview);
+        app.set_page(Page::Instances);
         st.shown = None;
-        st.preview = None;
         return;
     };
     app.set_selected_index(index as i32);
@@ -214,18 +240,15 @@ pub fn refresh(ui: &MainWindow, st: &mut State) {
         app.set_snapshot_name(SharedString::new());
         app.set_snapshot_note(SharedString::new());
     }
-    show_preview(ui, st, &cfg);
+    let preview = preview_of(&st.mgr.paths, &cfg.id);
+    app.set_has_preview(preview.is_some());
+    app.set_preview(preview.unwrap_or_default());
     if app.get_page() == Page::Logs {
         show_log(ui, st, &cfg, &rt);
     }
 }
 
 fn detail(cfg: &InstanceConfig, rt: &RuntimeStatus, restart_needed: bool) -> InstanceDetail {
-    let status = match (rt.running, rt.viewer_attached) {
-        (false, _) => "已停止".to_string(),
-        (true, false) => format!("运行中{}", memory_text(rt)),
-        (true, true) => format!("桌面已打开{}", memory_text(rt)),
-    };
     InstanceDetail {
         id: cfg.id.clone().into(),
         name: cfg.name.clone().into(),
@@ -233,7 +256,7 @@ fn detail(cfg: &InstanceConfig, rt: &RuntimeStatus, restart_needed: bool) -> Ins
         running: rt.running,
         window_open: rt.viewer_attached,
         external: cfg.storage == StorageKind::ExternalLink,
-        status: status.into(),
+        status: status_text(rt).into(),
         resolution: choices::resolution_label((cfg.width, cfg.height)).into(),
         engine: anynt_core::host_engine_label().into(),
         storage: storage_label(cfg).into(),
@@ -311,30 +334,33 @@ fn show_log(ui: &MainWindow, st: &State, cfg: &InstanceConfig, rt: &RuntimeStatu
     }
 }
 
-fn show_preview(ui: &MainWindow, st: &mut State, cfg: &InstanceConfig) {
-    let app = ui.global::<App>();
-    let path = st.mgr.paths.preview_bmp(&cfg.id);
-    let Some(written) = fs::metadata(&path).and_then(|m| m.modified()).ok() else {
-        st.preview = None;
-        app.set_has_preview(false);
-        return;
-    };
-    let now = Some((cfg.id.clone(), written));
-    if st.preview == now {
-        return;
-    }
-    // A picture that is only half written fails to load, and the next refresh tries it again.
-    match preview::load(&path) {
-        Some(image) => {
-            app.set_preview(image);
-            app.set_has_preview(true);
-            st.preview = now;
-        }
-        None => {
-            if st.preview.as_ref().map(|p| &p.0) != Some(&cfg.id) {
-                st.preview = None;
-                app.set_has_preview(false);
+/// The last picture of an instance's desktop. Files that did not change are not read again.
+fn preview_of(paths: &ManagerPaths, id: &str) -> Option<Image> {
+    let path = paths.preview_bmp(id);
+    let written = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    PREVIEWS.with_borrow_mut(|known| {
+        let Some(written) = written else {
+            known.remove(id);
+            return None;
+        };
+        if known.get(id).map(|p| p.0) != Some(written) {
+            // A picture that is only half written fails to load. The old one stays, and the next refresh tries again.
+            if let Some(image) = preview::load(&path) {
+                known.insert(id.to_string(), (written, image));
             }
         }
+        known.get(id).map(|p| p.1.clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_summary_counts_only_what_runs() {
+        assert_eq!(summary(2, 0, 0), "共 2 个，都已停止");
+        assert_eq!(summary(3, 1, 0), "共 3 个，1 个正在运行");
+        assert!(summary(3, 2, 1 << 30).starts_with("共 3 个，2 个正在运行，占用 "));
     }
 }
