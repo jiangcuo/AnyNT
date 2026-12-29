@@ -93,10 +93,14 @@ export DISPLAY=:1
 export SDL_VIDEODRIVER=x11
 export SDL_RENDER_DRIVER=software
 
+RES_W="${RES%x*}"
+RES_H="${RES#*x}"
+
 # Launch desktop shell (pntshell.exe + explorer.exe) via pntview.
 /usr/local/bin/pntview \
     --session "$SESSION" \
-    --size "$RES" \
+    --width "$RES_W" \
+    --height "$RES_H" \
     --title "AnyNT Windows 11 Desktop" \
     --run 'C:\Windows\System32\pntshell.exe' \
     >"$LOG_DIR/pntview.log" 2>&1 &

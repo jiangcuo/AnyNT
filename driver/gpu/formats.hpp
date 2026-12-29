@@ -2,6 +2,12 @@
 #pragma once
 #include <vulkan/vulkan.h>
 
+#ifndef VK_KHR_maintenance5
+#ifndef VK_FORMAT_A8_UNORM_KHR
+#define VK_FORMAT_A8_UNORM_KHR static_cast<VkFormat>(1000470000)
+#endif
+#endif
+
 #include <cstdint>
 
 namespace gpu {

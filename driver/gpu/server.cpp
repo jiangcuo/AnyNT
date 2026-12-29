@@ -26,6 +26,14 @@
 #if defined(__ANDROID__)
 #include <vulkan/vulkan_android.h>
 #endif
+#ifndef VK_KHR_maintenance5
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR static_cast<VkStructureType>(1000470000)
+struct VkPhysicalDeviceMaintenance5FeaturesKHR {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 maintenance5;
+};
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -382,6 +390,13 @@ void init_device() {
         if (d.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) r |= Depth;
         if (p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) r |= Vertex;
         if (x.block > 1) r &= Sampled | Filtered;
+        // D3D11 runtime rejects adapters reporting illegal format capabilities (0x887A0020):
+        // - 96-bit RGB (5..8) cannot be render targets or UAVs (Intel ANV advertises COLOR_ATTACHMENT)
+        // - A8_UNORM (65) and 16-bit packed formats (85, 86, 115) cannot be UAVs, and A8_UNORM/B4G4R4A4
+        //   cannot advertise Target without Blendable or illegal RT support.
+        if (i >= 5 && i <= 8) r &= ~(Target | Blendable | Storage);
+        if (i == 65 || i == 115) r &= ~(Target | Blendable | Storage);
+        if (i == 85 || i == 86) r &= ~Storage;
         g_header->formats[i] = r;
         if (x.block > 1 && !(r & Sampled)) log("[gpu] block format %u is missing", i);
     }

@@ -14,10 +14,17 @@
 #     --shm-size=2g --device /dev/dri:/dev/dri -p 5901:5901 \
 #     -v /path/to/win11-rootfs:/rootfs anynt:x86_64 desktop
 
-FROM debian:bookworm-slim AS builder
+ARG BASE_IMAGE=debian:12
+ARG APT_MIRROR=
 
+FROM ${BASE_IMAGE} AS builder
+
+ARG APT_MIRROR
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -n "$APT_MIRROR" ]; then \
+      sed -i "s|http://deb.debian.org/debian|${APT_MIRROR}|g; s|http://security.debian.org/debian-security|${APT_MIRROR}-security|g" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true; \
+    fi && \
+    apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
     ninja-build \
@@ -38,14 +45,20 @@ RUN cmake -S kernel -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /build -j"$(nproc)" \
     && ls -la /build/anynt /build/pntsetup /build/pntgpu /build/pntsound /build/pntview
 
-FROM debian:bookworm-slim AS runtime
+FROM ${BASE_IMAGE} AS runtime
 
+ARG APT_MIRROR
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -n "$APT_MIRROR" ]; then \
+      sed -i "s|http://deb.debian.org/debian|${APT_MIRROR}|g; s|http://security.debian.org/debian-security|${APT_MIRROR}-security|g" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true; \
+      echo "deb ${APT_MIRROR} bookworm-backports main" > /etc/apt/sources.list.d/backports.list; \
+    else \
+      echo "deb http://deb.debian.org/debian bookworm-backports main" > /etc/apt/sources.list.d/backports.list; \
+    fi && \
+    apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
     libvulkan1 \
-    mesa-vulkan-drivers \
     vulkan-tools \
     libsdl2-2.0-0 \
     libasound2 \
@@ -53,8 +66,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tigervnc-standalone-server \
     xfonts-base \
     procps \
-    python3 \
-    && rm -rf /var/lib/apt/lists/*
+    python3 && \
+    apt-get install -y --no-install-recommends -t bookworm-backports mesa-vulkan-drivers && \
+    rm -rf /var/lib/apt/lists/*
 
 # Build Android-compatible /system/usr/share/zoneinfo/tzdata from Debian's /usr/share/zoneinfo
 # so AnyNT's timezone loader maps Linux TZ -> Windows Registry timezones cleanly.
