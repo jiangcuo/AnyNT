@@ -845,6 +845,14 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
         const void* p = data && data_len > 4 ? gp<void>(data) : &v;
         socklen_t n = data && data_len > 4 ? static_cast<socklen_t>(data_len) : sizeof v;
         if (setsockopt(ep.fd, o->host_level, o->host_name, p, n) != 0) return net_status(errno);
+#ifdef SO_REUSEPORT
+        // Winsock SO_REUSEADDR allows overlapping active binds (e.g. nginx -s reload and multi-worker);
+        // Linux requires SO_REUSEPORT before bind() to allow concurrent LISTEN sockets on the same address.
+        if (o->host_level == SOL_SOCKET && o->host_name == SO_REUSEADDR && !ep.bound) {
+            int rp = v ? 1 : 0;
+            setsockopt(ep.fd, SOL_SOCKET, SO_REUSEPORT, &rp, sizeof rp);
+        }
+#endif
         if (o->host_level == IPPROTO_IPV6 && o->host_name == IPV6_V6ONLY) ep.v6only_set = true;
         return done(io, st::SUCCESS);
     }
@@ -1093,9 +1101,12 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             socklen_t len;
             if (in_len < 4 + 16 || !address_in(in + 4, a, len)) return 0xC0000207;
             if (a.ss_family == AF_INET6 && in_len < 4 + sizeof(sockaddr_in6)) return 0xC0000207;
-            if (*gp<u32>(in) == 1 && !ep->stream()) {
+            if (*gp<u32>(in) == 1) {  // AFD_SHARE_REUSE (Winsock SO_REUSEADDR)
                 int on = 1;
                 setsockopt(ep->fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+#ifdef SO_REUSEPORT
+                setsockopt(ep->fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on);
+#endif
             }
             // Linux rejects binding an IPv4-mapped IPv6 address (::ffff:a.b.c.d) with EINVAL when IPV6_V6ONLY is set.
             // Clear PocketNT's default IPV6_V6ONLY unless the program explicitly configured it.
