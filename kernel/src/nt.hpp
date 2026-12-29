@@ -155,7 +155,7 @@ struct ClientId {
     u64 UniqueThread;
 };
 
-#if defined(__loongarch64)
+#if defined(__loongarch64) || defined(__x86_64__)
 #define POCKETNT_X64_GUEST 1
 #endif
 

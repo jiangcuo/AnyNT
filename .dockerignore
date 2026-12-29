@@ -1,0 +1,10 @@
+.git
+build/
+docs/
+site/
+app/
+tests/
+*.iso
+*.wim
+*.bmp
+*.png

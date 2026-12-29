@@ -8,7 +8,9 @@
 //
 // `pntgpu --probe` only finds out whether the driver has what this takes, and draws a little to be sure. It prints
 // what it is, and in the end "ok" or "no" and the reason; a driver that crashes ends it before that.
+#if defined(__ANDROID__)
 #include <android/hardware_buffer.h>
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <linux/futex.h>
@@ -21,7 +23,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#if defined(__ANDROID__)
 #include <vulkan/vulkan_android.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -110,7 +114,9 @@ bool g_divisor = false, g_null = false;
 bool g_old = false;
 bool g_dma_buf = false;
 PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
+#if defined(__ANDROID__)
 PFN_vkGetAndroidHardwareBufferPropertiesANDROID p_android;
+#endif
 VkPhysicalDeviceFeatures g_can;
 
 // These are of Vulkan 1.2 and 1.3: an older driver may have them as extensions.
@@ -254,7 +260,9 @@ void init_device() {
         return false;
     };
     if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
+#if defined(__ANDROID__)
     if (want("VK_ANDROID_external_memory_android_hardware_buffer")) want("VK_EXT_queue_family_foreign");
+#endif
     if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
@@ -334,8 +342,12 @@ void init_device() {
         proc(p_end_xfb, "vkCmdEndTransformFeedbackEXT");
         if (draws_streamed) proc(p_draw_xfb, "vkCmdDrawIndirectByteCountEXT");
     }
+#if defined(__ANDROID__)
     proc(p_android, "vkGetAndroidHardwareBufferPropertiesANDROID");
     if (!p_fd && !p_android) die("no vkGetMemoryFdKHR");
+#else
+    if (!p_fd) die("no vkGetMemoryFdKHR");
+#endif
     proc(p_fd_types, "vkGetMemoryFdPropertiesKHR");
 
     auto missing = [](std::initializer_list<VkFormat> formats, VkFormatFeatureFlags need) {
@@ -435,6 +447,7 @@ int linux_memory(u64 size, bool& cached) {
     return int(r.fd);
 }
 
+#if defined(__ANDROID__)
 // Android's own memory, which every driver has to take. Its file comes out where Android passes such memory to another process.
 int android_memory(u64 size, AHardwareBuffer*& b) {
     AHardwareBuffer_Desc d{};
@@ -471,6 +484,7 @@ int android_memory(u64 size, AHardwareBuffer*& b) {
     close(ends[1]);
     return fd;
 }
+#endif
 
 // How memory comes to be both the GPU's and the program's. No way works with every driver.
 enum Way : u32 {
@@ -484,15 +498,24 @@ enum Way : u32 {
 constexpr const char* kWayNames[] = {"exported", "plain", "dmabuf", "imported", "android"};
 
 int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
+#if defined(__ANDROID__)
     const auto handle = way == Android ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID : way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+#else
+    if (way == Android) return why = "Android hardware buffers unavailable on Linux", -1;
+    const auto handle = way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
     a = {};
     a.size = q.size;
     a.cached = q.kind == Readback;
     int fd = -1;
+#if defined(__ANDROID__)
     AHardwareBuffer* theirs = nullptr;
+#endif
     auto fail = [&](const char* reason) {
         why = reason;
+#if defined(__ANDROID__)
         if (theirs) AHardwareBuffer_release(theirs);
+#endif
         if (a.map) munmap(a.map, q.size);
         if (a.buffer) vkDestroyBuffer(g_dev, a.buffer, nullptr);
         if (a.memory) vkFreeMemory(g_dev, a.memory, nullptr);  // and what is mapped of it
@@ -500,7 +523,11 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
         a = {};
         return -1;
     };
+#if defined(__ANDROID__)
     if (way == Android ? !p_android : !p_fd) return fail("the driver has no such way");
+#else
+    if (!p_fd) return fail("the driver has no such way");
+#endif
     if ((way == DmaBuf || way == Imported) && !g_dma_buf) return fail("no VK_EXT_external_memory_dma_buf");
     if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
 
@@ -532,6 +559,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
         if (p_fd_types(g_dev, handle, fd, &fp)) return fail("the driver does not know Linux' memory");
         r.memoryTypeBits &= fp.memoryTypeBits;
     }
+#if defined(__ANDROID__)
     VkImportAndroidHardwareBufferInfoANDROID ai{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, nullptr, nullptr};
     if (way == Android) {
         a.cached = false;  // CacheRanges sees to it: Vulkan may not map this
@@ -544,6 +572,7 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
         ai.buffer = theirs;
         ma.pNext = &ai;
     }
+#endif
     // Cached memory is quicker to read back, when there is any for the buffer (Adreno has none).
     constexpr u32 kSeen = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, kSame = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     u32 t = ~0u;
@@ -575,7 +604,9 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
     // The processor's cache is between the two: some drivers do not look into it although they say so.
     a.sync_cache = way == Android || snooped;
     if (!m) {
+#if defined(__ANDROID__)
         if (theirs) AHardwareBuffer_release(theirs);  // Vulkan has its own hold on it
+#endif
         a.map = static_cast<u8*>(other);
         return fd;
     }

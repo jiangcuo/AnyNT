@@ -1,0 +1,19 @@
+; pntwincredui1.dll is Windows' own wincredui.dll by another name (kernel/src/fs.cpp).
+LIBRARY pntwincredui.dll
+EXPORTS
+    CredUIInternalCmdLinePromptForCredentialsA = pntwincredui1.CredUIInternalCmdLinePromptForCredentialsA @1
+    CredUIInternalCmdLinePromptForCredentialsW = pntwincredui1.CredUIInternalCmdLinePromptForCredentialsW @2
+    CredUIInternalConfirmCredentialsA = pntwincredui1.CredUIInternalConfirmCredentialsA @3
+    CredUIInternalConfirmCredentialsW = pntwincredui1.CredUIInternalConfirmCredentialsW @4
+    CredUIInternalInitControls = pntwincredui1.CredUIInternalInitControls @5
+    CredUIInternalPromptForCredentialsA = pntwincredui1.CredUIInternalPromptForCredentialsA @6
+    CredUIInternalPromptForCredentialsW = pntwincredui1.CredUIInternalPromptForCredentialsW @7
+    CredUIInternalPromptForWindowsCredentialsA = PntCredUIPromptForWindowsCredentialsA @8
+    CredUIInternalPromptForWindowsCredentialsW = PntCredUIPromptForWindowsCredentialsW @9
+    CredUIInternalPromptForWindowsCredentialsWorker = pntwincredui1.CredUIInternalPromptForWindowsCredentialsWorker @10
+    DllCanUnloadNow = pntwincredui1.DllCanUnloadNow @11
+    DllGetClassObject = pntwincredui1.DllGetClassObject @12
+    DllRegisterServer = pntwincredui1.DllRegisterServer @13
+    DllUnregisterServer = pntwincredui1.DllUnregisterServer @14
+    PasskeyOTSPrompt = pntwincredui1.PasskeyOTSPrompt @15
+    WHOTSLaunch = pntwincredui1.WHOTSLaunch @16

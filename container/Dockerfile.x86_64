@@ -1,0 +1,115 @@
+# AnyNT x86_64 Linux container image
+# Runs unmodified Windows 11 x64 binaries natively inside a Linux container
+# using Linux PR_SET_SYSCALL_USER_DISPATCH (no KVM, no QEMU, no VM overhead).
+#
+# Build:
+#   docker build -f container/Dockerfile.x86_64 -t anynt:x86_64 .
+#
+# Run CLI:
+#   docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+#     --shm-size=1g -v /path/to/win11-rootfs:/rootfs anynt:x86_64 cmd.exe /c ver
+#
+# Run Desktop (VNC on port 5901, optional Intel/AMD Vulkan GPU):
+#   docker run -d --name anynt-win11 --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+#     --shm-size=2g --device /dev/dri:/dev/dri -p 5901:5901 \
+#     -v /path/to/win11-rootfs:/rootfs anynt:x86_64 desktop
+
+FROM debian:bookworm-slim AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    ninja-build \
+    pkg-config \
+    libvulkan-dev \
+    libsdl2-dev \
+    libasound2-dev \
+    libpipewire-0.3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY kernel/ kernel/
+COPY setup/ setup/
+COPY driver/ driver/
+COPY host/ host/
+
+RUN cmake -S kernel -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /build -j"$(nproc)" \
+    && ls -la /build/anynt /build/pntsetup /build/pntgpu /build/pntsound /build/pntview
+
+FROM debian:bookworm-slim AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    tzdata \
+    libvulkan1 \
+    mesa-vulkan-drivers \
+    vulkan-tools \
+    libsdl2-2.0-0 \
+    libasound2 \
+    libpipewire-0.3-0 \
+    tigervnc-standalone-server \
+    xfonts-base \
+    procps \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build Android-compatible /system/usr/share/zoneinfo/tzdata from Debian's /usr/share/zoneinfo
+# so AnyNT's timezone loader maps Linux TZ -> Windows Registry timezones cleanly.
+RUN python3 -c '\
+import os, struct\n\
+src = "/usr/share/zoneinfo"\n\
+out = "/system/usr/share/zoneinfo/tzdata"\n\
+os.makedirs(os.path.dirname(out), exist_ok=True)\n\
+entries = []\n\
+for root, dirs, files in os.walk(src):\n\
+    dirs[:] = sorted(d for d in dirs if d not in ("posix", "right"))\n\
+    for f in sorted(files):\n\
+        if f.endswith((".tab", ".list", ".zi")) or f in ("leapseconds", "tzdata.zi", "leap-seconds.list", "+VERSION"):\n\
+            continue\n\
+        p = os.path.join(root, f)\n\
+        if not os.path.isfile(p):\n\
+            continue\n\
+        rel = os.path.relpath(p, src)\n\
+        data = open(p, "rb").read()\n\
+        if data[:4] == b"TZif" and len(rel) < 40:\n\
+            entries.append((rel, data))\n\
+header_size = 24\n\
+index_size = len(entries) * 52\n\
+data_offset = header_size + index_size\n\
+buf = bytearray()\n\
+index = bytearray()\n\
+for name, data in entries:\n\
+    index += name.encode("ascii").ljust(40, b"\x00") + struct.pack(">III", len(buf), len(data), 0)\n\
+    buf += data\n\
+ztab_offset = data_offset + len(buf)\n\
+header = b"tzdata2024a\x00" + struct.pack(">III", header_size, data_offset, ztab_offset)\n\
+with open(out, "wb") as fp:\n\
+    fp.write(header + index + buf)\n\
+print(f"Generated {out}: {len(entries)} zones, {len(header)+len(index)+len(buf)} bytes")\n\
+'
+
+COPY --from=builder /build/anynt /usr/local/bin/anynt
+COPY --from=builder /build/pntsetup /usr/local/bin/pntsetup
+COPY --from=builder /build/pntgpu /usr/local/bin/pntgpu
+COPY --from=builder /build/pntsound /usr/local/bin/pntsound
+COPY --from=builder /build/pntview /usr/local/bin/pntview
+RUN ln -sf /usr/local/bin/anynt /usr/local/bin/pocketnt
+
+COPY container/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+ENV ANYNT_ROOT=/rootfs \
+    ANYNT_RESOLUTION=1280x800 \
+    ANYNT_DPI=96 \
+    ANYNT_VNC_PORT=5901 \
+    ANYNT_SESSION=anynt \
+    TZ=Asia/Shanghai
+
+VOLUME ["/rootfs"]
+EXPOSE 5901
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["desktop"]

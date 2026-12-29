@@ -45,10 +45,10 @@ struct Process : Object {
     bool signaled(Thread*) const override { return status() != st::PENDING; }
 };
 
-#if defined(POCKETNT_X64_GUEST)
+#if defined(__loongarch64)
 using TrapContext = void;  // Box64 x64emu_t*
 #else
-using TrapContext = ucontext_t;
+using TrapContext = ucontext_t;  // Native ARM64 seccomp or Native x86_64 SUD
 #endif
 
 struct Apc {
@@ -78,7 +78,7 @@ struct Thread : Object {
     u32 ending_status = 0;
     std::atomic<TrapContext*> in_call{nullptr};  // of the system call it is in
     TrapContext* halted = nullptr;               // of where it is suspended
-#if defined(POCKETNT_X64_GUEST)
+#if defined(__loongarch64)
     void* emu = nullptr;                         // Box64 x64emu_t* owned by this thread
     int host_tid = 0;
 #endif
