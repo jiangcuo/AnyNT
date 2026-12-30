@@ -946,6 +946,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     proc.command_line = cmdline;
     proc.image = image_information(exe->img);
     proc.image.TransferAddress = eb + exe->img.entry_rva;
+    proc.wow = g_wow;
     g_wow_up = g_wow;
     ensure_namespace();
     ke::start();

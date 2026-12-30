@@ -1,6 +1,7 @@
 // Registry system calls over the tree in registry.cpp.
 #include <cstring>
 
+#include "../ke.hpp"
 #include "../log.hpp"
 #include "../registry.hpp"
 #include "../syscall.hpp"
@@ -342,14 +343,37 @@ static bool starts_later(const std::u16string& name, RegNode& key) {
     return start && !group && start->data.size() == 4 && start->data[0] == 2;
 }
 
+// lsass.exe writes its PID to Control\Lsa\LsaPid so ncryptprov.dll can tell whether it runs inside lsass.
+// Keeping LsaPid per-session avoids concurrent sessions clobbering each other through the shared journal.
+static bool is_lsa_pid(const std::u16string& key_name, const std::u16string& value) {
+    if (upcase(value) != u"LSAPID") return false;
+    std::u16string path = upcase(key_name);
+    return path.starts_with(u"\\REGISTRY\\MACHINE\\SYSTEM\\") && path.ends_with(u"\\CONTROL\\LSA");
+}
+
+static bool lsa_pid_value(RegValue& out) {
+    u32 pid = ke::lsa_pid();
+    if (!pid) return false;
+    out = {u"LsaPid", reg::REG_DWORD, {}};
+    out.data.resize(4);
+    std::memcpy(out.data.data(), &pid, 4);
+    return true;
+}
+
 NTSYS(NtQueryValueKey) {
     // (KeyHandle, ValueName, KeyValueInformationClass, KeyValueInformation, Length, ResultLength)
     NTSTATUS s;
     auto k = key_of(c.arg(0), s);
     if (!k) return s;
     std::u16string name = read_ustr(c.arg(1));
+    RegValue lsa;
+    const RegValue* v = nullptr;
+    if (is_lsa_pid(k->name, name)) {
+        if (!lsa_pid_value(lsa)) return st::OBJECT_NAME_NOT_FOUND;
+        v = &lsa;
+    }
     RegistryLock lk;
-    const RegValue* v = reg_value(*k->node, name);
+    if (!v) v = reg_value(*k->node, name);
     PN_TRACE("    value %s\\%s%s", narrow(k->name).c_str(), narrow(name).c_str(), v ? "" : " (none)");
     static const RegValue kLater{u"DelayedAutostart", reg::REG_DWORD, {1, 0, 0, 0}};
     if (!v && starts_later(name, *k->node)) v = &kLater;
@@ -378,7 +402,10 @@ NTSYS(NtEnumerateValueKey) {
     if (index >= k->node->values.size()) return st::NO_MORE_ENTRIES;
     std::vector<u8> blob;
     u32 fixed;
-    s = value_info(k->node->values[index], c.arg32(2), blob, fixed);
+    const RegValue* v = &k->node->values[index];
+    RegValue lsa;
+    if (is_lsa_pid(k->name, v->name) && lsa_pid_value(lsa)) v = &lsa;
+    s = value_info(*v, c.arg32(2), blob, fixed);
     if (!nt_success(s)) return s;
     return copy_out(blob, fixed, c.arg(3), c.arg32(4), c.arg(5));
 }
@@ -397,7 +424,15 @@ NTSYS(NtQueryMultipleValueKey) {
     bool fits = true;
     for (u32 i = 0; i < count; ++i) {
         u64 e = entries + 0x18ull * i;
-        const RegValue* v = reg_value(*k->node, read_ustr(*gp<u64>(e)));
+        std::u16string vname = read_ustr(*gp<u64>(e));
+        RegValue lsa;
+        const RegValue* v = nullptr;
+        if (is_lsa_pid(k->name, vname)) {
+            if (!lsa_pid_value(lsa)) return st::OBJECT_NAME_NOT_FOUND;
+            v = &lsa;
+        } else {
+            v = reg_value(*k->node, vname);
+        }
         if (!v) return st::OBJECT_NAME_NOT_FOUND;
         used = (used + 7) & ~7u;
         u32 n = static_cast<u32>(v->data.size());
@@ -420,14 +455,24 @@ NTSYS(NtSetValueKey) {
     if (!k) return s;
     u32 size = c.arg32(5);
     if (size && !AddressSpace::get().readable(c.arg(4), size)) return st::ACCESS_VIOLATION;
-    return reg_set_value(*k->node, read_ustr(c.arg(1)), c.arg32(3), gp<u8>(c.arg(4)), size);
+    std::u16string name = read_ustr(c.arg(1));
+    if (is_lsa_pid(k->name, name)) {
+        if (size >= 4) ke::set_lsa_pid(*gp<u32>(c.arg(4)));
+        return st::SUCCESS;
+    }
+    return reg_set_value(*k->node, name, c.arg32(3), gp<u8>(c.arg(4)), size);
 }
 
 NTSYS(NtDeleteValueKey) {
     NTSTATUS s;
     auto k = key_of(c.arg(0), s);
     if (!k) return s;
-    return reg_delete_value(*k->node, read_ustr(c.arg(1)));
+    std::u16string name = read_ustr(c.arg(1));
+    if (is_lsa_pid(k->name, name)) {
+        ke::set_lsa_pid(0);
+        return st::SUCCESS;
+    }
+    return reg_delete_value(*k->node, name);
 }
 
 NTSYS(NtDeleteKey) {

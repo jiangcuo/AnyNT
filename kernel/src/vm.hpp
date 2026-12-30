@@ -39,6 +39,8 @@ struct VmPlacement {
     u64 alignment = 0;  // 0 = allocation granularity
 };
 
+enum class AccessFault { Denied, CleanCode, Allowed };
+
 class AddressSpace {
 public:
     static AddressSpace& get();
@@ -79,6 +81,9 @@ public:
     // that the translator hears of it, and it marks the page as dirty again.
     void mark(u64 start, u64 size, bool clean);
     bool clean(u64 addr);
+    // Classifies a SIGSEGV access fault atomically under mu_ to avoid TOCTOU races with
+    // concurrent clean->dirty transitions, guard clearing, or protection upgrades.
+    AccessFault classify_fault(u64 addr, bool write, bool exec);
     // The kernel is about to write there itself. The pages that were clean and no longer are.
     std::vector<u64> open_clean(u64 addr, u64 len);
 
@@ -118,6 +123,7 @@ private:
     void split_at(u64 addr);
     bool make_private(u64 start, u64 end);
     void apply(u64 start, u64 end, u32 state, u32 prot);
+    void drop_clean(u64 start, u64 end);
     u64 discard_range(u64 start, u64 end);
     bool undo_reset_range(u64 start, u64 end);
     void reload_host_ranges();

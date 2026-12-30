@@ -33,6 +33,7 @@ struct Process : Object {
     // A child process: another host process running its own kernel (see spawn.hpp).
     bool remote = false;
     bool stand_in = false;  // see ke::stand_ins()
+    bool wow = false;       // runs 32-bit code under WOW64
     u32 session = 1;
     int host_pid = 0;
     int ctl = -1;  // control socket

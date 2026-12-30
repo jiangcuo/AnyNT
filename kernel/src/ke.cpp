@@ -52,6 +52,7 @@ struct State {
     smap<sstring, Cell*> names;
     smap<sstring, u32> directories;
     std::atomic<u64> boot{0};
+    std::atomic<u32> lsa_pid{0};
 };
 
 State& state() { return shared_state<State>(SLOT_KE); }
@@ -345,6 +346,7 @@ std::shared_ptr<Object> proxy(Cell* c) {
             p->image_path = str(c->nt_path);
             p->command_line = str(c->command_line);
             p->image = c->info;
+            p->wow = c->wow;
             o = p;
             break;
         }
@@ -503,6 +505,11 @@ void kill_all() {
         if (i32 pid = s.host_pid; pid > 0) kill(pid, SIGKILL);
 }
 
+u32 lsa_pid() { return session_has(SLOT_KE) ? state().lsa_pid.load(std::memory_order_acquire) : 0; }
+void set_lsa_pid(u32 pid) {
+    if (session_has(SLOT_KE)) state().lsa_pid.store(pid, std::memory_order_release);
+}
+
 std::vector<u32> user_programs() {
     std::vector<u32> out;
     if (!session_has(SLOT_KE)) return out;
@@ -571,7 +578,10 @@ std::shared_ptr<Process> open_process(u64 pid, bool ended) {
 void adopt_process(u64 pid, const std::shared_ptr<Process>& p) {
     Guard g;
     for (Cell* c : processes())
-        if (c->pid == pid) adopt(c, p);
+        if (c->pid == pid) {
+            p->wow = c->wow;
+            adopt(c, p);
+        }
 }
 
 u64 process_of_thread(u64 tid) {
@@ -996,6 +1006,7 @@ void start() {
         c->nt_path = sstr(p.image_path);
         c->command_line = sstr(p.command_line);
         c->info = p.image;
+        c->wow = p.wow;
         c->protection = p.protection;
     }
     int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

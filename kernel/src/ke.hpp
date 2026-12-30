@@ -73,6 +73,7 @@ struct Cell {
     i32 host_pid = 0;
     u64 token = 0;  // token_state() of what it runs with
     u8 protection = 0;
+    bool wow = false;
     SectionImageInformation info{};
     sstring command_line;
     Cell* wnf_event = nullptr;  // set when a state it subscribed to changed (nt/wnf.cpp)
@@ -102,6 +103,9 @@ void reap_dead();
 // When the phone started. Worked out once: programs know a process by its id and the time it began, which must not differ
 // from one question to the next.
 u64 boot_time();
+// Running lsass.exe process id for this session (kept per-session, never persisted to the registry journal).
+u32 lsa_pid();
+void set_lsa_pid(u32 pid);
 void kill_all();  // ends every process of the session at once
 std::vector<u32> user_programs();  // the ids of the processes that run as the user
 

@@ -123,8 +123,6 @@ void images_init(const std::string& root, bool tidy);
 // zero_bits: as NtMapViewOfSection has it.
 NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits = 0);
 SectionImageInformation image_information(const ImageInfo& img);
-// Of a process that runs 32-bit code. .NET code for any CPU has the same machine in its header, but runs as ours.
-inline bool runs_x86(const SectionImageInformation& i) { return i.Machine == IMAGE_FILE_MACHINE_I386 && !(i.ImageFlags & 2); }
 
 u64 pe_export(u64 base, const char* name);
 void pe_exports(u64 base, const std::function<void(const char* name, u64 va)>& fn);

@@ -161,7 +161,7 @@ static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32*
             return st::SUCCESS;
         case 0x25: return put_fixed(buf, len, ret, p.image);  // ProcessImageInformation
         case 0x3C: return put_ustring_info(buf, len, ret, p.command_line);  // ProcessCommandLineInformation
-        case 0x1A: return put_fixed<u64>(buf, len, ret, runs_x86(p.image) && p.peb ? p.peb + kWowPeb : 0);  // ProcessWow64Information
+        case 0x1A: return put_fixed<u64>(buf, len, ret, p.wow && p.peb ? p.peb + kWowPeb : 0);  // ProcessWow64Information
         case 0x12: return put_fixed<u16>(buf, len, ret, u16(priority_class(p.host_pid) << 8));
         case 0x18: return put_fixed<u32>(buf, len, ret, p.session);  // ProcessSessionInformation
         case 0x14: return put_fixed<u32>(buf, len, ret, 32);

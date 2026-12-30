@@ -1262,7 +1262,7 @@ static void fix_service(RegNode& n) {
         std::erase_if(n.values, [](auto& v) { return upcase(v.name) == u"GROUP"; });  // one in a group cannot be delayed
     }
     static const std::unordered_set<std::u16string> automatic = {u"RPCSS", u"RPCEPTMAPPER", u"DCOMLAUNCH", u"POWER",
-                                                                 u"DNSCACHE", u"NSI", u"LSM"};
+                                                                 u"DNSCACHE", u"NSI", u"LSM", u"KEYISO"};
     RegValue *start = nullptr, *account = nullptr;
     u32 type = 0;
     for (auto& v : n.values) {
@@ -1301,6 +1301,12 @@ static void fix_service(RegNode& n) {
     std::u16string name = upcase(n.name);
     if (disabled.count(name) || (value <= 2 && !automatic.count(name))) {
         value = disabled.count(name) ? 4 : 3;  // SERVICE_DISABLED, SERVICE_DEMAND_START
+        std::memcpy(start->data.data(), &value, 4);
+    }
+    // KeyIso runs in-process inside lsass.exe; without its stripped RPC TriggerInfo, CNG/OPC
+    // signature verification clients (ncryptprov.dll) hit EPT_S_NOT_REGISTERED unless it auto-starts.
+    if (name == u"KEYISO" && value == 3) {
+        value = 2;  // SERVICE_AUTO_START
         std::memcpy(start->data.data(), &value, 4);
     }
     if (auto it = chosen_services().find(name); it != chosen_services().end() && !automatic.count(name))

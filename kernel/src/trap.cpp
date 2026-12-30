@@ -8,6 +8,7 @@
 #include <sys/uio.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -476,18 +477,55 @@ static bool pass_over(ucontext_t* uc, u64 addr) {
     return true;
 }
 
+// Bounded retry guard for stale SIGSEGV faults whose page became accessible concurrently
+// (e.g., another thread already dirtied a clean Prism RWX page or upgraded page protection).
+static bool allow_stale_fault_retry(u64 pc, u64 addr) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const u64 now_ns = static_cast<u64>(ts.tv_sec) * 1000000000ull + static_cast<u64>(ts.tv_nsec);
+    static thread_local u64 t_pc = 0;
+    static thread_local u64 t_addr = 0;
+    static thread_local u64 t_ns = 0;
+    static thread_local u32 t_count = 0;
+    constexpr u64 kWindowNs = 10'000'000ull;  // 10ms
+    constexpr u32 kMaxRetries = 8;
+    if (pc == t_pc && addr == t_addr && now_ns - t_ns < kWindowNs) {
+        if (++t_count > kMaxRetries) return false;
+    } else {
+        t_pc = pc;
+        t_addr = addr;
+        t_ns = now_ns;
+        t_count = 1;
+    }
+    if (g_verbose >= 2)
+        logf("[exception] retrying stale fault at %llx, pc=%llx (attempt %u)",
+             (unsigned long long)addr, (unsigned long long)pc, t_count);
+    return true;
+}
+
 static void on_fault(int sig, siginfo_t* si, void* ucv) {
     ENTER_HOST();
     auto* uc = static_cast<ucontext_t*>(ucv);
     u64 pc = uc->uc_mcontext.pc;
     const StackGrowth grown = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? grow_stack(reinterpret_cast<u64>(si->si_addr)) : StackGrowth::None;
     if (grown == StackGrowth::Done || (grown == StackGrowth::Overflow && host_pc(pc))) return;
-    if (const u64 at = reinterpret_cast<u64>(si->si_addr); sig == SIGSEGV && si->si_code == SEGV_ACCERR && AddressSpace::get().clean(at) && fault_esr(uc) >> 6 & 1) {
-        if (host_pc(pc)) return about_to_write(at, 1);
-        if (t_self && t_self->writes_code) return AddressSpace::get().mark(at, 1, false);
-        leave_piece(uc);
-        leave_detour(uc, true);
-        return raise_code_written(uc, at);
+    if (const u64 at = reinterpret_cast<u64>(si->si_addr); grown == StackGrowth::None && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
+        const u64 esr = fault_esr(uc);
+        const u32 ec = static_cast<u32>((esr >> 26) & 0x3F);
+        const bool is_exec = ec == 0x20;
+        const bool is_data = ec == 0x24;
+        const bool is_write = is_data && ((esr >> 6) & 1);
+        if (is_exec || is_data) {
+            const AccessFault kind = AddressSpace::get().classify_fault(at, is_write, is_exec);
+            if (kind == AccessFault::CleanCode) {
+                if (host_pc(pc)) return about_to_write(at, 1);
+                if (t_self && t_self->writes_code) return AddressSpace::get().mark(at, 1, false);
+                leave_piece(uc);
+                leave_detour(uc, true);
+                return raise_code_written(uc, at);
+            }
+            if (kind == AccessFault::Allowed && allow_stale_fault_retry(pc, at)) return;
+        }
     }
     if (Stand* s = t_stand; s && (sig == SIGSEGV || sig == SIGBUS)) {
         s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
@@ -607,6 +645,10 @@ struct Thread::Callout {
 };
 
 constexpr size_t kAltStack = 512 * 1024;
+
+#ifndef SS_AUTODISARM
+#define SS_AUTODISARM (1U << 31)
+#endif
 
 static void set_signal_stack(void* p) {
     stack_t ss{};

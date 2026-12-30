@@ -183,6 +183,12 @@ void AddressSpace::split_at(u64 addr) {
     regions_.emplace(addr, tail);
 }
 
+void AddressSpace::drop_clean(u64 start, u64 end) {
+    if (clean_.empty() || start >= end) return;
+    clean_.erase(clean_.lower_bound(start), clean_.lower_bound(end));
+    cleans_.store(clean_.size(), std::memory_order_release);
+}
+
 void AddressSpace::apply(u64 start, u64 end, u32 state, u32 prot) {
     split_at(start);
     split_at(end);
@@ -191,10 +197,7 @@ void AddressSpace::apply(u64 start, u64 end, u32 state, u32 prot) {
         it->second.prot = prot;
         it->second.reset_hint = false;
     }
-    if (cleans_) {
-        clean_.erase(clean_.lower_bound(start), clean_.lower_bound(end));
-        cleans_ = clean_.size();
-    }
+    drop_clean(start, end);
 }
 
 // Hints to Linux/Android that committed private anonymous pages may be reclaimed under memory pressure.
@@ -272,6 +275,7 @@ void AddressSpace::to_placeholder(u64 start, u64 size) {
     vm_notify_protect(start, size, PROT_NONE);
 #endif
     regions_.erase(regions_.lower_bound(start), regions_.lower_bound(start + size));
+    drop_clean(start, start + size);
     freed(start);
     regions_[start] = Region{start + size, start, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
     allocs_[start] = Alloc{size, MEM_PRIVATE, nullptr, 0, true};
@@ -354,6 +358,7 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
         there->placeholder = false;
         bool commit = type & MEM_COMMIT;
         regions_[base] = Region{base + size, base, prot, commit ? MEM_COMMIT : MEM_RESERVE, commit ? prot : 0, MEM_PRIVATE};
+        drop_clean(base, base + size);
         return st::SUCCESS;
     }
     if (type & MEM_RESERVE_PLACEHOLDER && (type & MEM_COMMIT || !(type & MEM_RESERVE) || prot != PAGE_NOACCESS))
@@ -391,6 +396,7 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
         }
         regions_[start] = Region{start + len, start, prot, MEM_RESERVE, 0, MEM_PRIVATE};
         allocs_[start] = Alloc{len, MEM_PRIVATE, nullptr, 0, (type & MEM_RESERVE_PLACEHOLDER) != 0};
+        drop_clean(start, start + len);
         if (type & MEM_COMMIT) {
             if (mprotect(reinterpret_cast<void*>(start), len, host_prot(prot)) != 0) return st::NO_MEMORY;
             regions_[start].state = MEM_COMMIT;
@@ -471,6 +477,7 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
         munmap(reinterpret_cast<void*>(ab), alloc.size);
         size = alloc.size;
         regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + alloc.size));
+        drop_clean(ab, ab + alloc.size);
         freed(ab);
         ec_mark(ab, alloc.size, false);
         allocs_.erase(ab);
@@ -659,6 +666,7 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
     regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type, shared && fd >= 0};
     allocs_[start] = Alloc{len, type, std::move(section), offset, false, behind};
     if (behind) regions_[start + len] = Region{start + len + behind, start + len, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
+    drop_clean(start, start + len + behind);
 #if defined(POCKETNT_X64_GUEST)
     vm_notify_protect(start, committed && committed < len ? committed : len, host_prot(prot));
 #endif
@@ -677,6 +685,7 @@ void AddressSpace::drop_behind(u64 end, u64 size) {
     pieces_unmapped(end);
     munmap(reinterpret_cast<void*>(end), size);
     regions_.erase(regions_.lower_bound(end), regions_.lower_bound(end + size));
+    drop_clean(end, end + size);
     freed(end);
 }
 
@@ -696,6 +705,7 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
 #endif
     munmap(reinterpret_cast<void*>(ab), a->second.size);
     regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + a->second.size));
+    drop_clean(ab, ab + a->second.size);
     freed(ab);
     ec_mark(ab, a->second.size, false);
     allocs_.erase(a);
@@ -819,30 +829,65 @@ bool AddressSpace::accessible(u64 addr, u64 len, bool write) {
 }
 
 void AddressSpace::mark(u64 start, u64 size, bool clean) {
+    const u64 raw_end = start + size;
+    if (!size || raw_end < start) return;
+    const u64 end = align_up(raw_end, kPage);
+    if (!end || end < start) return;
     std::lock_guard lk(mu_);
-    const u64 end = align_up(start + size, kPage);
     for (u64 page = align_down(start, kPage); page < end; page += kPage) {
         auto it = regions_.upper_bound(page);
         if (it == regions_.begin() || (--it)->second.end <= page || it->second.state != MEM_COMMIT) continue;
         const int host = host_prot(it->second.prot);
         if (!(host & PROT_WRITE) || !(host & PROT_EXEC)) continue;
-        if (clean ? !clean_.insert(page).second : !clean_.erase(page)) continue;
-        mprotect(reinterpret_cast<void*>(page), kPage, clean ? host & ~PROT_WRITE : host);
+        if (clean) {
+            if (!clean_.insert(page).second) continue;
+            // Publish clean state before removing host write permission so a concurrent
+            // fault triggered by mprotect always observes the page as clean.
+            cleans_.store(clean_.size(), std::memory_order_release);
+            if (mprotect(reinterpret_cast<void*>(page), kPage, host & ~PROT_WRITE) != 0) {
+                clean_.erase(page);
+                cleans_.store(clean_.size(), std::memory_order_release);
+            }
+        } else {
+            if (!clean_.count(page)) continue;
+            // Restore host write permission before clearing clean state so any thread that
+            // observes the page as no longer clean can immediately retry its store.
+            if (mprotect(reinterpret_cast<void*>(page), kPage, host) == 0) {
+                clean_.erase(page);
+                cleans_.store(clean_.size(), std::memory_order_release);
+            }
+        }
     }
-    cleans_ = clean_.size();
 }
 
 bool AddressSpace::clean(u64 addr) {
-    if (!cleans_) return false;
+    if (!cleans_.load(std::memory_order_acquire)) return false;
     std::lock_guard lk(mu_);
-    return clean_.count(align_down(addr, kPage));
+    return clean_.count(align_down(addr, kPage)) != 0;
+}
+
+AccessFault AddressSpace::classify_fault(u64 addr, bool write, bool exec) {
+    std::lock_guard lk(mu_);
+    const u64 page = align_down(addr, kPage);
+    auto it = regions_.upper_bound(page);
+    if (it == regions_.begin()) return AccessFault::Denied;
+    --it;
+    const Region& r = it->second;
+    if (r.end <= page || r.state != MEM_COMMIT || (r.prot & PAGE_GUARD)) return AccessFault::Denied;
+    const int host = host_prot(r.prot);
+    const bool ok = exec ? (host & PROT_EXEC) != 0 : write ? (host & PROT_WRITE) != 0 : (host & PROT_READ) != 0;
+    if (!ok) return AccessFault::Denied;
+    if (write && !clean_.empty() && clean_.count(page)) return AccessFault::CleanCode;
+    return AccessFault::Allowed;
 }
 
 std::vector<u64> AddressSpace::open_clean(u64 addr, u64 len) {
     std::vector<u64> pages;
-    if (!cleans_ || !len) return pages;
+    if (!len || !cleans_.load(std::memory_order_acquire)) return pages;
+    const u64 end = addr + len;
+    if (end < addr) return pages;
     std::lock_guard lk(mu_);
-    for (auto it = clean_.lower_bound(align_down(addr, kPage)); it != clean_.end() && *it < addr + len; ++it) pages.push_back(*it);
+    for (auto it = clean_.lower_bound(align_down(addr, kPage)); it != clean_.end() && *it < end; ++it) pages.push_back(*it);
     for (u64 p : pages) mark(p, kPage, false);
     return pages;
 }

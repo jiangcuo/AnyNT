@@ -173,6 +173,7 @@ static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const st
     proc->ctl = ctl;
     proc->image = image_information(sec.img);
     proc->image.TransferAddress = sec.img.image_base + sec.img.entry_rva;
+    proc->wow = sec.img.x86() && x86_allowed();
     ke::adopt_process(proc->pid, proc);
     th = std::make_shared<Thread>();
     th->tid = ready.tid;
