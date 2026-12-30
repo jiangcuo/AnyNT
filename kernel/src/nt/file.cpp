@@ -1370,7 +1370,7 @@ NTSYS(NtDeviceIoControlFile) {
 // of a symbolic link: flags, 1 relative; text}.
 
 static bool become(File& f, int flags) {  // the handle stays, for what is there now
-    const int fd = ::open(f.host_path.c_str(), flags | O_CLOEXEC);
+    const int fd = ::open(f.host_path.c_str(), flags | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     const bool ok = dup3(fd, f.fd, O_CLOEXEC) >= 0;
     ::close(fd);
