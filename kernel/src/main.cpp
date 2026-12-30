@@ -74,7 +74,7 @@ static u32 image_subsystem(const std::u16string& dos_path) {
     return nt_success(s) ? img.subsystem : 0;
 }
 
-int main(int argc, char** argv) {
+static int kernel_main_impl(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);  // a write to a closed pipe fails with EPIPE (STATUS_PIPE_BROKEN)
     // Raise soft NOFILE limit so large Windows apps (e.g. Visual Studio MEF/CLR) do not hit 1024 EMFILE.
     if (rlimit rl{}; getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
@@ -233,3 +233,17 @@ int main(int argc, char** argv) {
     trap_init();  // before any Windows code is mapped
     boot(spec);
 }
+
+namespace pn {
+
+[[noreturn]] void run_kernel_main(int argc, char** argv) {
+    g_config = BootConfig{};
+    g_verbose = 0;
+    log_set_prefix("");
+    fs_reset();
+    _exit(kernel_main_impl(argc, argv));
+}
+
+}  // namespace pn
+
+int main(int argc, char** argv) { return kernel_main_impl(argc, argv); }

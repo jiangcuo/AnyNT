@@ -2,17 +2,21 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
 
 #include "console.hpp"
+#include "fs.hpp"
 #include "log.hpp"
 #include "oldlinux.hpp"
 #include "vm.hpp"
@@ -235,10 +239,11 @@ std::vector<std::string> g_child_args;  // argv for a child kernel
 std::string g_self;                    // this kernel's executable
 int g_ctl = -1;                        // in a child: the control socket to the parent
 
-[[noreturn]] void exec_child(std::vector<int>& fds, const std::vector<std::string>& args) {
+[[noreturn]] void exec_child(std::vector<int>& fds, std::vector<std::string>& args) {
     // Move the descriptors to 0..n-1, above everything first so none is overwritten early.
     int n = static_cast<int>(fds.size());
-    for (int& fd : fds) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
+    for (int& fd : fds)
+        if (fd < n) fd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
     for (int k = 0; k < n; ++k) dup2(fds[k], k);  // dup2 clears close-on-exec
     close_from(n, win32k::kSessionFd, win32k::kSessionFdEnd);
     for (int sig : {SIGINT, SIGQUIT, SIGCHLD, SIGPIPE, SIGTTOU, SIGTTIN}) signal(sig, SIG_DFL);
@@ -246,8 +251,20 @@ int g_ctl = -1;                        // in a child: the control socket to the 
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, nullptr);
     std::vector<char*> argv;
-    for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    bool has_log = false;
+    for (auto& a : args) {
+        if (a == "--log") has_log = true;
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
     argv.push_back(nullptr);
+    // Run the child kernel directly in-process (bypassing execv) unless explicitly disabled
+    // or a parent-only --log fd was opened before zygote_start without a child --log to replace it.
+    const char* force_exec = std::getenv("POCKETNT_SPAWN_EXEC");
+    const bool want_exec = (force_exec && force_exec[0] == '1') || (log_fd() != 2 && !has_log);
+    if (!want_exec) {
+        prctl(PR_SET_NAME, "anynt");
+        run_kernel_main(static_cast<int>(argv.size()) - 1, argv.data());
+    }
     execv(g_self.c_str(), argv.data());
     _exit(127);
 }
@@ -318,6 +335,7 @@ struct Request {
     prctl(PR_SET_NAME, "zygote");
     for (int sig : {SIGINT, SIGQUIT, SIGHUP, SIGTSTP}) signal(sig, SIG_IGN);  // for the Windows processes
     signal(SIGCHLD, SIG_IGN);  // children are reaped automatically
+    bool prewarmed = false;
     for (;;) {
         std::string buf(64 << 10, '\0');
         std::vector<int> fds;
@@ -329,6 +347,13 @@ struct Request {
             continue;
         }
         std::memcpy(&r, buf.data(), sizeof r);
+        // Pre-warm read-only system directory listings and xattr probing lazily on the first child
+        // spawn so single-shot commands pay zero cost while child trees inherit warm COW caches.
+        if (r.what == Request::Child && !prewarmed) {
+            prewarmed = true;
+            fs_prewarm_system_dirs();
+            file_prewarm_xattr(fs_root());
+        }
         pid_t pid = fork();
         if (pid == 0) {
             ::close(sock);
@@ -349,6 +374,8 @@ struct Request {
                 args.emplace_back(buf.c_str() + at);
                 at += args.back().size() + 1;
             }
+            std::string().swap(buf);
+            std::vector<int>().swap(fds);
             exec_child(own, args);
         }
         int32_t reply = pid;
@@ -395,8 +422,11 @@ void zygote_start() {
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return;
     int size = 256 << 10;
     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+    std::fflush(nullptr);
     pid_t pid = fork();
     if (pid == 0) {
+        // Release the parent's session mapping so each forked child joins cleanly in session_init().
+        munmap(reinterpret_cast<void*>(win32k::g_session_base), win32k::kSessionSize);
         // The request socket; and what the session's processes share, but for what tells that one is alive.
         dup2(sv[1], 3);
         ::close(win32k::kLivenessFd);

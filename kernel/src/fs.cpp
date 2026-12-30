@@ -8,7 +8,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <mutex>
+#include <shared_mutex>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +19,11 @@ namespace pn {
 
 static std::string g_root;
 static std::vector<Volume> g_volumes = {{u'C', 3, "", u"Windows", false, true}, {u'Z', 9, "", u"Android", false, true}};
+
+void fs_reset() {
+    g_root.clear();
+    g_volumes = {{u'C', 3, "", u"Windows", false, true}, {u'Z', 9, "", u"Android", false, true}};
+}
 
 void fs_init(const std::string& root) {
     g_root = root;
@@ -65,7 +73,7 @@ std::u16string device_path(const std::u16string& path) {
 
 const std::string& fs_root() { return g_root; }
 
-static bool ieq(const std::u16string& a, const std::u16string& b) {
+static bool ieq(std::u16string_view a, std::u16string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         char16_t x = a[i], y = b[i];
@@ -76,20 +84,33 @@ static bool ieq(const std::u16string& a, const std::u16string& b) {
     return true;
 }
 
-static bool starts_with_i(const std::u16string& s, const std::u16string& prefix) {
+static bool starts_with_i(std::u16string_view s, std::u16string_view prefix) {
     return s.size() >= prefix.size() && ieq(s.substr(0, prefix.size()), prefix);
 }
 
-static std::u16string fold(std::u16string s) {
-    for (char16_t& c : s)
-        if (c >= u'a' && c <= u'z') c -= 32;
-    return s;
+// ASCII-only case folding directly on UTF-8 bytes: bytes 0x61..0x7A never appear inside
+// multi-byte UTF-8 sequences, so this is equivalent to folding UTF-16 while avoiding widen().
+static std::string fold_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out)
+        if (c >= 'a' && c <= 'z') c -= 32;
+    return out;
 }
 
-// inotify hears nothing of what others do behind FUSE, as in the phone's shared storage.
+static std::string join_path(const std::string& dir, const std::string& name) {
+    if (dir.empty() || dir == "/") return "/" + name;
+    std::string out;
+    out.reserve(dir.size() + 1 + name.size());
+    out.append(dir);
+    out.push_back('/');
+    out.append(name);
+    return out;
+}
+
+// inotify hears nothing of remote changes behind FUSE or NFS.
 static bool on_disk(const char* path) {
     struct statfs fs;
-    return statfs(path, &fs) == 0 && fs.f_type != 0x65735546 /*FUSE*/;
+    return statfs(path, &fs) == 0 && fs.f_type != 0x65735546 /*FUSE*/ && fs.f_type != 0x6969 /*NFS*/;
 }
 
 // The names in a directory, for as long as its modification time stands. Most lookups are for
@@ -103,11 +124,12 @@ struct Listing {
     ino_t ino = 0;
     bool settled = false;  // read long enough after the last change to have it all
     bool twins = false;    // there are names that differ in case only
+    bool pinned = false;   // prewarmed system directories kept across cache trims
     int watch = -1;
-    std::unordered_map<std::u16string, std::string> names;  // folded, and as they are
+    std::unordered_map<std::string, std::string> names;  // ASCII-folded UTF-8 -> real name
 
     void add(const char* name) {
-        auto [it, fresh] = names.emplace(fold(widen(name)), name);
+        auto [it, fresh] = names.emplace(fold_ascii(name), name);
         if (!fresh && it->second != name) twins = true;
     }
     bool read(const char* dir) {
@@ -119,23 +141,55 @@ struct Listing {
         closedir(d);
         return true;
     }
+    bool valid_for(const struct stat& sb) const {
+        if (dev != sb.st_dev || ino != sb.st_ino) return false;
+        if (watch >= 0) return true;
+        return settled && changed.tv_sec == sb.st_mtim.tv_sec && changed.tv_nsec == sb.st_mtim.tv_nsec;
+    }
 };
-static std::mutex g_listings_mu;
+static std::shared_mutex g_listings_mu;
 static std::unordered_map<std::string, Listing> g_listings;
 static std::unordered_map<int, std::string> g_watched;  // the directory of each watch
+static std::unordered_map<std::string, std::string> g_dir_alias;  // folded parent host path -> canonical host dir
+static std::atomic<size_t> g_watched_count{0};
 static int g_watcher = -1;
-constexpr size_t kLarge = 300;  // names, from which on a directory is watched
+constexpr size_t kLarge = 64;  // names, from which on a local directory is watched
+constexpr size_t kMaxWatched = 64;
+constexpr size_t kMaxListings = 2048;
+constexpr size_t kMaxDirAliases = 2048;
 
 static void unwatch(Listing& l) {
     if (l.watch < 0) return;
     inotify_rm_watch(g_watcher, l.watch);
     g_watched.erase(l.watch);
+    g_watched_count.store(g_watched.size(), std::memory_order_relaxed);
     l.watch = -1;
     l.settled = false;
 }
 
+static void record_dir_alias_locked(const std::string& raw_dir, const std::string& canon_dir) {
+    if (raw_dir.empty() || canon_dir.empty()) return;
+    if (g_dir_alias.size() >= kMaxDirAliases) g_dir_alias.clear();
+    g_dir_alias[fold_ascii(raw_dir)] = canon_dir;
+}
+
+static void evict_dir_locked(const std::string& dir) {
+    if (auto it = g_listings.find(dir); it != g_listings.end()) {
+        unwatch(it->second);
+        g_listings.erase(it);
+    }
+    for (auto it = g_dir_alias.begin(); it != g_dir_alias.end();) {
+        const std::string& v = it->second;
+        if (v == dir || (v.size() > dir.size() && v.compare(0, dir.size(), dir) == 0 && v[dir.size()] == '/'))
+            it = g_dir_alias.erase(it);
+        else
+            ++it;
+    }
+}
+
 // Brings the listings of watched directories up to date. The host's kernel queues what happened as it happens.
-static void hear_changes() {
+// Caller must hold unique_lock on g_listings_mu.
+static void hear_changes_locked() {
     if (g_watched.empty()) return;
     alignas(inotify_event) char buf[16384];
     for (ssize_t n; (n = ::read(g_watcher, buf, sizeof buf)) > 0;) {
@@ -156,52 +210,188 @@ static void hear_changes() {
             } else if (l.twins) {
                 unwatch(l);
             } else {
-                l.names.erase(fold(widen(e->name)));
+                l.names.erase(fold_ascii(e->name));
             }
         }
     }
 }
 
-// Finds the entry of dir whose name matches comp case-insensitively.
+static void maybe_hear_changes() {
+    if (g_watched_count.load(std::memory_order_relaxed) == 0) return;
+    std::unique_lock lk(g_listings_mu);
+    hear_changes_locked();
+}
+
+static bool is_settled_mtime(const timespec& mtim) {
+    timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    const int64_t age_ns = (now.tv_sec - mtim.tv_sec) * 1000000000ll + (now.tv_nsec - mtim.tv_nsec);
+    // Coarse 1-second timestamps need a 1s settle window; sub-second timestamps settle within ~15ms.
+    return age_ns > (mtim.tv_nsec == 0 ? 1'000'000'000ll : 15'000'000ll);
+}
+
+// Ensures `dir` is loaded and valid for `sb`, then looks up `comp` case-insensitively.
+// Crucially, opendir()/readdir() runs WITHOUT holding g_listings_mu so other threads never stall on I/O.
 static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
     const char* path = dir.empty() ? "/" : dir.c_str();
-    std::u16string want = fold(widen(comp));
-    std::lock_guard lk(g_listings_mu);
-    hear_changes();
-    if (g_listings.size() > 512) {
-        for (auto& [d, l] : g_listings) unwatch(l);
-        g_listings.clear();
+    std::string want = fold_ascii(comp);
+    maybe_hear_changes();
+    // Fast shared-lock check if already cached and valid for sb.
+    bool want_watch = false;
+    {
+        std::shared_lock lk(g_listings_mu);
+        if (auto it = g_listings.find(dir); it != g_listings.end()) {
+            if (it->second.valid_for(sb)) {
+                auto nit = it->second.names.find(want);
+                if (nit == it->second.names.end()) return false;
+                out = nit->second;
+                return true;
+            }
+            want_watch = it->second.watch < 0 && it->second.names.size() >= kLarge && g_watched.size() < kMaxWatched;
+        }
     }
-    Listing& l = g_listings[dir];
-    if (l.watch >= 0 && (l.dev != sb.st_dev || l.ino != sb.st_ino)) unwatch(l);  // another directory by that name
-    if (l.watch < 0 && (!l.settled || l.changed.tv_sec != sb.st_mtim.tv_sec || l.changed.tv_nsec != sb.st_mtim.tv_nsec)) {
-        // The watch comes first: what happens while the directory is read is then heard after it.
-        if (l.names.size() >= kLarge && on_disk(path)) {
-            if (g_watcher < 0) g_watcher = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-            if (g_watcher >= 0)
-                l.watch = inotify_add_watch(g_watcher, path, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR);
-            if (l.watch >= 0) {
-                // One directory has one watch, also when two paths lead there.
-                std::string& whose = g_watched[l.watch];
-                if (auto other = g_listings.find(whose); !whose.empty() && whose != dir && other != g_listings.end()) other->second.watch = -1, other->second.settled = false;
-                whose = dir;
+    // Cache miss or stale mtime: optionally attach inotify watch BEFORE reading so concurrent
+    // mutations during readdir() are queued, then perform opendir/readdir completely unlocked.
+    int new_watch = -1;
+    if (want_watch && on_disk(path)) {
+        std::unique_lock lk(g_listings_mu);
+        if (g_watcher < 0) g_watcher = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        if (g_watcher >= 0 && g_watched.size() < kMaxWatched) {
+            new_watch = inotify_add_watch(g_watcher, path, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR);
+        }
+    }
+    Listing fresh;
+    fresh.dev = sb.st_dev;
+    fresh.ino = sb.st_ino;
+    fresh.changed = sb.st_mtim;
+    fresh.settled = is_settled_mtime(sb.st_mtim);
+    if (!fresh.read(path)) {
+        if (new_watch >= 0) {
+            std::unique_lock lk(g_listings_mu);
+            inotify_rm_watch(g_watcher, new_watch);
+        }
+        return false;
+    }
+    bool hit = false;
+    if (auto nit = fresh.names.find(want); nit != fresh.names.end()) {
+        out = nit->second;
+        hit = true;
+    }
+    std::unique_lock lk(g_listings_mu);
+    if (g_listings.size() >= kMaxListings) {
+        for (auto it = g_listings.begin(); it != g_listings.end();) {
+            if (it->second.pinned) {
+                ++it;
+            } else {
+                unwatch(it->second);
+                it = g_listings.erase(it);
             }
         }
-        timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        l.dev = sb.st_dev;
-        l.ino = sb.st_ino;
-        l.changed = sb.st_mtim;
-        l.settled = (now.tv_sec - sb.st_mtim.tv_sec) * 1000000000ll + now.tv_nsec - sb.st_mtim.tv_nsec > 50000000;
-        if (!l.read(path)) {
-            unwatch(l);
-            return false;
+    }
+    Listing& l = g_listings[dir];
+    if (l.watch >= 0 && (l.dev != sb.st_dev || l.ino != sb.st_ino)) unwatch(l);
+    const bool keep_pinned = l.pinned;
+    if (new_watch >= 0) {
+        if (l.watch >= 0 && l.watch != new_watch) unwatch(l);
+        l.watch = new_watch;
+        std::string& whose = g_watched[l.watch];
+        if (auto other = g_listings.find(whose); !whose.empty() && whose != dir && other != g_listings.end())
+            other->second.watch = -1, other->second.settled = false;
+        whose = dir;
+        g_watched_count.store(g_watched.size(), std::memory_order_relaxed);
+    }
+    l.dev = fresh.dev;
+    l.ino = fresh.ino;
+    l.changed = fresh.changed;
+    l.settled = fresh.settled;
+    l.twins = fresh.twins;
+    l.pinned = keep_pinned;
+    l.names = std::move(fresh.names);
+    record_dir_alias_locked(dir, dir);
+    return hit;
+}
+
+void fs_prewarm_system_dirs() {
+    if (g_root.empty()) return;
+    const std::string dirs[] = {g_root, g_root + "/Windows", g_root + "/Windows/System32"};
+    for (const std::string& dir : dirs) {
+        struct stat sb{};
+        if (stat(dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) continue;
+        Listing fresh;
+        if (!fresh.read(dir.c_str())) continue;
+        fresh.dev = sb.st_dev;
+        fresh.ino = sb.st_ino;
+        fresh.changed = sb.st_mtim;
+        fresh.settled = is_settled_mtime(sb.st_mtim);
+        fresh.pinned = true;
+        std::unique_lock lk(g_listings_mu);
+        g_listings[dir] = std::move(fresh);
+        record_dir_alias_locked(dir, dir);
+    }
+}
+
+void fs_notify_create(const std::string& host_path) {
+    const size_t slash = host_path.rfind('/');
+    if (slash == std::string::npos || slash + 1 >= host_path.size()) return;
+    const std::string dir = slash == 0 ? "" : host_path.substr(0, slash);
+    const char* name = host_path.c_str() + slash + 1;
+    std::unique_lock lk(g_listings_mu);
+    if (auto it = g_listings.find(dir); it != g_listings.end() && it->second.watch < 0)
+        it->second.add(name);
+}
+
+void fs_notify_remove(const std::string& host_path, bool is_dir) {
+    const size_t slash = host_path.rfind('/');
+    if (slash == std::string::npos || slash + 1 >= host_path.size()) return;
+    const std::string dir = slash == 0 ? "" : host_path.substr(0, slash);
+    const std::string_view name(host_path.data() + slash + 1, host_path.size() - slash - 1);
+    std::unique_lock lk(g_listings_mu);
+    if (auto it = g_listings.find(dir); it != g_listings.end() && it->second.watch < 0) {
+        if (it->second.twins) it->second.settled = false;
+        else it->second.names.erase(fold_ascii(name));
+    }
+    if (is_dir) evict_dir_locked(host_path);
+}
+
+bool fs_find_in_dir(const std::string& dir, const std::string& name, std::string& out_real) {
+    const std::string key_dir = dir == "/" ? "" : dir;
+    std::string hint;
+    bool cached = false, twins = false;
+    maybe_hear_changes();
+    {
+        std::shared_lock lk(g_listings_mu);
+        if (auto it = g_listings.find(key_dir); it != g_listings.end()) {
+            cached = true;
+            twins = it->second.twins;
+            if (auto nit = it->second.names.find(fold_ascii(name)); nit != it->second.names.end()) hint = nit->second;
         }
     }
-    auto it = l.names.find(want);
-    if (it == l.names.end()) return false;
-    out = it->second;
-    return true;
+    struct stat sb{};
+    if (!hint.empty()) {
+        const std::string& cand = (twins && hint != name) ? name : hint;
+        if (lstat(join_path(key_dir, cand).c_str(), &sb) == 0) {
+            out_real = cand;
+            return true;
+        }
+    }
+    if (!cached) {
+        if (lstat(join_path(key_dir, name).c_str(), &sb) == 0) {
+            out_real = name;
+            return true;
+        }
+    }
+    struct stat parent{};
+    if (stat(key_dir.empty() ? "/" : key_dir.c_str(), &parent) != 0) return false;
+    return find_entry(key_dir, parent, name, out_real);
+}
+
+int fs_dir_has_entry_cached(const std::string& dir, const struct stat& sb, const char* name) {
+    const std::string key_dir = dir == "/" ? "" : dir;
+    maybe_hear_changes();
+    std::shared_lock lk(g_listings_mu);
+    auto it = g_listings.find(key_dir);
+    if (it == g_listings.end() || !it->second.valid_for(sb)) return -1;
+    return it->second.names.count(fold_ascii(name)) ? 1 : 0;
 }
 
 static bool device_name(const std::u16string& name, std::u16string& dev) {
@@ -313,8 +503,7 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     if (wincredui_own) comps[2] = u"wincredui.dll";
     const bool wincredui = system && ieq(comps[2], u"wincredui.dll");
 
-    // Let the host walk the whole path once when the spelling matches. On a miss
-    // we still need to resolve case and distinguish a missing leaf from a missing parent.
+    // Fast path using cached canonical parent directory + optimistic spelling hint.
     std::string cur = volume->host == "/" && !comps.empty() ? "" : volume->host;
     for (const auto& comp : comps) {
         cur += '/';
@@ -324,32 +513,93 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     struct stat local;
     struct stat& sb = info ? *info : local;
     out.parent_exists = true;
-    bool found = lstat(cur.c_str(), &sb) == 0;
-    if (!found && !comps.empty()) {
-        // Often only the leaf is missing or has different case. If the parent
-        // matches, use its metadata for the directory listing straight away.
-        std::string dir = cur.substr(0, cur.rfind('/'));
-        struct stat parent;
-        bool have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
-        if (!have_parent) cur = volume->host;
-        for (size_t k = have_parent ? comps.size() - 1 : 0; k < comps.size(); ++k) {
-            std::string name = narrow(comps[k]);
+    bool found = false;
+    if (comps.empty()) {
+        found = lstat(cur.c_str(), &sb) == 0;
+    } else {
+        const size_t slash = cur.rfind('/');
+        const std::string raw_dir = cur.substr(0, slash);
+        const std::string leaf = cur.substr(slash + 1);
+        std::string canon_dir = raw_dir;
+        std::string hint;
+        bool dir_cached = false, dir_twins = false, used_alias = false;
+        maybe_hear_changes();
+        {
+            std::shared_lock lk(g_listings_mu);
+            auto lit = g_listings.find(raw_dir);
+            if (lit == g_listings.end()) {
+                if (auto ait = g_dir_alias.find(fold_ascii(raw_dir)); ait != g_dir_alias.end()) {
+                    canon_dir = ait->second;
+                    used_alias = true;
+                    lit = g_listings.find(canon_dir);
+                }
+            }
+            if (lit != g_listings.end()) {
+                dir_cached = true;
+                dir_twins = lit->second.twins;
+                if (auto nit = lit->second.names.find(fold_ascii(leaf)); nit != lit->second.names.end())
+                    hint = nit->second;
+            }
+        }
+        if (!hint.empty()) {
+            const std::string& cand = (dir_twins && hint != leaf) ? leaf : hint;
+            std::string probe = join_path(canon_dir, cand);
+            if (lstat(probe.c_str(), &sb) == 0) {
+                cur = std::move(probe);
+                found = true;
+            }
+        } else if (!dir_cached) {
+            // Directory not in cache yet: let the host resolve the whole path in one lstat.
+            std::string probe = used_alias ? join_path(canon_dir, leaf) : cur;
+            if (lstat(probe.c_str(), &sb) == 0) {
+                cur = std::move(probe);
+                found = true;
+            }
+        }
+        if (!found) {
+            // Either the leaf is absent / different case, or a cached parent directory went stale.
+            std::string dir = canon_dir;
+            struct stat parent;
+            bool have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0 && S_ISDIR(parent.st_mode);
+            if (!have_parent && (used_alias || dir_cached)) {
+                std::unique_lock lk(g_listings_mu);
+                evict_dir_locked(canon_dir);
+                if (used_alias) g_dir_alias.erase(fold_ascii(raw_dir));
+            }
             if (!have_parent) {
-                dir = cur == "/" ? "" : cur;
-                cur = dir + "/" + name;
-                found = lstat(cur.c_str(), &sb) == 0;
-                if (found) continue;
-                have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
+                cur = volume->host;
+            } else {
+                cur = join_path(dir, leaf);
             }
-            std::string real;
-            if (!have_parent || !find_entry(dir, parent, name, real)) {
-                out.host = std::move(cur);
-                out.parent_exists = k + 1 == comps.size();
-                return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
+            for (size_t k = have_parent ? comps.size() - 1 : 0; k < comps.size(); ++k) {
+                std::string name = k + 1 == comps.size() ? leaf : narrow(comps[k]);
+                if (!have_parent) {
+                    dir = cur == "/" ? "" : cur;
+                    cur = join_path(dir, name);
+                    found = lstat(cur.c_str(), &sb) == 0;
+                    if (found) {
+                        if (k + 2 == comps.size() && S_ISDIR(sb.st_mode)) {
+                            std::unique_lock lk(g_listings_mu);
+                            record_dir_alias_locked(raw_dir, cur);
+                        }
+                        continue;
+                    }
+                    have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0 && S_ISDIR(parent.st_mode);
+                }
+                std::string real;
+                if (!have_parent || !find_entry(dir, parent, name, real)) {
+                    out.host = std::move(cur);
+                    out.parent_exists = k + 1 == comps.size();
+                    return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
+                }
+                cur = join_path(dir, real);
+                have_parent = false;
+                if (k + 2 == comps.size()) {
+                    std::unique_lock lk(g_listings_mu);
+                    record_dir_alias_locked(raw_dir, cur);
+                }
+                if (k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
             }
-            cur = dir + "/" + real;
-            have_parent = false;
-            if (k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
         }
     }
     Link link;

@@ -70,6 +70,8 @@ bool decode_spec(const std::string& data, BootSpec& s);
 // Starts the zygote, which starts the session's processes: once, by the one that makes the session, before the
 // seccomp filter and before any thread.
 void zygote_start();
+// Entry point invoked inside a child forked from the zygote (bypassing execv()).
+[[noreturn]] void run_kernel_main(int argc, char** argv);
 // kernel_args are the options every child kernel gets (root, log, verbosity...).
 void spawn_init(const std::vector<std::string>& kernel_args);
 

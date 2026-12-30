@@ -13,6 +13,9 @@
 namespace pn {
 
 void fs_init(const std::string& root);
+void fs_reset();
+void fs_prewarm_system_dirs();
+void file_prewarm_xattr(const std::string& root);
 const std::string& fs_root();
 
 struct Volume {
@@ -49,6 +52,13 @@ struct ResolvedPath {
 // If out.exists, info receives the metadata of the resolved host file.
 // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
 NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr);
+// Keeps the in-process directory cache coherent after local filesystem mutations.
+void fs_notify_create(const std::string& host_path);
+void fs_notify_remove(const std::string& host_path, bool is_dir = false);
+// Case-insensitive lookup of a single entry inside a canonical host directory.
+bool fs_find_in_dir(const std::string& dir, const std::string& name, std::string& out_real);
+// Checks cached directory listings for `name` without extra syscalls: 1=present, 0=absent, -1=unknown.
+int fs_dir_has_entry_cached(const std::string& dir, const struct stat& sb, const char* name);
 // Links that Windows' programs make, junctions and symbolic links, are symbolic links of the host's, so that it follows them.
 // Those of the host's own are not shown as links. What tells them apart is the way the target is written: "//x" is a junction
 // to /x, "///x" a symbolic link to it, "./x" a relative one; one to a directory ends with a slash.
