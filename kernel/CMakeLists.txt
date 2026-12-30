@@ -42,6 +42,11 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
 endif()
 add_executable(pocketnt ${POCKETNT_SOURCES})
 set_target_properties(pocketnt PROPERTIES OUTPUT_NAME "anynt")
+if(NOT ANDROID)
+  # Ubuntu 24.04+ / Fedora GCC enable _FORTIFY_SOURCE=2/3 by default, turning siglongjmp() into glibc's
+  # __longjmp_chk(), which aborts when jumping off a signal alternate stack (SS_AUTODISARM sigaltstack).
+  target_compile_options(pocketnt PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch64|loong64")
   target_include_directories(pocketnt PRIVATE "${BOX64_EMBED_DIR}")
