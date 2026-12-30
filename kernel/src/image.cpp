@@ -9,6 +9,9 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/statfs.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -466,47 +469,89 @@ struct Origin {
     u64 base;
     u64 device, inode, size;
     i64 changed_s, changed_ns;
+    i64 modified_s, modified_ns;
     u32 image_size, path_len;
 };
-constexpr char kOriginMagic[8] = {'P', 'N', 'T', 'I', 'M', 'G', '0', '1'};
-constexpr char kOriginMagicPieces[8] = {'P', 'N', 'T', 'I', 'M', 'P', '0', '1'};  // made where atomics are replaced
+#if defined(POCKETNT_X64_GUEST)
+constexpr char kOriginMagic[8] = {'P', 'N', 'T', 'I', 'X', '6', '0', '2'};
+constexpr char kOriginMagicPieces[8] = {'P', 'N', 'T', 'I', 'X', '6', '0', '2'};
+#else
+constexpr char kOriginMagic[8] = {'P', 'N', 'T', 'I', 'A', '6', '0', '2'};
+constexpr char kOriginMagicPieces[8] = {'P', 'N', 'T', 'P', 'A', '6', '0', '2'};  // made where atomics are replaced
+#endif
 // Where they go: above what programs usually get, and the session (win32k::g_session_base).
 constexpr u64 kSharedLow = 0x2000000000, kSharedHigh = 0x2F00000000;
-constexpr u64 kSharedLimit = 1ull << 30;  // Keep the on-disk image cache below 1 GiB.
+constexpr u64 kSharedLimit = 2ull << 30;  // Keep the on-disk image cache below 2 GiB.
+constexpr u32 kMinSharedImageSize = 64 * 1024;  // Skip tiny stubs/shims (< 64 KiB).
 
 std::string g_images;  // the directory; empty: none
-std::vector<std::string> g_installed;  // the directories whose images are kept
 
 bool origin_of(int fd, const std::string& path, Origin& o) {
     struct stat sb;
-    if (fstat(fd, &sb) != 0) return false;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
     std::memset(&o, 0, sizeof o);
     std::memcpy(o.magic, no_atomics() ? kOriginMagicPieces : kOriginMagic, 8);
     o.device = sb.st_dev, o.inode = sb.st_ino, o.size = static_cast<u64>(sb.st_size);
     o.changed_s = sb.st_ctim.tv_sec, o.changed_ns = sb.st_ctim.tv_nsec;
+    o.modified_s = sb.st_mtim.tv_sec, o.modified_ns = sb.st_mtim.tv_nsec;
     o.path_len = static_cast<u32>(path.size());
     return true;
 }
 
 bool same_origin(const Origin& a, const Origin& b) {
     return !std::memcmp(a.magic, b.magic, 8) && a.device == b.device && a.inode == b.inode && a.size == b.size &&
-           a.changed_s == b.changed_s && a.changed_ns == b.changed_ns && a.path_len == b.path_len;
+           a.changed_s == b.changed_s && a.changed_ns == b.changed_ns &&
+           a.modified_s == b.modified_s && a.modified_ns == b.modified_ns && a.path_len == b.path_len;
 }
 
-std::string shared_name(const std::string& path, bool ec = g_ec) {
-    u64 h = 0xCBF29CE484222325;
-    for (unsigned char c : path) h = (h ^ c) * 0x100000001B3;
+u64 shared_hash(const std::string& path, bool ec = g_ec) {
+    u64 h = 0xCBF29CE484222325ull;
+    for (unsigned char c : path) h = (h ^ c) * 0x100000001B3ull;
     if (ec) h = ~h;  // the view for x64 programs is a file of its own
+    return h;
+}
+
+std::string shared_name_from_hash(u64 h) {
     char name[24];
     std::snprintf(name, sizeof name, "/%016llx", static_cast<unsigned long long>(h));
     return g_images + name;
+}
+
+std::string shared_name(const std::string& path, bool ec = g_ec) {
+    return shared_name_from_hash(shared_hash(path, ec));
+}
+
+bool is_temp_nt_path(const std::u16string& nt_path) {
+    if (nt_path.empty()) return false;
+    std::string ascii;
+    ascii.reserve(nt_path.size());
+    for (char16_t c : nt_path) {
+        if (c >= u'a' && c <= u'z') ascii.push_back(static_cast<char>(c - u'a' + u'A'));
+        else if (c < 128) ascii.push_back(static_cast<char>(c));
+        else ascii.push_back('_');
+    }
+    return ascii.find("\\WINDOWS\\TEMP\\") != std::string::npos ||
+           ascii.find("\\APPDATA\\LOCAL\\TEMP\\") != std::string::npos ||
+           ascii.find("\\LOCAL SETTINGS\\TEMP\\") != std::string::npos ||
+           ascii.find("\\Z:\\TMP\\") != std::string::npos ||
+           ascii.find("\\Z:\\VAR\\TMP\\") != std::string::npos;
+}
+
+bool is_cacheable(const Section& sec) {
+    if (sec.fd < 0 || sec.host_path.empty()) return false;
+    if (std::max<u32>(sec.img.file_size, sec.img.size_of_image) < kMinSharedImageSize) return false;
+    if (sec.host_path.compare(0, 6, "/proc/") == 0 || sec.host_path.compare(0, 5, "/dev/") == 0) return false;
+    if (!g_images.empty() && sec.host_path.size() > g_images.size() &&
+        sec.host_path.compare(0, g_images.size(), g_images) == 0 && sec.host_path[g_images.size()] == '/')
+        return false;
+    return !is_temp_nt_path(sec.nt_path);
 }
 
 // The next address for an image, for good: they do not overlap until all have been given out.
 u64 new_base(u64 size) {
     int fd = ::open((g_images + "/next").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return 0;
-    flock(fd, LOCK_EX);
+    while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
     u64 next = 0;
     if (pread(fd, &next, sizeof next, 0) != sizeof next || next < kSharedLow || next + size > kSharedHigh) {
         u32 r = 0;
@@ -522,7 +567,8 @@ u64 new_base(u64 size) {
 int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
     const ImageInfo& img = sec.img;
     const u64 size = align_up(img.size_of_image, kPage);
-    const bool moves = img.reloc_rva && img.reloc_size;
+    // Only relocate into the >4 GiB shared VA pool when relocatable and LARGE_ADDRESS_AWARE.
+    const bool moves = img.reloc_rva && img.reloc_size && (img.characteristics & 0x0020);
     o.image_size = img.size_of_image;
     void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return -1;
@@ -553,10 +599,10 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
         }
     }
     munmap(p, size);
-    // What it was made from is written last, when the rest is safe.
+    // Regenerable cache: atomic rename publishes the completed image without an fdatasync stall.
     std::string tail(reinterpret_cast<char*>(&o), sizeof o);
     tail += sec.host_path;
-    ok = ok && tail.size() <= kPage && fdatasync(fd) == 0 &&
+    ok = ok && tail.size() <= kPage &&
          pwrite(fd, tail.data(), tail.size(), static_cast<off_t>(end_of_all)) == static_cast<ssize_t>(tail.size()) &&
          rename(temp.c_str(), name.c_str()) == 0;
     if (!ok && fd >= 0) {
@@ -567,31 +613,53 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
     return fd;
 }
 
+int try_open_shared(const Section& sec, const std::string& name, Origin& o) {
+    int fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat sb;
+    const size_t need = sizeof(Origin) + sec.host_path.size();
+    char tail[kPage];
+    if (need <= kPage && fstat(fd, &sb) == 0 &&
+        sb.st_size >= static_cast<off_t>(align_up(sec.img.size_of_image, kPage) + kPage) &&
+        pread(fd, tail, need, sb.st_size - static_cast<off_t>(kPage)) == static_cast<ssize_t>(need)) {
+        Origin there;
+        std::memcpy(&there, tail, sizeof there);
+        if (same_origin(o, there) && there.image_size == sec.img.size_of_image &&
+            std::memcmp(tail + sizeof there, sec.host_path.data(), sec.host_path.size()) == 0) {
+            const time_t now = time(nullptr);
+            if (now < sb.st_mtime || now - sb.st_mtime > 3600) {
+                timespec used[2] = {{0, UTIME_OMIT}, {now, 0}};
+                futimens(fd, used);
+            }
+            o = there;
+            return fd;
+        }
+    }
+    ::close(fd);
+    return -1;
+}
+
 int shared_image(const Section& sec, Origin& o) {
     if (g_images.empty() || !sec.img.wide || sec.img.size_of_image < kPage) return -1;
-    bool installed = false;
-    for (auto& d : g_installed) installed |= sec.host_path.compare(0, d.size(), d) == 0;
-    if (!installed || !origin_of(sec.fd, sec.host_path, o)) return -1;
-    const std::string name = shared_name(sec.host_path);
-    int fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        Origin there;
-        struct stat sb;
-        if (fstat(fd, &sb) == 0 && sb.st_size >= static_cast<off_t>(align_up(sec.img.size_of_image, kPage) + kPage) &&
-            pread(fd, &there, sizeof there, sb.st_size - static_cast<off_t>(kPage)) == sizeof there &&
-            there.path_len <= kPage - sizeof there && same_origin(o, there) && there.image_size == sec.img.size_of_image) {
-            std::string from(there.path_len, '\0');
-            if (pread(fd, from.data(), from.size(), sb.st_size - static_cast<off_t>(kPage) + sizeof there) ==
-                    static_cast<ssize_t>(from.size()) && from == sec.host_path) {
-                timespec used[2] = {{0, UTIME_OMIT}, {time(nullptr), 0}};
-                futimens(fd, used);
-                o = there;
-                return fd;
-            }
+    if (!is_cacheable(sec) || !origin_of(sec.fd, sec.host_path, o)) return -1;
+    const u64 h = shared_hash(sec.host_path);
+    const std::string name = shared_name_from_hash(h);
+    if (int fd = try_open_shared(sec, name, o); fd >= 0) return fd;
+
+    // Serialize cold cache builds per 64-way hash shard so parallel processes build each DLL once.
+    char lock_name[24];
+    std::snprintf(lock_name, sizeof lock_name, "/lock.%02x", static_cast<unsigned>(h & 0x3Fu));
+    int lfd = ::open((g_images + lock_name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd >= 0) {
+        while (flock(lfd, LOCK_EX) != 0 && errno == EINTR) {}
+        if (int fd = try_open_shared(sec, name, o); fd >= 0) {
+            ::close(lfd);
+            return fd;
         }
-        ::close(fd);
     }
-    return make_shared_image(sec, name, o);
+    int fd = make_shared_image(sec, name, o);
+    if (lfd >= 0) ::close(lfd);
+    return fd;
 }
 
 NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_for, u64& base, u64 below) {
@@ -615,6 +683,17 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
     // Code first: it stays as it is in the file.
     for (auto& sc : img.sections)
         if (runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
+    bool ro_already = (at == made_for);
+    if (ro_already) {
+        u64 prev_end = align_up(img.size_of_headers, kPage);
+        for (const auto& sc : img.sections) {
+            if ((sc.va & (kPage - 1)) != 0 || sc.va < prev_end) {
+                ro_already = false;
+                break;
+            }
+            prev_end = align_up(u64{sc.va} + std::max(sc.vsize, sc.raw_size), kPage);
+        }
+    }
     if (at != made_for) {
         u64 b = at, n = img.size_of_headers;
         u32 old;
@@ -645,8 +724,12 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
         b = at, n = img.size_of_headers;
         as.protect(b, n, PAGE_READONLY, old);
     }
-    for (auto& sc : img.sections)
-        if (!runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
+    for (auto& sc : img.sections) {
+        if (runs_code(sc)) continue;
+        const u32 prot = section_protection(sc.chars);
+        if (ro_already && prot == PAGE_READONLY) continue;
+        protect_section(at, img, sc, prot);
+    }
     if (g_ec) ec_mark_image(at);
     base = at;
     return st::SUCCESS;
@@ -708,12 +791,33 @@ void tidy_shared_images() {
 }  // namespace
 
 void images_init(const std::string& root, bool tidy) {
+    g_images.clear();
     if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
-    g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
-    if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
-    for (const char* d : {"/Windows/", "/Program Files/", "/Program Files (x86)/", "/Program Files (Arm)/",
-                          "/Users/user/AppData/Local/Programs/", "/Users/user/AppData/Local/Apps/2.0/"})
-        g_installed.push_back(root + d);
+    if (const char* dir = std::getenv("POCKETNT_IMAGES_DIR"); dir && *dir) {
+        g_images = dir;
+    } else {
+        bool is_nfs = false;
+#if defined(__linux__)
+        struct statfs sfs{};
+        if (statfs(root.c_str(), &sfs) == 0 && static_cast<unsigned long>(sfs.f_type) == 0x6969ul) is_nfs = true;
+#endif
+        if (is_nfs) {
+            u64 h = 0xCBF29CE484222325ull;
+            for (unsigned char c : root) h = (h ^ c) * 0x100000001B3ull;
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "/tmp/anynt-images-%u-%016llx%s",
+                          static_cast<unsigned>(getuid()), static_cast<unsigned long long>(h),
+                          old_cpu() ? "-old-cpu" : "");
+            g_images = buf;
+        } else {
+            g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
+        }
+    }
+    if (mkdir(g_images.c_str(), 0700) != 0) {
+        struct stat sb{};
+        if (errno != EEXIST || lstat(g_images.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode) || sb.st_uid != getuid())
+            return g_images.clear();
+    }
     if (tidy) tidy_shared_images();
 }
 
