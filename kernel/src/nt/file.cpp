@@ -850,8 +850,18 @@ NTSYS(NtSetInformationFile) {
             f->set_pos(*gp<u64>(buf));
             break;
         }
-        case 19:   // FileAllocationInformation
+        case 19: {  // FileAllocationInformation: shrinks EOF when AllocationSize < current file size
+            if (c.arg32(3) < 8) return st::INFO_LENGTH_MISMATCH;
+            int64_t alloc = *gp<int64_t>(buf);
+            if (alloc < 0) return st::INVALID_PARAMETER;
+            struct stat sb {};
+            if (!f->directory && f->fd >= 0 && fstat(f->fd, &sb) == 0 && alloc < sb.st_size) {
+                PN_TRACE("    %s: alloc shrink to %lld", f->host_path.c_str(), (long long)alloc);
+                if (ftruncate(f->fd, alloc) != 0) return errno_status(errno);
+                f->changed = true;
+            }
             break;
+        }
         case 20:   // FileEndOfFileInformation
             PN_TRACE("    %s: end at %lld", f->host_path.c_str(), (long long)*gp<int64_t>(buf));
             if (ftruncate(f->fd, *gp<int64_t>(buf)) != 0) return errno_status(errno);
@@ -1605,6 +1615,12 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
             auto f = file_of(file_handle, s);
             if (!f) return s;
             if (!disc_fill(f->host_path)) return 0xC0000006 /* STATUS_IN_PAGE_ERROR */;
+            // Shared writable sections require write access on the backing file; copy-on-write uses MAP_PRIVATE.
+            const u32 base_prot = prot & 0xFF;
+            if (base_prot == PAGE_READWRITE || base_prot == PAGE_EXECUTE_READWRITE) {
+                const int fl = f->fd >= 0 ? fcntl(f->fd, F_GETFL) : -1;
+                if (!wants_write(f->access) || fl < 0 || (fl & O_ACCMODE) == O_RDONLY) return st::ACCESS_DENIED;
+            }
             struct stat sb;
             fstat(f->fd, &sb);
             if (!size) size = sb.st_size;
@@ -1736,6 +1752,10 @@ static NTSTATUS map_view(Call& c, u64 sh, u64 ph, u64 base_ptr, u64 zero_bits, u
     if (!size) size = sec->size - offset;
     size += offset - aligned_off;
     bool shared = !(prot & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY));
+    const u32 base_prot = prot & 0xFF;
+    if (shared && (base_prot == PAGE_READWRITE || base_prot == PAGE_EXECUTE_READWRITE) &&
+        sec->fd >= 0 && (fcntl(sec->fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
+        return st::ACCESS_DENIED;
     // A view may be longer than its section only when the rest is just reserved.
     u64 there = align_up(sec->size, kPage), committed = 0;
     if (aligned_off + size > there) {
