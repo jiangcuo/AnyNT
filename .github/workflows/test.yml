@@ -1,4 +1,4 @@
-name: ARM64 Rust Benchmark Test
+name: Rust Benchmark Test (ARM64 & x86_64)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         default: "16.0.0"
         type: string
       rust_version:
-        description: "Rust toolchain version (identical across all 3 jobs)"
+        description: "Rust toolchain version (identical across all 6 jobs)"
         required: false
         default: "1.101.0"
         type: string
@@ -18,6 +18,7 @@ on:
     paths:
       - "kernel/**"
       - "setup/**"
+      - "scripts/get_windows.py"
       - ".github/workflows/test.yml"
 
 permissions:
@@ -30,13 +31,14 @@ concurrency:
 env:
   RIPGREP_TAG: ${{ inputs.ripgrep_tag || '16.0.0' }}
   RUST_VERSION: ${{ inputs.rust_version || '1.101.0' }}
-  RUST_TARGET: aarch64-pc-windows-gnullvm
 
 jobs:
   linux-arm64-cross:
     name: Linux ARM64 Cross (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
+    env:
+      RUST_TARGET: aarch64-pc-windows-gnullvm
     steps:
       - name: Install Rust toolchain & Windows ARM64 self-contained libs
         shell: bash
@@ -115,6 +117,7 @@ jobs:
 
           result = {
               "group": "linux-arm64-cross",
+              "arch": "arm64",
               "runner": "ubuntu-24.04-arm",
               "host_cpu": host_cpu(),
               "rust_version": subprocess.check_output(["rustc", "--version"], text=True).strip(),
@@ -134,7 +137,7 @@ jobs:
           print(json.dumps(result, indent=2))
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: result-linux-arm64-cross
@@ -145,8 +148,10 @@ jobs:
     name: Linux ARM64 + AnyNT (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
+    env:
+      RUST_TARGET: aarch64-pc-windows-gnullvm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Tree check & build AnyNT + pntsetup
         shell: bash
@@ -165,7 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.yama.ptrace_scope=0
-          python3 scripts/get_windows.py en windows.esd
+          python3 scripts/get_windows.py --arch arm64 en windows.esd
           edition=$(./build/pntsetup list windows.esd | awk -F'\t' '$2 == "Professional" && $5 == "12" && $7 == "Client" { print $1; exit }')
           echo "Selected Windows 11 ARM64 edition index: ${edition}"
           test -n "${edition}"
@@ -198,7 +203,8 @@ jobs:
           test -f "$RUST_DIR/lib/rustlib/${RUST_TARGET}/lib/self-contained/libkernel32.a"
 
           python3 - <<'PY'
-          import pathlib
+          import os, pathlib
+          target = os.environ["RUST_TARGET"]
           lines = [
               "@echo off",
               "setlocal",
@@ -206,7 +212,7 @@ jobs:
               r"set CARGO_HOME=C:\bench\cargo_home",
               r"set TEMP=C:\bench\tmp",
               r"set TMP=C:\bench\tmp",
-              r"set RUSTFLAGS=-C linker=C:\bench\rust\lib\rustlib\aarch64-pc-windows-gnullvm\bin\rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes",
+              rf"set RUSTFLAGS=-C linker=C:\bench\rust\lib\rustlib\{target}\bin\rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes",
               "%*",
               "exit /b %ERRORLEVEL%",
           ]
@@ -217,7 +223,7 @@ jobs:
           POCKETNT_GPU=0 ./build/anynt --root rootfs --no-console --cwd 'C:\bench\ripgrep' \
             cmd.exe /c 'C:\bench\run.cmd cargo fetch --locked'
 
-      - name: Benchmark ripgrep build, test, and run inside AnyNT
+      - name: Benchmark ripgrep build, test, and run inside AnyNT (ARM64)
         shell: bash
         run: |
           set -euo pipefail
@@ -293,6 +299,7 @@ jobs:
 
           result = {
               "group": "linux-arm64-anynt",
+              "arch": "arm64",
               "runner": "ubuntu-24.04-arm",
               "host_cpu": host_cpu(),
               "rust_version": rustc_ver,
@@ -312,7 +319,7 @@ jobs:
           print(json.dumps(result, indent=2))
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: result-linux-arm64-anynt
@@ -323,8 +330,10 @@ jobs:
     name: Native Windows 11 ARM64 (windows-11-arm)
     runs-on: windows-11-arm
     timeout-minutes: 45
+    env:
+      RUST_TARGET: aarch64-pc-windows-gnullvm
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -391,10 +400,10 @@ jobs:
           set CARGO_HOME=C:\bench\cargo_home
           set TEMP=C:\bench\tmp
           set TMP=C:\bench\tmp
-          set RUSTFLAGS=-C linker=C:\bench\rust\lib\rustlib\aarch64-pc-windows-gnullvm\bin\rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes
+          set RUSTFLAGS=-C linker=C:\bench\rust\lib\rustlib\__TARGET__\bin\rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes
           %*
           exit /b %ERRORLEVEL%
-          '@ | Set-Content -Encoding ASCII "$bench\run.cmd"
+          '@.Replace('__TARGET__', $env:RUST_TARGET) | Set-Content -Encoding ASCII "$bench\run.cmd"
 
           git clone -c core.autocrlf=false --depth 1 --branch "$env:RIPGREP_TAG" https://github.com/BurntSushi/ripgrep.git "$bench\ripgrep"
           cmd.exe /c "cd /d C:\bench\ripgrep && C:\bench\run.cmd cargo fetch --locked"
@@ -465,6 +474,7 @@ jobs:
 
           result = {
               "group": "windows-11-arm-native",
+              "arch": "arm64",
               "runner": "windows-11-arm",
               "host_cpu": os.environ.get("BENCH_HOST_CPU", f"ARM64 ({os.cpu_count()} vCPUs)"),
               "rust_version": rustc_ver,
@@ -485,31 +495,510 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: result-windows-11-arm-native
           path: results/windows-11-arm-native.json
           retention-days: 7
 
+  linux-x64-cross:
+    name: Linux x64 Cross (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUST_TARGET: x86_64-pc-windows-gnullvm
+    steps:
+      - name: Install Rust toolchain & Windows x64 self-contained libs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --no-self-update
+          rustup default "${RUST_VERSION}"
+          rustup target add "${RUST_TARGET}"
+          SYSROOT="$(rustc --print sysroot)"
+          MINGW_DIR="$HOME/rust-mingw"
+          mkdir -p "$MINGW_DIR"
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://static.rust-lang.org/dist/rust-mingw-${RUST_VERSION}-${RUST_TARGET}.tar.xz" \
+            | tar -xJf - --strip-components=2 -C "$MINGW_DIR" \
+              "rust-mingw-${RUST_VERSION}-${RUST_TARGET}/rust-mingw"
+          SELF_CONTAINED="${MINGW_DIR}/lib/rustlib/${RUST_TARGET}/lib/self-contained"
+          LLD="${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$LLD"
+          test -f "${SELF_CONTAINED}/libkernel32.a"
+          {
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=${LLD}"
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS=-C linker-flavor=ld.lld -C link-self-contained=yes -L native=${SELF_CONTAINED}"
+          } >> "$GITHUB_ENV"
+          rustc --version
+          cargo --version
+
+      - name: Clone ripgrep & fetch crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone -c core.autocrlf=false --depth 1 --branch "${RIPGREP_TAG}" https://github.com/BurntSushi/ripgrep.git "$HOME/ripgrep"
+          cd "$HOME/ripgrep"
+          cargo fetch --locked --target "${RUST_TARGET}"
+
+      - name: Benchmark Linux x64 cross-compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          python3 - <<'PY'
+          import json, os, pathlib, statistics, subprocess, time
+
+          repo = pathlib.Path.home() / "ripgrep"
+          target = os.environ["RUST_TARGET"]
+
+          def timed(cmd, cwd=repo):
+              t0 = time.perf_counter()
+              subprocess.run(cmd, cwd=cwd, check=True)
+              return time.perf_counter() - t0
+
+          def host_cpu():
+              model = "unknown"
+              try:
+                  out = subprocess.check_output(["lscpu"], text=True)
+                  for line in out.splitlines():
+                      if line.startswith("Model name:"):
+                          model = line.split(":", 1)[1].strip()
+                          break
+              except Exception:
+                  pass
+              return f"{model} ({os.cpu_count()} vCPUs)"
+
+          ver_ms = [timed(["rustc", "--version"]) * 1000.0 for _ in range(3)]
+          clean_s = timed(["cargo", "build", "--release", "--offline", "--locked", "--target", target])
+
+          main_rs = repo / "crates/core/main.rs"
+          main_rs.write_text(main_rs.read_text(encoding="utf-8") + "\n// bench incremental\n", encoding="utf-8")
+          incr_s = timed(["cargo", "build", "--release", "--offline", "--locked", "--target", target])
+
+          test_compile_s = timed(["cargo", "test", "--no-run", "--offline", "--locked", "--target", target])
+
+          rg_exe = repo / "target" / target / "release" / "rg.exe"
+          file_out = subprocess.check_output(["file", str(rg_exe)], text=True).strip()
+          print("Built artifact:", file_out)
+          assert "PE32+" in file_out and "x86-64" in file_out, f"Unexpected PE type: {file_out}"
+
+          result = {
+              "group": "linux-x64-cross",
+              "arch": "x64",
+              "runner": "ubuntu-24.04",
+              "host_cpu": host_cpu(),
+              "rust_version": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+              "ripgrep_tag": os.environ["RIPGREP_TAG"],
+              "target": target,
+              "rustc_version_ms": round(statistics.median(ver_ms), 1),
+              "clean_release_build_s": round(clean_s, 2),
+              "incremental_release_build_s": round(incr_s, 2),
+              "test_compile_s": round(test_compile_s, 2),
+              "test_run_s": None,
+              "test_total_s": None,
+              "rg_search_ms": None,
+              "rg_binary_bytes": rg_exe.stat().st_size,
+              "defender_realtime": None,
+          }
+          pathlib.Path("results/linux-x64-cross.json").write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps(result, indent=2))
+          PY
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result-linux-x64-cross
+          path: results/linux-x64-cross.json
+          retention-days: 7
+
+  linux-x64-anynt:
+    name: Linux x64 + AnyNT (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUST_TARGET: x86_64-pc-windows-gnullvm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tree check & build AnyNT + pntsetup
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_tree.py
+          sudo apt-get update -q
+          sudo apt-get install -yq g++ cmake ninja-build xz-utils
+          cmake -S kernel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target anynt pntsetup -j"$(nproc)"
+          file build/anynt
+          readelf -l build/anynt | grep -E "Type|LOAD|INTERP"
+
+      - name: Prepare Windows 11 x64 rootfs
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+          df -h .
+          python3 scripts/get_windows.py --arch x64 en windows-x64.esd
+          edition=$(./build/pntsetup list windows-x64.esd | awk -F'\t' '$2 == "Professional" && $5 == "9" && $7 == "Client" { print $1; exit }')
+          echo "Selected Windows 11 x64 edition index: ${edition}"
+          test -n "${edition}"
+          ./build/pntsetup install windows-x64.esd "${edition}" rootfs | tail -n 5
+          rm -f windows-x64.esd
+          df -h .
+          POCKETNT_GPU=0 ./build/anynt --root rootfs --no-console cmd.exe /c "ver & echo ANYNT_X64_SMOKE_OK"
+
+      - name: Install standalone Rust Windows x64 & clone ripgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUST_DIR="$PWD/rootfs/bench/rust"
+          mkdir -p "$RUST_DIR" "$PWD/rootfs/bench/cargo_home" "$PWD/rootfs/bench/tmp"
+          for spec in \
+            "rustc:rustc" \
+            "cargo:cargo" \
+            "rust-std:rust-std-${RUST_TARGET}" \
+            "rust-mingw:rust-mingw"; do
+            pkg="${spec%%:*}"
+            sub="${spec#*:}"
+            url="https://static.rust-lang.org/dist/${pkg}-${RUST_VERSION}-${RUST_TARGET}.tar.xz"
+            echo "Downloading $url"
+            curl -fsSL --retry 5 --retry-all-errors "$url" \
+              | tar -xJf - --strip-components=2 -C "$RUST_DIR" "${pkg}-${RUST_VERSION}-${RUST_TARGET}/${sub}"
+          done
+          test -f "$RUST_DIR/bin/rustc.exe"
+          test -f "$RUST_DIR/bin/cargo.exe"
+          test -f "$RUST_DIR/lib/rustlib/${RUST_TARGET}/bin/rust-lld.exe"
+          test -f "$RUST_DIR/lib/rustlib/${RUST_TARGET}/lib/self-contained/libkernel32.a"
+
+          python3 - <<'PY'
+          import os, pathlib
+          target = os.environ["RUST_TARGET"]
+          lines = [
+              "@echo off",
+              "setlocal",
+              r"set PATH=C:\bench\rust\bin;%PATH%",
+              r"set CARGO_HOME=C:\bench\cargo_home",
+              r"set TEMP=C:\bench\tmp",
+              r"set TMP=C:\bench\tmp",
+              rf"set RUSTFLAGS=-C linker=C:\bench\rust\lib\rustlib\{target}\bin\rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes",
+              "%*",
+              "exit /b %ERRORLEVEL%",
+          ]
+          pathlib.Path("rootfs/bench/run.cmd").write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
+          PY
+
+          git clone -c core.autocrlf=false --depth 1 --branch "${RIPGREP_TAG}" https://github.com/BurntSushi/ripgrep.git "$PWD/rootfs/bench/ripgrep"
+          POCKETNT_GPU=0 ./build/anynt --root rootfs --no-console --cwd 'C:\bench\ripgrep' \
+            cmd.exe /c 'C:\bench\run.cmd cargo fetch --locked'
+
+      - name: Benchmark ripgrep build, test, and run inside AnyNT (x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          python3 - <<'PY'
+          import json, os, pathlib, statistics, subprocess, time
+
+          root = pathlib.Path.cwd()
+          anynt = str(root / "build/anynt")
+          rootfs = str(root / "rootfs")
+          repo = root / "rootfs/bench/ripgrep"
+          env = dict(os.environ, POCKETNT_GPU="0")
+
+          def run_anynt(cmd_str, capture=False):
+              argv = [
+                  anynt, "--root", rootfs, "--no-console",
+                  "--cwd", r"C:\bench\ripgrep",
+                  "cmd.exe", "/c", rf"C:\bench\run.cmd {cmd_str}",
+              ]
+              t0 = time.perf_counter()
+              if capture:
+                  res = subprocess.run(argv, env=env, check=True, text=True, capture_output=True)
+                  return time.perf_counter() - t0, res.stdout
+              subprocess.run(argv, env=env, check=True)
+              return time.perf_counter() - t0, ""
+
+          def host_cpu():
+              model = "unknown"
+              try:
+                  out = subprocess.check_output(["lscpu"], text=True)
+                  for line in out.splitlines():
+                      if line.startswith("Model name:"):
+                          model = line.split(":", 1)[1].strip()
+                          break
+              except Exception:
+                  pass
+              return f"{model} ({os.cpu_count()} vCPUs)"
+
+          ver_ms = []
+          rustc_ver = ""
+          for _ in range(3):
+              dt, out = run_anynt("rustc --version", capture=True)
+              ver_ms.append(dt * 1000.0)
+              rustc_ver = out.strip()
+
+          clean_s, _ = run_anynt("cargo build --release --offline --locked")
+
+          main_rs = repo / "crates/core/main.rs"
+          main_rs.write_text(main_rs.read_text(encoding="utf-8") + "\n// bench incremental\n", encoding="utf-8")
+          incr_s, _ = run_anynt("cargo build --release --offline --locked")
+
+          test_compile_s, _ = run_anynt("cargo test --no-run --offline --locked")
+          test_run_s, _ = run_anynt("cargo test --offline --locked")
+
+          rg_exe = repo / "target/release/rg.exe"
+          rg_win = r"C:\bench\ripgrep\target\release\rg.exe"
+          rg_ver = subprocess.check_output(
+              [anynt, "--root", rootfs, "--no-console", "--cwd", r"C:\bench\ripgrep", rg_win, "--version"],
+              env=env, text=True,
+          )
+          print("Built rg.exe:", rg_ver.strip())
+          rg_ms = []
+          out = ""
+          for _ in range(3):
+              t0 = time.perf_counter()
+              out = subprocess.check_output(
+                  [anynt, "--root", rootfs, "--no-console", "--cwd", r"C:\bench\ripgrep",
+                   rg_win, "--stats", "--count", "pub fn", "crates"],
+                  env=env, text=True,
+              )
+              rg_ms.append((time.perf_counter() - t0) * 1000.0)
+          print(out.splitlines()[-6:])
+
+          result = {
+              "group": "linux-x64-anynt",
+              "arch": "x64",
+              "runner": "ubuntu-24.04",
+              "host_cpu": host_cpu(),
+              "rust_version": rustc_ver,
+              "ripgrep_tag": os.environ["RIPGREP_TAG"],
+              "target": os.environ["RUST_TARGET"],
+              "rustc_version_ms": round(statistics.median(ver_ms), 1),
+              "clean_release_build_s": round(clean_s, 2),
+              "incremental_release_build_s": round(incr_s, 2),
+              "test_compile_s": round(test_compile_s, 2),
+              "test_run_s": round(test_run_s, 2),
+              "test_total_s": round(test_compile_s + test_run_s, 2),
+              "rg_search_ms": round(statistics.median(rg_ms), 1),
+              "rg_binary_bytes": rg_exe.stat().st_size,
+              "defender_realtime": False,
+          }
+          pathlib.Path("results/linux-x64-anynt.json").write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps(result, indent=2))
+          PY
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result-linux-x64-anynt
+          path: results/linux-x64-anynt.json
+          retention-days: 7
+
+  windows-x64-native:
+    name: Native Windows x64 (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUST_TARGET: x86_64-pc-windows-gnullvm
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install standalone Rust Windows x64 & clone ripgrep
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bench = "C:\bench"
+          $rustDir = "$bench\rust"
+          New-Item -ItemType Directory -Force -Path $rustDir, "$bench\cargo_home", "$bench\tmp", "$bench\dl" | Out-Null
+
+          @'
+          import os, pathlib, subprocess, tarfile
+
+          ver = os.environ["RUST_VERSION"]
+          target = os.environ["RUST_TARGET"]
+          rust_dir = pathlib.Path(r"C:\bench\rust")
+          dl_dir = pathlib.Path(r"C:\bench\dl")
+
+          specs = [
+              ("rustc", "rustc"),
+              ("cargo", "cargo"),
+              ("rust-std", f"rust-std-{target}"),
+              ("rust-mingw", "rust-mingw"),
+          ]
+          for pkg, sub in specs:
+              url = f"https://static.rust-lang.org/dist/{pkg}-{ver}-{target}.tar.xz"
+              archive = dl_dir / f"{pkg}.tar.xz"
+              print(f"Downloading {url}", flush=True)
+              subprocess.run(["curl.exe", "-fsSL", "--retry", "5", "--retry-all-errors", "-o", str(archive), url], check=True)
+              prefix = f"{pkg}-{ver}-{target}/{sub}/"
+              with tarfile.open(archive, "r:xz") as tf:
+                  for m in tf.getmembers():
+                      if not m.name.startswith(prefix):
+                          continue
+                      rel = m.name[len(prefix):]
+                      if not rel:
+                          continue
+                      dest = rust_dir / rel
+                      if m.isdir():
+                          dest.mkdir(parents=True, exist_ok=True)
+                      elif m.isfile():
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          with tf.extractfile(m) as src, open(dest, "wb") as dst:
+                              dst.write(src.read())
+              archive.unlink()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          foreach ($req in @(
+            "$rustDir\bin\rustc.exe",
+            "$rustDir\bin\cargo.exe",
+            "$rustDir\lib\rustlib\$env:RUST_TARGET\bin\rust-lld.exe",
+            "$rustDir\lib\rustlib\$env:RUST_TARGET\lib\self-contained\libkernel32.a"
+          )) {
+            if (!(Test-Path $req)) { throw "Missing required file: $req" }
+          }
+
+          @'
+          @echo off
+          setlocal
+          set PATH=C:\bench\rust\bin;%PATH%
+          set CARGO_HOME=C:\bench\cargo_home
+          set TEMP=C:\bench\tmp
+          set TMP=C:\bench\tmp
+          set RUSTFLAGS=-C linker=C:\bench\rust\lib\rustlib\__TARGET__\bin\rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes
+          %*
+          exit /b %ERRORLEVEL%
+          '@.Replace('__TARGET__', $env:RUST_TARGET) | Set-Content -Encoding ASCII "$bench\run.cmd"
+
+          git clone -c core.autocrlf=false --depth 1 --branch "$env:RIPGREP_TAG" https://github.com/BurntSushi/ripgrep.git "$bench\ripgrep"
+          cmd.exe /c "cd /d C:\bench\ripgrep && C:\bench\run.cmd cargo fetch --locked"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Benchmark ripgrep build, test, and run on native Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path results | Out-Null
+          $cpuName = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
+          $env:BENCH_HOST_CPU = "$cpuName ($env:NUMBER_OF_PROCESSORS vCPUs)"
+          try {
+            $rt = (Get-MpComputerStatus).RealTimeProtectionEnabled
+            $env:BENCH_DEFENDER = if ($rt) { "true" } else { "false" }
+          } catch {
+            $env:BENCH_DEFENDER = "unknown"
+          }
+          Write-Host "Host CPU: $env:BENCH_HOST_CPU | Defender RealTime: $env:BENCH_DEFENDER"
+
+          @'
+          import json, os, pathlib, statistics, subprocess, time
+
+          repo = pathlib.Path(r"C:\bench\ripgrep")
+
+          def run_cmd(cmd_str, capture=False):
+              argv = ["cmd.exe", "/c", rf"C:\bench\run.cmd {cmd_str}"]
+              t0 = time.perf_counter()
+              if capture:
+                  res = subprocess.run(argv, cwd=repo, check=True, text=True, capture_output=True)
+                  return time.perf_counter() - t0, res.stdout
+              subprocess.run(argv, cwd=repo, check=True)
+              return time.perf_counter() - t0, ""
+
+          ver_ms = []
+          rustc_ver = ""
+          for _ in range(3):
+              dt, out = run_cmd("rustc --version", capture=True)
+              ver_ms.append(dt * 1000.0)
+              rustc_ver = out.strip()
+
+          clean_s, _ = run_cmd("cargo build --release --offline --locked")
+
+          main_rs = repo / "crates/core/main.rs"
+          main_rs.write_text(main_rs.read_text(encoding="utf-8") + "\n// bench incremental\n", encoding="utf-8")
+          incr_s, _ = run_cmd("cargo build --release --offline --locked")
+
+          test_compile_s, _ = run_cmd("cargo test --no-run --offline --locked")
+          test_run_s, _ = run_cmd("cargo test --offline --locked")
+
+          rg_exe = repo / "target/release/rg.exe"
+          rg_ver = subprocess.check_output([str(rg_exe), "--version"], cwd=repo, text=True)
+          print("Built rg.exe:", rg_ver.strip())
+          rg_ms = []
+          out = ""
+          for _ in range(3):
+              t0 = time.perf_counter()
+              out = subprocess.check_output(
+                  [str(rg_exe), "--stats", "--count", "pub fn", "crates"],
+                  cwd=repo, text=True,
+              )
+              rg_ms.append((time.perf_counter() - t0) * 1000.0)
+          print(out.splitlines()[-6:])
+
+          defender_raw = os.environ.get("BENCH_DEFENDER", "unknown")
+          defender = True if defender_raw == "true" else False if defender_raw == "false" else defender_raw
+
+          result = {
+              "group": "windows-x64-native",
+              "arch": "x64",
+              "runner": "windows-latest",
+              "host_cpu": os.environ.get("BENCH_HOST_CPU", f"x64 ({os.cpu_count()} vCPUs)"),
+              "rust_version": rustc_ver,
+              "ripgrep_tag": os.environ["RIPGREP_TAG"],
+              "target": os.environ["RUST_TARGET"],
+              "rustc_version_ms": round(statistics.median(ver_ms), 1),
+              "clean_release_build_s": round(clean_s, 2),
+              "incremental_release_build_s": round(incr_s, 2),
+              "test_compile_s": round(test_compile_s, 2),
+              "test_run_s": round(test_run_s, 2),
+              "test_total_s": round(test_compile_s + test_run_s, 2),
+              "rg_search_ms": round(statistics.median(rg_ms), 1),
+              "rg_binary_bytes": rg_exe.stat().st_size,
+              "defender_realtime": defender,
+          }
+          pathlib.Path("results/windows-x64-native.json").write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps(result, indent=2))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result-windows-x64-native
+          path: results/windows-x64-native.json
+          retention-days: 7
+
   report:
     name: Benchmark Comparison Summary
     runs-on: ubuntu-24.04
-    needs: [linux-arm64-cross, linux-arm64-anynt, windows-11-arm-native]
+    needs:
+      - linux-arm64-cross
+      - linux-arm64-anynt
+      - windows-11-arm-native
+      - linux-x64-cross
+      - linux-x64-anynt
+      - windows-x64-native
     if: always()
     env:
-      STATUS_CROSS: ${{ needs.linux-arm64-cross.result }}
-      STATUS_ANYNT: ${{ needs.linux-arm64-anynt.result }}
-      STATUS_WIN11: ${{ needs.windows-11-arm-native.result }}
+      STATUS_ARM64_CROSS: ${{ needs.linux-arm64-cross.result }}
+      STATUS_ARM64_ANYNT: ${{ needs.linux-arm64-anynt.result }}
+      STATUS_ARM64_WIN: ${{ needs.windows-11-arm-native.result }}
+      STATUS_X64_CROSS: ${{ needs.linux-x64-cross.result }}
+      STATUS_X64_ANYNT: ${{ needs.linux-x64-anynt.result }}
+      STATUS_X64_WIN: ${{ needs.windows-x64-native.result }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: result-*
           merge-multiple: true
           path: results
         continue-on-error: true
 
-      - name: Generate Markdown comparison table
+      - name: Generate Markdown comparison tables
         shell: bash
         run: |
           set -euo pipefail
@@ -520,9 +1009,12 @@ jobs:
               p = pathlib.Path("results") / f"{name}.json"
               return json.loads(p.read_text()) if p.exists() else {}
 
-          cross = load("linux-arm64-cross")
-          anynt = load("linux-arm64-anynt")
-          win11 = load("windows-11-arm-native")
+          arm_cross = load("linux-arm64-cross")
+          arm_anynt = load("linux-arm64-anynt")
+          arm_win = load("windows-11-arm-native")
+          x64_cross = load("linux-x64-cross")
+          x64_anynt = load("linux-x64-anynt")
+          x64_win = load("windows-x64-native")
 
           def fmt(val, unit):
               if val is None:
@@ -551,28 +1043,54 @@ jobs:
               ("Built `rg.exe` size", "rg_binary_bytes", "MiB"),
           ]
 
-          lines = [
-              f"## ARM64 Rust Benchmark Comparison (`BurntSushi/ripgrep` `{os.environ['RIPGREP_TAG']}`, `rustc {os.environ['RUST_VERSION']}`, `{os.environ['RUST_TARGET']}`)",
-              "",
-              "| Metric | Linux ARM64 Cross | Linux ARM64 + AnyNT | Native Windows 11 ARM64 | AnyNT / Cross | AnyNT / Win11 |",
-              "| --- | :---: | :---: | :---: | :---: | :---: |",
-          ]
-          for label, key, unit in rows:
-              vc, va, vw = cross.get(key), anynt.get(key), win11.get(key)
-              lines.append(
-                  f"| {label} | {fmt(vc, unit)} | **{fmt(va, unit)}** | {fmt(vw, unit)} | {ratio(va, vc)} | {ratio(va, vw)} |"
-              )
+          def render_table(title, col_cross, col_anynt, col_win, col_win_short, d_cross, d_anynt, d_win):
+              out = [
+                  title,
+                  "",
+                  f"| Metric | {col_cross} | {col_anynt} | {col_win} | AnyNT / Cross | AnyNT / {col_win_short} |",
+                  "| --- | :---: | :---: | :---: | :---: | :---: |",
+              ]
+              for label, key, unit in rows:
+                  vc, va, vw = d_cross.get(key), d_anynt.get(key), d_win.get(key)
+                  out.append(
+                      f"| {label} | {fmt(vc, unit)} | **{fmt(va, unit)}** | {fmt(vw, unit)} | {ratio(va, vc)} | {ratio(va, vw)} |"
+                  )
+              out.append("")
+              return out
 
+          tag = os.environ["RIPGREP_TAG"]
+          rver = os.environ["RUST_VERSION"]
+
+          lines = []
+          lines += render_table(
+              f"## 1. ARM64 3-Way Comparison (`BurntSushi/ripgrep` `{tag}`, `rustc {rver}`, `aarch64-pc-windows-gnullvm`)",
+              "Linux ARM64 Cross", "Linux ARM64 + AnyNT", "Native Windows 11 ARM64", "Win11 ARM64",
+              arm_cross, arm_anynt, arm_win,
+          )
+          lines += render_table(
+              f"## 2. x86_64 3-Way Comparison (`BurntSushi/ripgrep` `{tag}`, `rustc {rver}`, `x86_64-pc-windows-gnullvm`)",
+              "Linux x64 Cross", "Linux x64 + AnyNT", "Native Windows x64", "Win x64",
+              x64_cross, x64_anynt, x64_win,
+          )
+
+          env_rows = [
+              ("Linux ARM64 Cross", "ARM64", os.environ["STATUS_ARM64_CROSS"], "ubuntu-24.04-arm", arm_cross, "N/A"),
+              ("Linux ARM64 + AnyNT", "ARM64", os.environ["STATUS_ARM64_ANYNT"], "ubuntu-24.04-arm", arm_anynt, "`False`"),
+              ("Native Windows 11 ARM64", "ARM64", os.environ["STATUS_ARM64_WIN"], "windows-11-arm", arm_win, f"`{arm_win.get('defender_realtime', 'N/A')}`"),
+              ("Linux x64 Cross", "x86_64", os.environ["STATUS_X64_CROSS"], "ubuntu-24.04", x64_cross, "N/A"),
+              ("Linux x64 + AnyNT", "x86_64", os.environ["STATUS_X64_ANYNT"], "ubuntu-24.04", x64_anynt, "`False`"),
+              ("Native Windows x64", "x86_64", os.environ["STATUS_X64_WIN"], "windows-latest", x64_win, f"`{x64_win.get('defender_realtime', 'N/A')}`"),
+          ]
           lines += [
-              "",
               "### Runner & Environment Details",
               "",
-              "| Group | Job Status | Runner | Host CPU | Toolchain | Defender RealTime |",
-              "| --- | :---: | --- | --- | --- | :---: |",
-              f"| Linux ARM64 Cross | `{os.environ['STATUS_CROSS']}` | `ubuntu-24.04-arm` | {cross.get('host_cpu', 'N/A')} | {cross.get('rust_version', 'N/A')} | N/A |",
-              f"| Linux ARM64 + AnyNT | `{os.environ['STATUS_ANYNT']}` | `ubuntu-24.04-arm` | {anynt.get('host_cpu', 'N/A')} | {anynt.get('rust_version', 'N/A')} | `False` |",
-              f"| Native Windows 11 ARM64 | `{os.environ['STATUS_WIN11']}` | `windows-11-arm` | {win11.get('host_cpu', 'N/A')} | {win11.get('rust_version', 'N/A')} | `{win11.get('defender_realtime', 'N/A')}` |",
+              "| Group | Arch | Job Status | Runner | Host CPU | Toolchain | Defender RealTime |",
+              "| --- | :---: | :---: | --- | --- | --- | :---: |",
           ]
+          for grp, arch, st, runner, d, defender in env_rows:
+              lines.append(
+                  f"| {grp} | {arch} | `{st}` | `{runner}` | {d.get('host_cpu', 'N/A')} | {d.get('rust_version', 'N/A')} | {defender} |"
+              )
 
           md = "\n".join(lines) + "\n"
           print(md)
@@ -581,7 +1099,11 @@ jobs:
               with open(summary, "a", encoding="utf-8") as f:
                   f.write(md)
 
-          failed = [k for k in ("STATUS_CROSS", "STATUS_ANYNT", "STATUS_WIN11") if os.environ[k] != "success"]
+          status_keys = (
+              "STATUS_ARM64_CROSS", "STATUS_ARM64_ANYNT", "STATUS_ARM64_WIN",
+              "STATUS_X64_CROSS", "STATUS_X64_ANYNT", "STATUS_X64_WIN",
+          )
+          failed = [k for k in status_keys if os.environ[k] != "success"]
           if failed:
               print(f"Benchmark job(s) did not succeed: {failed}", file=sys.stderr)
               sys.exit(1)
