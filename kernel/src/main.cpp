@@ -1,5 +1,6 @@
 // pocketnt: runs a 64-bit Windows program natively on Linux/Android, with this process
 // standing in for the NT kernel.
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -59,6 +60,18 @@ static void usage() {
 static bool host_file(const std::string& p) {
     struct stat sb;
     return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
+}
+
+static u32 image_subsystem(const std::u16string& dos_path) {
+    ResolvedPath rp;
+    if (!nt_success(resolve_nt_path(dos_to_nt(dos_path), rp)) || !rp.exists) return 0;
+    if (!disc_fill(rp.host)) return 0;
+    int fd = ::open(rp.host.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ImageInfo img;
+    const NTSTATUS s = read_image_info(fd, img);
+    ::close(fd);
+    return nt_success(s) ? img.subsystem : 0;
 }
 
 int main(int argc, char** argv) {
@@ -155,8 +168,11 @@ int main(int argc, char** argv) {
     // Initialize drive mappings before session_init so the session host process can resolve
     // Windows paths (e.g., KBD*.DLL keyboard layouts and installed_language()).
     fs_init(root);
+    const bool joining = std::getenv("POCKETNT_SESSION") && fcntl(win32k::kSessionFd, F_GETFD) >= 0;
+    const bool standalone_root = !child && session_socket.empty() && !joining;
     // The desktop this program shares with others. Serving a socket, this does not return.
     win32k::session_init(g_config.screen_w, g_config.screen_h, session_socket, kernel_args);
+    if (win32k::session_stopping()) _exit(0);
     // Before any thread exists and before the seccomp filter: the zygote that starts children.
     spawn_init(kernel_args);
     disc_init(root);
@@ -212,6 +228,8 @@ int main(int argc, char** argv) {
     if (as_system) set_process_token(system_token_state());
     AddressSpace::get().init();
     win32k::session_register();
+    if (standalone_root)
+        win32k::set_standalone_root(static_cast<i32>(getpid()), image_subsystem(spec.image), console == 0);
     trap_init();  // before any Windows code is mapped
     boot(spec);
 }

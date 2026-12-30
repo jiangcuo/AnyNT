@@ -1,14 +1,17 @@
-// The certificate authorities the phone trusts, as Windows' store of third-party roots:
+// The certificate authorities the host trusts, as Windows' store of third-party roots:
 // SOFTWARE\Microsoft\SystemCertificates\AuthRoot\Certificates\<SHA-1>, value Blob. Windows would
-// fetch that store's content from Microsoft as it is needed; Android keeps its own up to date.
+// fetch that store's content from Microsoft as it is needed; Android and Linux keep their own up to date.
 #include "roots.hpp"
 
 #include <dirent.h>
+#include <sys/stat.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace pn {
 
@@ -44,49 +47,117 @@ std::string sha1_hex(const std::string& in) {
     return out;
 }
 
-// The first certificate of a PEM file.
-std::string certificate_in(const std::string& pem) {
-    static const char kBegin[] = "-----BEGIN CERTIFICATE-----";
-    size_t at = pem.find(kBegin), end = pem.find("-----END", at);
-    std::string der;
-    if (at == std::string::npos || end == std::string::npos) return der;
-    u32 have = 0, bits = 0;
-    for (at += sizeof kBegin - 1; at < end; ++at) {
-        char ch = pem[at];
-        int v = ch >= 'A' && ch <= 'Z' ? ch - 'A' : ch >= 'a' && ch <= 'z' ? ch - 'a' + 26 : ch >= '0' && ch <= '9' ? ch - '0' + 52
-              : ch == '+' ? 62 : ch == '/' ? 63 : -1;
-        if (v < 0) continue;
-        bits = bits << 6 | static_cast<u32>(v);
-        if ((have += 6) >= 8) der += static_cast<char>(bits >> (have -= 8));
+// Appends every PEM CERTIFICATE block in `pem`, deduplicated by SHA-1 thumbprint.
+void parse_pem(const std::string& pem, std::vector<Root>& roots, std::unordered_set<std::string>& seen) {
+    static constexpr char kBegin[] = "-----BEGIN CERTIFICATE-----";
+    static constexpr char kEnd[] = "-----END CERTIFICATE-----";
+    size_t pos = 0;
+    while (true) {
+        size_t at = pem.find(kBegin, pos);
+        if (at == std::string::npos) break;
+        at += sizeof(kBegin) - 1;
+        size_t end = pem.find(kEnd, at);
+        if (end == std::string::npos) break;
+        for (size_t next; (next = pem.find(kBegin, at)) != std::string::npos && next < end;)
+            at = next + sizeof(kBegin) - 1;
+        pos = end + sizeof(kEnd) - 1;
+
+        std::string der;
+        der.reserve((end - at) * 3 / 4);
+        u32 have = 0, bits = 0;
+        for (; at < end; ++at) {
+            char ch = pem[at];
+            if (ch == '=') break;
+            int v = ch >= 'A' && ch <= 'Z' ? ch - 'A' : ch >= 'a' && ch <= 'z' ? ch - 'a' + 26
+                  : ch >= '0' && ch <= '9' ? ch - '0' + 52 : ch == '+' ? 62 : ch == '/' ? 63 : -1;
+            if (v < 0) continue;
+            bits = (bits << 6) | static_cast<u32>(v);
+            if ((have += 6) >= 8) der += static_cast<char>(bits >> (have -= 8));
+        }
+        if (der.empty() || static_cast<u8>(der[0]) != 0x30) continue;
+
+        std::string name = sha1_hex(der);
+        if (!seen.insert(name).second) continue;
+
+        // A serialized store element: {property id, encoding, size, data}; 32 is the certificate.
+        u32 head[3] = {32, 1, static_cast<u32>(der.size())};
+        Root r;
+        r.name = std::move(name);
+        r.blob.reserve(sizeof(head) + der.size());
+        r.blob.assign(reinterpret_cast<const u8*>(head), reinterpret_cast<const u8*>(head) + sizeof(head));
+        r.blob.insert(r.blob.end(), der.begin(), der.end());
+        roots.push_back(std::move(r));
     }
-    return der;
+}
+
+void load_file(const std::string& path, std::vector<Root>& roots, std::unordered_set<std::string>& seen) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return;
+    std::ostringstream text;
+    text << f.rdbuf();
+    parse_pem(text.str(), roots, seen);
+}
+
+void load_dir(const std::string& dir, std::vector<Root>& roots, std::unordered_set<std::string>& seen) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    const bool slash = !dir.empty() && dir.back() == '/';
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        std::string path = slash ? (dir + e->d_name) : (dir + "/" + e->d_name);
+        struct stat st {};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) continue;
+        std::ostringstream text;
+        text << f.rdbuf();
+        parse_pem(text.str(), roots, seen);
+    }
+    closedir(d);
 }
 
 }  // namespace
 
 std::vector<Root> host_roots() {
     std::vector<Root> roots;
-    for (const char* dir : {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"}) {
-        DIR* d = opendir(dir);
-        if (!d) continue;
-        while (dirent* e = readdir(d)) {
-            if (e->d_name[0] == '.') continue;
-            std::ifstream f(std::string(dir) + "/" + e->d_name);
-            std::stringstream text;
-            text << f.rdbuf();
-            std::string der = certificate_in(text.str());
-            if (der.empty()) continue;
-            // A serialized store element: {property id, encoding, size, data}; 32 is the certificate
-            u32 head[3] = {32, 1, static_cast<u32>(der.size())};
-            Root r;
-            r.name = sha1_hex(der);
-            r.blob.assign(reinterpret_cast<u8*>(head), reinterpret_cast<u8*>(head) + sizeof head);
-            r.blob.insert(r.blob.end(), der.begin(), der.end());
-            roots.push_back(std::move(r));
+    std::unordered_set<std::string> seen;
+
+    if (const char* env = std::getenv("SSL_CERT_FILE"); env && *env) load_file(env, roots, seen);
+    if (const char* env = std::getenv("SSL_CERT_DIR"); env && *env) {
+        std::string dirs = env;
+        size_t start = 0;
+        while (start <= dirs.size()) {
+            size_t sep = dirs.find(':', start);
+            std::string dir = dirs.substr(start, sep == std::string::npos ? std::string::npos : sep - start);
+            if (!dir.empty()) load_dir(dir, roots, seen);
+            if (sep == std::string::npos) break;
+            start = sep + 1;
         }
-        closedir(d);
-        if (!roots.empty()) break;
     }
+    if (!roots.empty()) return roots;
+
+    // Android system CA directories.
+    for (const char* dir : {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"}) {
+        load_dir(dir, roots, seen);
+        if (!roots.empty()) return roots;
+    }
+
+    // Linux / BSD / macOS CA bundles.
+    for (const char* bundle : {
+             "/etc/ssl/certs/ca-certificates.crt",                 // Debian / Ubuntu / Alpine / PVE
+             "/etc/pki/tls/certs/ca-bundle.crt",                   // RHEL / Fedora / openEuler / CentOS
+             "/etc/ssl/ca-bundle.pem",                             // openSUSE
+             "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",  // RHEL / Fedora / openEuler
+             "/etc/ssl/cert.pem",                                  // Alpine / macOS / BSD
+         }) {
+        load_file(bundle, roots, seen);
+        if (!roots.empty()) return roots;
+    }
+
+    // Fallback CA directory when no bundle file is present.
+    load_dir("/etc/ssl/certs", roots, seen);
     return roots;
 }
 

@@ -91,6 +91,69 @@ u32* frame_pixels() { return g_to.pixels; }
 // Whether the Windows side has set the desktop up.
 bool ready() { return session_has(SLOT_SHARED) && session_has(SLOT_WINDOWS) && session_has(SLOT_QUEUES); }
 
+struct StandaloneState {
+    std::atomic<i32> root_pid{0};        // Linux host PID of the standalone root Windows process
+    std::atomic<u32> root_subsystem{0};  // PE subsystem of the root program (2=GUI, 3=CUI)
+    std::atomic<u8> no_console{0};       // 1 if --no-console was passed
+    std::atomic<u8> stopping{0};         // 1 once the standalone session host begins shutting down
+};
+
+StandaloneState& standalone_state() { return shared_state<StandaloneState>(SLOT_STANDALONE); }
+
+bool host_child_of(pid_t pid, pid_t parent) {
+    char path[48], buf[256];
+    std::snprintf(path, sizeof path, "/proc/%d/stat", static_cast<int>(pid));
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    const char* e = std::strrchr(buf, ')');
+    if (!e || !e[1]) return false;
+    char state = 0;
+    int ppid = 0;
+    return std::sscanf(e + 2, "%c %d", &state, &ppid) == 2 && state != 'Z' && state != 'X' &&
+           ppid == static_cast<int>(parent);
+}
+
+bool has_visible_user_window(const std::vector<u32>& pids) {
+    if (pids.empty() || !ready()) return false;
+    UserGuard g;
+    Window* d = desktop();
+    if (!d) return false;
+    for (Window* w = d->first_child(); w; w = w->next())
+        if (w->visible() && std::find(pids.begin(), pids.end(), w->pid) != pids.end()) return true;
+    return false;
+}
+
+bool has_live_gui_user_program() {
+    if (!session_has(SLOT_KE)) return false;
+    ke::Guard g;
+    for (ke::Cell* p : ke::processes())
+        if (p->host_pid > 0 && (p->token & 0xF) == 0 && p->info.SubSystemType == 2 &&
+            process_alive(static_cast<u32>(p->host_pid) * 8))
+            return true;
+    return false;
+}
+
+[[noreturn]] void shutdown_standalone(StandaloneState& st) {
+    st.stopping.store(1, std::memory_order_release);
+    std::vector<i32> victims;
+    if (session_has(SLOT_KE)) {
+        ke::Guard g;
+        for (ke::Cell* p : ke::processes())
+            if (p->host_pid > 0) victims.push_back(p->host_pid);
+    }
+    ke::kill_all();
+    // Wait briefly so killed processes finish closing inherited stdout/stderr descriptors
+    // before the host exits and the launcher returns to its caller.
+    for (u64 until = now_ms() + 300; !victims.empty() && now_ms() < until; ::usleep(5000))
+        std::erase_if(victims, [](i32 pid) { return !process_alive(static_cast<u32>(pid) * 8); });
+    ke::kill_all();
+    _exit(0);
+}
+
 std::string numbers(char what, std::initializer_list<i32> v) {
     std::string s(1, what);
     for (i32 n : v) s += " " + std::to_string(n);
@@ -959,6 +1022,7 @@ i64 now_us() {
 
 // service: one that does not keep the session alive.
 pid_t run_program(const std::string& line, bool service) {
+    if (session_stopping()) return -1;
     std::vector<std::string> args = {"pocketnt"};
     args.insert(args.end(), g_args.begin(), g_args.end());
     for (size_t at = line.find('\t'); at != std::string::npos;) {
@@ -1193,6 +1257,18 @@ void end_session(bool restart) {
 
 bool theme_loader() { return std::getenv("POCKETNT_THEME_LOADER") != nullptr; }
 
+void set_standalone_root(i32 host_pid, u32 subsystem, bool no_console) {
+    StandaloneState& st = standalone_state();
+    st.root_subsystem.store(subsystem, std::memory_order_relaxed);
+    st.no_console.store(no_console ? 1 : 0, std::memory_order_relaxed);
+    st.root_pid.store(host_pid, std::memory_order_release);
+}
+
+bool session_stopping() {
+    return session_has(SLOT_STANDALONE) &&
+           standalone_state().stopping.load(std::memory_order_acquire) != 0;
+}
+
 void want_theme() {
     if (fcntl(kLivenessFd, F_GETFD) < 0) return;  // the loader itself, or a service
     for (auto* f : {u"\\SystemRoot\\System32\\UXInit.dll", u"\\SystemRoot\\System32\\rundll32.exe",
@@ -1223,13 +1299,13 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
     fh->height = static_cast<u32>(h);
     fh->stride = static_cast<u32>(w * 4);
     std::thread([] { keep_time(g_time_step); }).detach();
+    fcntl(liveness, F_SETFD, FD_CLOEXEC);
     if (!socket.empty()) {
         // Programs inherit the write end of the liveness pipe; this host stays for the display.
         if (liveness_write != kLivenessFd) {
             dup2(liveness_write, kLivenessFd);
             ::close(liveness_write);
         }
-        fcntl(liveness, F_SETFD, FD_CLOEXEC);
         int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_un a{};
         a.sun_family = AF_UNIX;
@@ -1241,20 +1317,48 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
         compose_loop(false);
     }
     if (const char* in = std::getenv("POCKETNT_INPUT")) std::thread(follow_input_file, std::string(in)).detach();
-    std::thread([liveness, launcher = getppid()] {
-        char b;
-        while (::read(liveness, &b, 1) < 0 && errno == EINTR) {}
-        // The first program and all it started are gone. What the services started for the user
-        // stays as long as it shows a window, and has a while to come up with one.
-        for (u64 until = now_ms() + 10000; now_ms() < until; ::usleep(100000)) {
-            std::vector<u32> left = ke::user_programs();
-            if (left.empty() || getppid() != launcher) break;
-            UserGuard g;
-            for (Window* w = desktop()->first_child(); w; w = w->next())
-                if (w->visible() && std::find(left.begin(), left.end(), w->pid) != left.end()) until = now_ms() + 10000;
+    StandaloneState& standalone = standalone_state();
+    std::thread([liveness, launcher = getppid(), &standalone] {
+        bool liveness_eof = false;
+        for (;;) {
+            if (getppid() != launcher) {
+                // Outer launcher died (SIGTERM/SIGKILL/timeout): tear down the private session immediately.
+                standalone.stopping.store(1, std::memory_order_release);
+                ke::kill_all();
+                ::usleep(10000);
+                _exit(0);
+            }
+            const i32 root_pid = standalone.root_pid.load(std::memory_order_acquire);
+            const u32 root_sub = root_pid > 0 ? standalone.root_subsystem.load(std::memory_order_relaxed) : 0;
+            pollfd pfd{liveness, POLLIN, 0};
+            const int r = ::poll(&pfd, 1, root_sub == 2 ? 100 : 25);
+            if (r > 0) {
+                char b;
+                const ssize_t n = ::read(liveness, &b, 1);
+                if (n == 0 || (n < 0 && errno != EINTR)) {
+                    liveness_eof = true;
+                    break;
+                }
+            }
+            if (root_pid <= 0 || root_sub == 2) continue;
+            // For console (CUI) standalone invocations, exit once the root program itself exits so
+            // detached background helpers (e.g. VBCSCompiler, MSBuild node reuse, VCTIP.EXE) do not
+            // hold the private session open indefinitely.
+            if (!host_child_of(root_pid, launcher)) break;
         }
-        ke::kill_all();  // the services
-        _exit(0);
+        // Keep the session alive after root exit only for service-started user programs (liveness EOF,
+        // e.g. explorer.exe folder windows) or interactive GUI user programs showing a visible window.
+        const bool no_console = standalone.no_console.load(std::memory_order_relaxed) != 0;
+        const bool wait_for_window = liveness_eof || (!no_console && has_live_gui_user_program()) ||
+                                     (ready() && has_visible_user_window(ke::user_programs()));
+        if (wait_for_window) {
+            for (u64 until = now_ms() + 10000; now_ms() < until; ::usleep(100000)) {
+                std::vector<u32> left = ke::user_programs();
+                if (left.empty() || getppid() != launcher) break;
+                if (has_visible_user_window(left)) until = now_ms() + 10000;
+            }
+        }
+        shutdown_standalone(standalone);
     }).detach();
     compose_loop(true);
 }

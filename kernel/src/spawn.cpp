@@ -424,6 +424,7 @@ bool gpu_available() {
 }
 
 static int request(decltype(Request::what) what, const std::vector<int>& fds) {
+    if (win32k::session_stopping()) return -1;
     if (fds.size() + 3 > kMaxFds) return -1;
     Request r;
     r.what = what;

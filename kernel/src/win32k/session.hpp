@@ -126,7 +126,7 @@ enum Slot {
     SLOT_SHARED, SLOT_USER_ATOMS, SLOT_GLOBAL_ATOMS, SLOT_CLASSES, SLOT_WINDOWS, SLOT_QUEUES, SLOT_MENUS,
     SLOT_CURSORS, SLOT_INPUT, SLOT_CARET, SLOT_ACCELS, SLOT_SCROLL, SLOT_CLIPBOARD, SLOT_DISPLAY, SLOT_HOOKS, SLOT_MSGMAPS,
     SLOT_SOCKETS, SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
-    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES,
+    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_STANDALONE,
     SLOT_COUNT = 32,
 };
 u64& session_slot(int i);
@@ -160,5 +160,10 @@ void thread_gone(u32 tid);
 void process_gone(u32 pid);
 bool desktop_or_station(u64 handle);  // whether it is the handle of one
 void leaving();  // before process_gone for this process: its other threads get no user lock any more
+
+// Standalone (non-`--session`) root process lifecycle: host tears down the private session
+// when a console root exits and only detached background daemons remain.
+void set_standalone_root(i32 host_pid, u32 subsystem, bool no_console);
+bool session_stopping();
 
 }  // namespace pn::win32k

@@ -55,7 +55,7 @@ struct File : Object {
     // the last one is finished, which is what a wait on the file itself waits for.
     std::shared_ptr<Object> port;
     u64 port_key = 0;
-    u8 port_flags = 0;  // 1: no packet for a request that succeeds at once
+    u8 port_flags = 0;  // 1: FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, 2: FILE_SKIP_SET_EVENT_ON_HANDLE
     bool io_done = true;
     std::shared_ptr<Object> wait_on;     // a console input handle: the event of its console host
     bool waitable() const override { return wait_on || directory || dev == Device::Afd || dev == Device::Pipe; }

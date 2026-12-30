@@ -249,9 +249,10 @@ std::string address_text(const sockaddr_storage& a) {
 void finish(Request& r, NTSTATUS s, u64 info) {  // net_mutex may be held, wait_mutex not
     auto f = r.file.lock();
     std::lock_guard lk(wait_mutex());
+    const bool skip_event = f && (f->port_flags & 2);
     r.iosb.put(s, info);
     if (r.event) r.event->set(true);
-    if (f) f->io_done = true;
+    if (f && !skip_event) f->io_done = true;
     if (r.apc) {
         if (auto th = r.thread.lock()) th->apcs.push_back(Apc{r.apc, r.apc_ctx, r.iosb.at, 0});
     } else if (r.port && r.apc_ctx) {
@@ -261,7 +262,7 @@ void finish(Request& r, NTSTATUS s, u64 info) {  // net_mutex may be held, wait_
     r.result = s;
     if (r.apc) return wake_waiters();
     // The event and the port have woken theirs. Not everyone: a service's threads all wait, and its sockets are busy.
-    if (f) wake_object(*f);
+    if (f && !skip_event) wake_object(*f);
     wait_cv().notify_all();
 }
 
@@ -432,8 +433,11 @@ struct Io {
         auto r = std::make_shared<Request>();
         r->ep = f->sock;
         r->file = f;
-        r->port = f->port;
-        r->port_key = f->port_key;
+        {
+            std::lock_guard lk(wait_mutex());
+            r->port = f->port;
+            r->port_key = f->port_key;
+        }
         r->apc = apc;
         r->apc_ctx = apc_ctx;
         r->iosb.at = iosb;
@@ -463,7 +467,10 @@ NTSTATUS submit(const Io& io, const std::shared_ptr<Request>& r, bool may_wait) 
             lk.unlock();
             // Errors that come back at once complete nothing; the caller has the status.
             if (s >= 0xC0000000) return s;
-            if (r->port && (io.f->port_flags & 1)) r->port.reset();  // no packet when it succeeds at once
+            {
+                std::lock_guard g(wait_mutex());
+                if (r->port && (io.f->port_flags & 1)) r->port.reset();  // no packet when it succeeds at once
+            }
             finish(*r, s, info);
             return s;
         }
@@ -481,7 +488,10 @@ NTSTATUS submit(const Io& io, const std::shared_ptr<Request>& r, bool may_wait) 
 NTSTATUS done(const Io& io, NTSTATUS s, u64 info = 0) {
     if (s >= 0xC0000000) return s;
     auto r = io.make();
-    if (io.f->port_flags & 1) r->port.reset();
+    {
+        std::lock_guard g(wait_mutex());
+        if (io.f->port_flags & 1) r->port.reset();
+    }
     finish(*r, s, info);
     return s;
 }
@@ -1392,7 +1402,12 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             // On Windows, overlapped DisconnectEx on an IOCP socket without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
             // returns STATUS_PENDING (WSA_IO_PENDING) rather than completing synchronously while also queueing an
             // IOCP packet — callers like Dart VM free the OVERLAPPED buffer synchronously if DisconnectEx returns TRUE.
-            if (io.f->port && !io.f->synchronous() && !(io.f->port_flags & 1) && io.apc_ctx) {
+            bool pending_iocp = false;
+            {
+                std::lock_guard lk(wait_mutex());
+                pending_iocp = io.f->port && !io.f->synchronous() && !(io.f->port_flags & 1) && io.apc_ctx;
+            }
+            if (pending_iocp) {
                 auto r = io.make();
                 finish(*r, st::SUCCESS, 0);
                 return S_PENDING;

@@ -3,6 +3,7 @@
 // an extended attribute of the host's, because programs look at what they wrote (the Recycle Bin does).
 #include <sys/xattr.h>
 
+#include <cerrno>
 #include <cstring>
 #include <string>
 
@@ -146,8 +147,14 @@ void set_file_security(const std::string& path, u64 sd, u32 what) {
         if (what & kUnprotectDacl) d.control &= ~kDaclProtected;
     }
     std::string all = write_descriptor(d, kOwner | kGroup | kDacl);
-    if (all.size() > kMax || setxattr(path.c_str(), kSecurity, all.data(), all.size(), 0) != 0)
+    if (all.size() > kMax) {
         PN_INFO("[file] the security descriptor of %s is not kept (%zu bytes)", path.c_str(), all.size());
+    } else if (setxattr(path.c_str(), kSecurity, all.data(), all.size(), 0) != 0) {
+        if (errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS)
+            PN_TRACE("    the security descriptor of %s is not kept (no xattr support)", path.c_str());
+        else
+            PN_INFO("[file] the security descriptor of %s is not kept (%zu bytes)", path.c_str(), all.size());
+    }
 }
 
 // NtQuerySecurityObject(Handle, SecurityInformation, Descriptor, Length, LengthNeeded)

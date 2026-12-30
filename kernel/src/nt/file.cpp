@@ -134,7 +134,20 @@ static u32 tag_of(const struct stat& sb, const std::string& path) {
 
 static bool set_attributes(const std::string& path, u32 a) {
     a &= kKeptAttributes;
-    return setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0;
+    struct stat sb {};
+    const bool have = lstat(path.c_str(), &sb) == 0;
+    // Clearing read-only on a host-mode 0444 file needs S_IWUSR back both for attributes_of()
+    // and so non-root setxattr() is not rejected with EACCES.
+    if (have && S_ISREG(sb.st_mode) && !(a & FILE_ATTRIBUTE_READONLY) && !(sb.st_mode & S_IWUSR))
+        ::chmod(path.c_str(), (sb.st_mode | S_IWUSR) & 07777);
+    if (setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0) return true;
+    if (errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS) {
+        // Filesystems without user xattrs (e.g. NFSv4.0): still honor the read-only bit via mode on regular files.
+        if (have && S_ISREG(sb.st_mode) && (a & FILE_ATTRIBUTE_READONLY) && (sb.st_mode & S_IWUSR))
+            ::chmod(path.c_str(), (sb.st_mode & ~(S_IWUSR | S_IWGRP | S_IWOTH)) & 07777);
+        return true;
+    }
+    return false;
 }
 
 struct BasicInfo {
@@ -300,8 +313,6 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
             ::close(fd);
         }
         info = FILE_CREATED;
-        if (attributes & kKeptAttributes & ~FILE_ATTRIBUTE_ARCHIVE)
-            set_attributes(rp.host, attributes | (options & FILE_DIRECTORY_FILE ? 0 : FILE_ATTRIBUTE_ARCHIVE));
         if (u64 sd = gp<ObjectAttributes>(attrs)->SecurityDescriptor) set_file_security(rp.host, sd, 7);  // owner, group, DACL
         stat(rp.host.c_str(), &sb);
         journal(rp.host, kCreated);
@@ -333,6 +344,8 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
         }
         if (attributes & kKeptAttributes) set_attributes(rp.host, attributes | FILE_ATTRIBUTE_ARCHIVE);
         info = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
+    } else if (info == FILE_CREATED && (attributes & kKeptAttributes & ~FILE_ATTRIBUTE_ARCHIVE)) {
+        set_attributes(rp.host, attributes | (dir ? 0 : FILE_ATTRIBUTE_ARCHIVE));
     }
     auto f = make_fd_file(fd, true, Device::Disk);
     f->host_path = rp.host;
@@ -363,15 +376,28 @@ static std::shared_ptr<File> file_of(u64 h, NTSTATUS& s) { return ref_as<File>(h
 
 // Everything but sockets is finished when the call returns, but an overlapped caller still expects
 // what follows: the event, the APC, or a packet at the port the file is associated with.
+// Synchronous errors (NT_ERROR, >= 0xC0000000, including STATUS_END_OF_FILE) never signal the event,
+// queue an APC, or post to an IOCP: the caller handles the failure inline.
 void complete_io(Call& c, u64 event, u64 iosb, NTSTATUS s, u64 info) {
     put_iosb(iosb, s, info);
     std::shared_ptr<Event> ev;
     NTSTATUS es;
     if (event) ev = ref_as<Event>(event, ObjType::Event, es);
+    if (s >= 0xC0000000) {
+        if (ev) {
+            std::lock_guard lk(wait_mutex());
+            ev->set(false);
+        }
+        return;
+    }
     auto f = ref_as<File>(c.arg(0), ObjType::File, es);
     u64 apc = c.arg(2), ctx = c.arg(3);
     std::lock_guard lk(wait_mutex());
     if (ev) ev->set(true);
+    if (f && !(f->port_flags & 2) && !f->io_done) {
+        f->io_done = true;
+        wake_object(*f);
+    }
     if (apc && c.th) c.th->apcs.push_back(Apc{apc, ctx, iosb, 0});
     else if (f && f->port && ctx && !(f->port_flags & 1)) iocp_post(f->port.get(), f->port_key, ctx, s, info);
 }
@@ -488,7 +514,10 @@ static NTSTATUS scattered(Call& c, bool write) {
         if (write) f->changed = true;
         if (n < count * 4096) break;
     }
-    if (!write && !done && c.arg32(6)) return st::END_OF_FILE;
+    if (!write && !done && c.arg32(6)) {
+        complete_io(c, c.arg(1), c.arg(4), st::END_OF_FILE, 0);
+        return st::END_OF_FILE;
+    }
     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, done);
     return st::SUCCESS;
 }
@@ -645,6 +674,12 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
             *gp<u32>(buf + 4) = have ? tag_of(sb, f->host_path) : 0;
             return st::SUCCESS;
         }
+        case 41: {  // FileIoCompletionNotificationInformation
+            if (!need(4)) return st::INFO_LENGTH_MISMATCH;
+            std::lock_guard lk(wait_mutex());
+            *gp<u32>(buf) = f->port_flags;
+            return st::SUCCESS;
+        }
         case 43: if (!need(4)) return st::INFO_LENGTH_MISMATCH; *gp<u32>(buf) = 2; return st::SUCCESS;  // FileIoPriorityHintInformation
         case 55: return st::INVALID_PARAMETER;  // FileRemoteProtocolInformation: all files here are local
         case 59: {  // FileIdInformation
@@ -755,6 +790,7 @@ NTSYS(NtSetInformationFile) {
     u32 cls = c.arg32(4);
     switch (cls) {
         case 4: {  // FileBasicInformation: 0 leaves a time or the attributes alone
+            if (c.arg32(3) < sizeof(BasicInfo)) return st::INFO_LENGTH_MISMATCH;
             if (f->host_path.empty() || f->link) break;
             auto& b = *gp<BasicInfo>(buf);
             timespec t[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
@@ -797,8 +833,11 @@ NTSYS(NtSetInformationFile) {
             break;
         }
         case 41: {  // FileIoCompletionNotificationInformation
+            if (c.arg32(3) < 4) return st::INFO_LENGTH_MISMATCH;
+            u32 flags = *gp<u32>(buf);
+            if (flags & ~7u) return st::INVALID_PARAMETER;
             std::lock_guard lk(wait_mutex());
-            f->port_flags |= static_cast<u8>(*gp<u32>(buf));
+            f->port_flags |= static_cast<u8>(flags);
             break;
         }
         case 23:  // FilePipeInformation {ReadMode, CompletionMode} (SetNamedPipeHandleState)
@@ -1471,7 +1510,7 @@ static void complete_plain(u64 event, u64 iosb, NTSTATUS s, u64 info) {
     NTSTATUS es;
     if (auto ev = event ? ref_as<Event>(event, ObjType::Event, es) : nullptr) {
         std::lock_guard lk(wait_mutex());
-        ev->set(true);
+        ev->set(s < 0xC0000000);
     }
 }
 
