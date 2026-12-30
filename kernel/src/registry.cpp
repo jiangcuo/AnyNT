@@ -31,6 +31,7 @@
 #include "hostinfo.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
+#include "timezone.hpp"
 #include "../../shell/texts.hpp"
 #include "win32k/session.hpp"
 
@@ -325,7 +326,24 @@ std::shared_ptr<RegNode> g_root;
 std::vector<std::unique_ptr<Hive>> g_hives;
 std::vector<std::weak_ptr<RegNode>> g_app_mounts;
 int g_journal = -1;
+std::string g_journal_path;
+bool g_journal_failed = false;
 bool g_replaying = false;
+bool g_prewarmed = false;
+std::string g_prewarmed_root;
+u32 g_cached_build = 0;
+
+bool ensure_journal_open() {
+    if (g_journal >= 0) return true;
+    if (g_journal_failed || g_journal_path.empty()) return false;
+    g_journal = ::open(g_journal_path.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (g_journal < 0) {
+        g_journal_failed = true;
+        PN_INFO("[registry] changes will not be kept: cannot open %s", g_journal_path.c_str());
+        return false;
+    }
+    return true;
+}
 
 std::pair<const RegNode*, std::shared_ptr<AppHive>> find_app_hive(const RegNode& n) {
     for (const RegNode* p = &n; p; p = p->parent)
@@ -541,7 +559,7 @@ void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, con
         flock(ah->journal_fd, LOCK_UN);
         return;
     }
-    if (g_journal < 0) return;
+    if (!ensure_journal_open()) return;
     if (!persistent(n)) op |= kVolatile;
     std::u16string path = reg_path(n);
     std::vector<u8> rec;
@@ -571,8 +589,8 @@ void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, con
 
 // Applies the records at `from` up to `to`, both places in the journal. Returns where the last whole one ends.
 u64 apply_records(u64 from, u64 to, size_t& applied) {
+    if (from >= to || !ensure_journal_open()) return from;
     const u64 page = from & ~u64{0xFFFF};
-    if (from >= to) return from;
     void* map = mmap(nullptr, to - page, PROT_READ, MAP_PRIVATE, g_journal, static_cast<off_t>(page));
     if (map == MAP_FAILED) {
         logf("[registry] cannot read the journal: %s", strerror(errno));
@@ -654,6 +672,7 @@ u64 apply_records(u64 from, u64 to, size_t& applied) {
 
 // Applies the records from g_seen on.
 void replay() {
+    if (!ensure_journal_open()) return;
     struct stat sb;
     if (fstat(g_journal, &sb) != 0) return;
     size_t applied = 0;
@@ -739,28 +758,32 @@ void apply_later(RegNode& n) {
 }
 
 // The size of the record at `at`, or 0 if there is none.
-size_t record_size(const std::vector<u8>& in, size_t at) {
-    auto num = [&](size_t i) { return u64{rd<u32>(in.data(), static_cast<u32>(i))}; };
-    if (at + 20 > in.size()) return 0;
+size_t record_size(const u8* data, size_t len, size_t at) {
+    auto num = [&](size_t i) {
+        u32 v;
+        std::memcpy(&v, data + i, 4);
+        return u64{v};
+    };
+    if (at + 20 > len) return 0;
     const u64 op = num(at) & ~u64{kVolatile};
     if (op < kCreateKey || op > kLater) return 0;
     size_t p = at + 8;
     for (int i = 0; i < 2; ++i) {
-        if (p + 4 > in.size()) return 0;
+        if (p + 4 > len) return 0;
         const u64 n = num(p);
-        if (n & 1 || n > 0x20000 || p + 4 + n > in.size()) return 0;
+        if (n & 1 || n > 0x20000 || p + 4 + n > len) return 0;
         // Every path begins with \REGISTRY.
         static constexpr char16_t kRoot[] = u"\\REGISTRY";
         if (!i && op != kCompacted) {
             char16_t is[9];
             if (n < sizeof is) return 0;
-            std::memcpy(is, &in[p + 4], sizeof is);
+            std::memcpy(is, data + p + 4, sizeof is);
             for (int k = 0; k < 9; ++k)
                 if ((is[k] >= u'a' && is[k] <= u'z' ? is[k] - 32 : is[k]) != kRoot[k]) return 0;
         }
         p += 4 + n;
     }
-    if (p + 4 > in.size() || p + 4 + num(p) > in.size()) return 0;
+    if (p + 4 > len || p + 4 + num(p) > len) return 0;
     return p + 4 + num(p) - at;
 }
 
@@ -770,35 +793,53 @@ void mend_journal(const std::string& path) {
     struct stat sb;
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    std::vector<u8> in, out;
-    if (fstat(fd, &sb) == 0) {
-        in.resize(static_cast<size_t>(sb.st_size));
-        out.reserve(in.size());
+    if (fstat(fd, &sb) != 0 || sb.st_size <= 0) {
+        ::close(fd);
+        return;
     }
-    size_t got = 0;
-    for (ssize_t r; got < in.size() && (r = pread(fd, &in[got], in.size() - got, static_cast<off_t>(got))) > 0;) got += static_cast<size_t>(r);
+    const size_t sz = static_cast<size_t>(sb.st_size);
+    void* mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
-    if (got != in.size()) return;
-    size_t at = 0, lost = 0;
-    while (at < in.size()) {
-        if (const size_t n = record_size(in, at)) {
+    if (mapped == MAP_FAILED) return;
+    const u8* data = static_cast<const u8*>(mapped);
+    // Fast zero-copy verification pass: jumps straight over kLater payloads without allocating or copying.
+    size_t at = 0;
+    while (at < sz) {
+        const size_t n = record_size(data, sz, at);
+        if (!n) break;
+        const size_t next = at + n;
+        if (next < sz && !record_size(data, sz, next)) break;
+        at = next;
+    }
+    if (at == sz) {
+        munmap(mapped, sz);
+        return;
+    }
+    // Corruption detected at `at`: rebuild only the valid records into `out`.
+    std::vector<u8> out;
+    out.reserve(sz);
+    out.insert(out.end(), data, data + at);
+    size_t lost = 0;
+    while (at < sz) {
+        if (const size_t n = record_size(data, sz, at)) {
             // Half a record takes the beginning of the next ones for its data. They are found inside it.
             size_t next = at + n;
-            if (next < in.size() && !record_size(in, next)) {
+            if (next < sz && !record_size(data, sz, next)) {
                 size_t inner = at + 20;
-                while (inner < next && !record_size(in, inner)) ++inner;
+                while (inner < next && !record_size(data, sz, inner)) ++inner;
                 if (inner < next) {
                     lost += inner - at;
                     at = inner;
                     continue;
                 }
             }
-            out.insert(out.end(), in.begin() + static_cast<long>(at), in.begin() + static_cast<long>(next));
+            out.insert(out.end(), data + at, data + next);
             at = next;
         } else {
             ++at, ++lost;
         }
     }
+    munmap(mapped, sz);
     if (!lost) return;
     const std::string temp = path + ".new";
     fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -806,7 +847,7 @@ void mend_journal(const std::string& path) {
     for (ssize_t w; fd >= 0 && put < out.size() && (w = write(fd, &out[put], out.size() - put)) > 0;) put += static_cast<size_t>(w);
     const bool ok = fd >= 0 && put == out.size() && fsync(fd) == 0;
     if (fd >= 0) ::close(fd);
-    if (ok && rename(temp.c_str(), path.c_str()) == 0) logf("[registry] the journal was damaged: %zu of %zu bytes are left out", lost, in.size());
+    if (ok && rename(temp.c_str(), path.c_str()) == 0) logf("[registry] the journal was damaged: %zu of %zu bytes are left out", lost, sz);
     else unlink(temp.c_str());
 }
 
@@ -819,17 +860,33 @@ void compact_journal(const std::string& path, const std::u16string& user_sid) {
     struct stat sb;
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    std::vector<u8> in;
-    if (fstat(fd, &sb) == 0) in.resize(static_cast<size_t>(sb.st_size));
+    if (fstat(fd, &sb) != 0 || sb.st_size < 24) {
+        ::close(fd);
+        return;
+    }
+    const size_t sz = static_cast<size_t>(sb.st_size);
+    u8 hdr[24];
+    if (pread(fd, hdr, sizeof hdr, 0) != static_cast<ssize_t>(sizeof hdr)) {
+        ::close(fd);
+        return;
+    }
+    auto hdr32 = [&](u32 off) { return rd<u32>(hdr, off); };
+    // Check compaction threshold using only the 24-byte header before reading the full file.
+    const bool with_later = hdr32(0) == kCompacted && hdr32(16) == 4;  // from 0.2.7 on
+    if (with_later && sz < 2ull * hdr32(4) + (1u << 20)) {
+        ::close(fd);
+        return;
+    }
+    if (!with_later && sz < (1u << 20)) {
+        ::close(fd);
+        return;
+    }
+    std::vector<u8> in(sz);
     size_t got = 0;
     for (ssize_t r; got < in.size() && (r = pread(fd, &in[got], in.size() - got, static_cast<off_t>(got))) > 0;) got += static_cast<size_t>(r);
     ::close(fd);
-    if (got != in.size() || got < 24) return;
+    if (got != in.size()) return;
     auto num = [&](size_t at) { return rd<u32>(in.data(), static_cast<u32>(at)); };
-    // Again when it has doubled, and then some.
-    const bool with_later = num(0) == kCompacted && num(16) == 4;  // from 0.2.7 on
-    if (with_later && got < 2ull * num(4) + (1u << 20)) return;
-    if (!with_later && got < (1u << 20)) return;
 
     struct Record {
         size_t at, size;
@@ -1162,7 +1219,7 @@ std::recursive_mutex& registry_mutex() {
 
 RegistryLock::RegistryLock() : lk_(registry_mutex()) {
     if (g_replaying) return;
-    if (g_journal >= 0 && shared().end != g_seen) {
+    if (!g_journal_failed && !g_journal_path.empty() && shared().end != g_seen) {
         SharedRegistry& sh = shared();
         sh.lock.lock();
         replay();
@@ -1894,9 +1951,16 @@ void reg_flush(const RegNode& n) {
     }
 }
 
-void registry_init(const std::string& root, const std::u16string& user_sid) {
+static void build_static_registry(const std::string& root, const std::u16string& user_sid) {
     g_user_sid = user_sid;
-    std::lock_guard lk(registry_mutex());
+    g_hives.clear();
+    g_later.clear();
+    g_seen = 0;
+    if (g_journal >= 0) {
+        ::close(g_journal);
+        g_journal = -1;
+    }
+    g_journal_failed = false;
     g_root = make_node(u"REGISTRY", false);
     RegNode& machine = ensure(*g_root, u"MACHINE", false);
     RegNode& user = ensure(*g_root, u"USER", false);
@@ -2278,20 +2342,47 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
         }
     }
 
-    const std::string jpath = cfg + "POCKETNT.JOURNAL";
+    g_journal_path = cfg + "POCKETNT.JOURNAL";
+}
+
+static u32 query_installed_build_locked() {
+    RegNode* n = nullptr;
+    auto parts = split(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    if (!nt_success(walk(parts, parts.size(), false, n))) return 0;
+    const RegValue* v = reg_value(*n, u"CurrentBuildNumber");
+    u32 build = 0;
+    for (size_t i = 0; v && i + 1 < v->data.size() && v->data[i] >= '0' && v->data[i] <= '9'; i += 2) build = build * 10 + (v->data[i] - '0');
+    return build;
+}
+
+void registry_init(const std::string& root, const std::u16string& user_sid) {
+    std::lock_guard lk(registry_mutex());
+    if (g_prewarmed && g_prewarmed_root == root && g_user_sid == user_sid) {
+        // Fast COW child path: hives, static defaults, and prior journal records are already in memory.
+        // Only open & replay the journal if newer records were written after the zygote snapshot.
+        if (!g_journal_failed && !g_journal_path.empty() && shared().end != g_seen) {
+            SharedRegistry& sh = shared();
+            sh.lock.lock();
+            replay();
+            sh.lock.unlock();
+        }
+        return;
+    }
+    g_prewarmed = false;
+    g_prewarmed_root.clear();
+    g_cached_build = 0;
+    build_static_registry(root, user_sid);
     SharedRegistry& sh = shared();
     sh.lock.lock();
     const bool first = sh.session_start == ~0ull;
     if (first) {
-        mend_journal(jpath);
-        compact_journal(jpath, user_sid);
+        mend_journal(g_journal_path);
+        compact_journal(g_journal_path, user_sid);
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif
     }
-    g_journal = ::open(jpath.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (g_journal < 0) {
-        PN_INFO("[registry] changes will not be kept: cannot open %s", jpath.c_str());
+    if (!ensure_journal_open()) {
         sh.lock.unlock();
         return;
     }
@@ -2301,15 +2392,63 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     if (first) leave_temporary_profile(root);
 }
 
+void registry_prewarm(const std::string& root, const std::u16string& user_sid) {
+    if (root.empty()) return;
+    {
+        std::lock_guard lk(registry_mutex());
+        build_static_registry(root, user_sid);
+        SharedRegistry& sh = shared();
+        sh.lock.lock();
+        const bool first = sh.session_start == ~0ull;
+        if (first) {
+            mend_journal(g_journal_path);
+            compact_journal(g_journal_path, user_sid);
+        }
+        if (ensure_journal_open()) {
+            if (first) sh.session_start = sh.end = static_cast<u64>(lseek(g_journal, 0, SEEK_END));
+            replay();
+            // Never keep g_journal open in the zygote across fork(): exec_child closes non-session FDs.
+            ::close(g_journal);
+            g_journal = -1;
+        }
+        sh.lock.unlock();
+        if (first) leave_temporary_profile(root);
+        g_cached_build = query_installed_build_locked();
+        g_prewarmed = true;
+        g_prewarmed_root = root;
+    }
+    // Populate g_zone and volatile TimeZoneInformation in memory while still in the zygote.
+    timezone_init();
+    if (g_journal >= 0) {
+        ::close(g_journal);
+        g_journal = -1;
+    }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+void registry_prewarm_sync() {
+    if (!g_prewarmed || g_journal_failed || g_journal_path.empty()) return;
+    const u64 end = shared().end.load(std::memory_order_relaxed);
+    if (end <= g_seen || end - g_seen < (32u << 10)) return;
+    std::lock_guard lk(registry_mutex());
+    SharedRegistry& sh = shared();
+    sh.lock.lock();
+    if (ensure_journal_open()) {
+        replay();
+        ::close(g_journal);
+        g_journal = -1;
+    }
+    sh.lock.unlock();
+}
+
+bool registry_is_prewarmed() { return g_prewarmed; }
+
 u32 installed_build() {
+    if (g_cached_build && shared().end == g_seen) return g_cached_build;
     RegistryLock lk;
-    RegNode* n = nullptr;
-    auto parts = split(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
-    if (!nt_success(walk(parts, parts.size(), false, n))) return 0;
-    const RegValue* v = reg_value(*n, u"CurrentBuildNumber");
-    u32 build = 0;
-    for (size_t i = 0; v && i + 1 < v->data.size() && v->data[i] >= '0' && v->data[i] <= '9'; i += 2) build = build * 10 + (v->data[i] - '0');
-    return build;
+    return query_installed_build_locked();
 }
 
 bool security_database_exists() {

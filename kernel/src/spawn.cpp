@@ -2,7 +2,6 @@
 
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -15,10 +14,13 @@
 #include <mutex>
 #include <thread>
 
+#include "boot.hpp"
 #include "console.hpp"
 #include "fs.hpp"
 #include "log.hpp"
+#include "nls.hpp"
 #include "oldlinux.hpp"
+#include "registry.hpp"
 #include "vm.hpp"
 #include "win32k/session.hpp"
 
@@ -335,7 +337,7 @@ struct Request {
     prctl(PR_SET_NAME, "zygote");
     for (int sig : {SIGINT, SIGQUIT, SIGHUP, SIGTSTP}) signal(sig, SIG_IGN);  // for the Windows processes
     signal(SIGCHLD, SIG_IGN);  // children are reaped automatically
-    bool prewarmed = false;
+    bool prewarmed = registry_is_prewarmed();
     for (;;) {
         std::string buf(64 << 10, '\0');
         std::vector<int> fds;
@@ -347,12 +349,16 @@ struct Request {
             continue;
         }
         std::memcpy(&r, buf.data(), sizeof r);
-        // Pre-warm read-only system directory listings and xattr probing lazily on the first child
-        // spawn so single-shot commands pay zero cost while child trees inherit warm COW caches.
-        if (r.what == Request::Child && !prewarmed) {
-            prewarmed = true;
-            fs_prewarm_system_dirs();
-            file_prewarm_xattr(fs_root());
+        // Pre-warm read-only system directory listings, xattr probing, language, parsed registry
+        // hives + journal, timezone, and immutable boot assets lazily on the first child spawn
+        // when not already inherited prewarmed from standalone root.
+        if (r.what == Request::Child) {
+            if (!prewarmed) {
+                prewarmed = true;
+                zygote_prewarm_host_state(0);
+            } else {
+                registry_prewarm_sync();
+            }
         }
         pid_t pid = fork();
         if (pid == 0) {
@@ -416,19 +422,44 @@ static void find_self() {
     if (n > 0) g_self.assign(buf, static_cast<size_t>(n));
 }
 
-void zygote_start() {
+void zygote_prewarm_host_state(u32 acp_override) {
+    const char* force_exec = std::getenv("POCKETNT_SPAWN_EXEC");
+    if (force_exec && force_exec[0] == '1') return;
+    fs_prewarm_system_dirs();
+    file_prewarm_xattr(fs_root());
+    const char* no_prewarm = std::getenv("POCKETNT_NO_ZYGOTE_PREWARM");
+    if (no_prewarm && no_prewarm[0] == '1') return;
+    const Language& lang = installed_language();
+    g_config.lcid = lang.lcid;
+    g_config.acp = acp_override ? acp_override : lang.acp;
+    g_config.oemcp = acp_override ? acp_override : lang.oemcp;
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    g_config.cpus = cpus > 0 && cpus <= 64 ? static_cast<u32>(cpus) : 1;
+    registry_prewarm(fs_root(), u"S-1-5-21-1385281523-3014575127-2380912836-1000");
+    boot_prewarm_assets();
+}
+
+int zygote_prepare() {
     find_self();
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
     int size = 256 << 10;
     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+    dup2(sv[0], win32k::kZygoteFd);
+    ::close(sv[0]);
+    return sv[1];
+}
+
+void zygote_fork(int server_fd) {
+    if (server_fd < 0) return;
     std::fflush(nullptr);
     pid_t pid = fork();
     if (pid == 0) {
-        // Release the parent's session mapping so each forked child joins cleanly in session_init().
-        munmap(reinterpret_cast<void*>(win32k::g_session_base), win32k::kSessionSize);
+        // Keep g_session_base mapped (MAP_SHARED of kSessionFd) so zygote_main can sync
+        // SharedRegistry during prewarm and forked children skip redundant session mmap().
         // The request socket; and what the session's processes share, but for what tells that one is alive.
-        dup2(sv[1], 3);
+        dup2(server_fd, 3);
+        ::close(win32k::kZygoteFd);
         ::close(win32k::kLivenessFd);
         close_from(4, win32k::kSessionFd, win32k::kSessionFdEnd);
         int null = ::open("/dev/null", O_RDWR | O_CLOEXEC);  // the terminal, or a pipe, may end before the session does
@@ -436,10 +467,11 @@ void zygote_start() {
         ::close(null);
         zygote_main(3);
     }
-    ::close(sv[1]);
-    if (pid > 0) dup2(sv[0], win32k::kZygoteFd);
-    ::close(sv[0]);
+    ::close(server_fd);
+    if (pid < 0) ::close(win32k::kZygoteFd);
 }
+
+void zygote_start() { zygote_fork(zygote_prepare()); }
 
 void spawn_init(const std::vector<std::string>& kernel_args) {
     find_self();

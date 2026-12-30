@@ -352,7 +352,7 @@ u64 now_ms() {
 
 // Splits off the first program. This process only waits, so that it ends with the session: a program
 // may end before others that it had started for it, and whoever started us takes our end for theirs.
-static void launch(pid_t host, int liveness_write) {
+static void launch(pid_t host, int liveness_write, int zygote_server) {
     pid_t me = getpid(), program = fork();
     if (program < 0) fatal("fork: %s", strerror(errno));
     if (program == 0) {
@@ -361,6 +361,8 @@ static void launch(pid_t host, int liveness_write) {
         return;
     }
     ::close(liveness_write);
+    if (zygote_server >= 0) ::close(zygote_server);
+    ::close(kZygoteFd);
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
     int status = 0;
@@ -369,8 +371,16 @@ static void launch(pid_t host, int liveness_write) {
     _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
 }
 
+static u32 acp_from_args(const std::vector<std::string>& args) {
+    for (size_t i = 0; i + 1 < args.size(); ++i)
+        if (args[i] == "--acp") return static_cast<u32>(std::strtoul(args[i + 1].c_str(), nullptr, 10));
+    return 0;
+}
+
 // The last one is for a phone that has no room below 4 GB. What was tried of 32-bit programs runs with it, too.
 constexpr u64 kPlaces[] = {0xC0000000, 0xD0000000, 0xB0000000, 0xA0000000, 0x90000000, 0x80000000, 0x1E00000000};
+
+static bool g_session_mapped = false;
 
 static bool try_map_session() {
     return map_at(g_session_base, kSessionSize, PROT_READ | PROT_WRITE, MAP_SHARED, kSessionFd) != MAP_FAILED;
@@ -398,7 +408,10 @@ static void place_session() {
     for (u64 at : kPlaces) {
         if (first && at != first) continue;
         g_session_base = at;
-        if (try_map_session()) return;
+        if (try_map_session()) {
+            g_session_mapped = true;
+            return;
+        }
         why = errno;
         say_whats_there();
     }
@@ -407,7 +420,10 @@ static void place_session() {
 
 static void join_session(const char* at) {
     g_session_base = strtoull(at, nullptr, 16);
-    if (try_map_session()) return;
+    if (try_map_session()) {
+        g_session_mapped = true;
+        return;
+    }
     const int why = errno;
     say_whats_there();
     fatal("cannot map the session at %s: %s", at, strerror(why));
@@ -422,7 +438,7 @@ static void keep_as(int fd, int want) {
 void session_init(int w, int h, const std::string& socket, const std::vector<std::string>& kernel_args) {
     const char* joined = getenv("POCKETNT_SESSION");
     if (joined && fcntl(kSessionFd, F_GETFD) >= 0) {
-        join_session(joined);
+        if (!g_session_mapped) join_session(joined);
         if (root()->magic == kMagic) return;
         fatal("the session's memory is not ours");
     }
@@ -449,30 +465,36 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     snprintf(at, sizeof at, "%llx", static_cast<unsigned long long>(g_session_base));
     setenv("POCKETNT_SESSION", at, 1);
     display_init(w, h);
-    zygote_start();
 
     // The write end stays open in every process of the session; the host reads end of file
     // when the last is gone.
     int pfd[2];
     if (pipe(pfd) != 0) fatal("pipe: %s", strerror(errno));
-    pid_t pid = -1;
-    if (socket.empty()) {
-        pid = fork();
-        if (pid < 0) fatal("fork: %s", strerror(errno));
-        if (pid > 0) {
-            ::close(pfd[0]);
-            launch(pid, pfd[1]);
-            keep_as(pfd[1], kLivenessFd);
-            return;
-        }
-        setsid();
-        int null = ::open("/dev/null", O_RDWR);
-        for (int k = 0; k < 3; ++k) dup2(null, k);
-        ::close(pfd[1]);
-        host_main(pfd[0], -1, w, h, "", kernel_args);
+    if (!socket.empty()) {
+        // Serving (--session NAME): this process is the host; zygote lazily prewarms on first child.
+        zygote_start();
+        host_main(pfd[0], pfd[1], w, h, socket, kernel_args);
     }
-    // Serving: this process is the host, and programs are started from it.
-    host_main(pfd[0], pfd[1], w, h, socket, kernel_args);
+    // Standalone mode: create the zygote socketpair before forking the host so the host inherits
+    // kZygoteFd without registry RSS, then prewarm ONCE in the root program right before forking
+    // the zygote so root, zygote, and all children share one COW registry/fs/asset snapshot.
+    const int zsrv = zygote_prepare();
+    pid_t pid = fork();
+    if (pid < 0) fatal("fork: %s", strerror(errno));
+    if (pid > 0) {
+        ::close(pfd[0]);
+        launch(pid, pfd[1], zsrv);
+        keep_as(pfd[1], kLivenessFd);
+        zygote_prewarm_host_state(acp_from_args(kernel_args));
+        zygote_fork(zsrv);
+        return;
+    }
+    if (zsrv >= 0) ::close(zsrv);
+    setsid();
+    int null = ::open("/dev/null", O_RDWR);
+    for (int k = 0; k < 3; ++k) dup2(null, k);
+    ::close(pfd[1]);
+    host_main(pfd[0], -1, w, h, "", kernel_args);
 }
 
 void session_register() {

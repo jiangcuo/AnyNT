@@ -70,8 +70,15 @@ bool decode_spec(const std::string& data, BootSpec& s);
 // Starts the zygote, which starts the session's processes: once, by the one that makes the session, before the
 // seccomp filter and before any thread.
 void zygote_start();
+// Split form for standalone sessions: prepare the socketpair before forking the host so the host
+// inherits kZygoteFd without registry RSS, then prewarm once in the root program before forking zygote.
+int zygote_prepare();
+void zygote_prewarm_host_state(u32 acp_override = 0);
+void zygote_fork(int server_fd);
 // Entry point invoked inside a child forked from the zygote (bypassing execv()).
 [[noreturn]] void run_kernel_main(int argc, char** argv);
+// Pre-loads immutable system boot assets (apisetschema.dll .apiset, NLS tables) once in the zygote.
+void boot_prewarm_assets();
 // kernel_args are the options every child kernel gets (root, log, verbosity...).
 void spawn_init(const std::vector<std::string>& kernel_args);
 

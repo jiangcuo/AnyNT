@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <unordered_map>
 
 #include "file.hpp"
 #include "fs.hpp"
@@ -106,8 +107,12 @@ void keep_time(const std::atomic<u32>& microseconds) {
     }
 }
 
+static u32 g_cached_phys_pages = 0;
+static std::vector<u8> g_prewarmed_apiset;
+static std::unordered_map<std::string, std::vector<u8>> g_prewarmed_nls;
+
 // Every process writes the same here, but for the cookie.
-static void setup_kusd() {
+static void setup_kusd(bool is_child) {
     const int fd = win32k::kTimeFd;
     map_kusd();
     u64 at = kUserSharedData;
@@ -132,82 +137,87 @@ static void setup_kusd() {
     }
 
     u8* k = g_kusd_rw;
-    *reinterpret_cast<u32*>(k + kusd::TickCountMultiplier) = 0x0FA00000;
+    const bool already_init = k[kusd::ProductTypeIsValid] != 0;
+    if (!is_child || !already_init) {
+        *reinterpret_cast<u32*>(k + kusd::TickCountMultiplier) = 0x0FA00000;
 #if defined(POCKETNT_X64_GUEST)
-    *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = IMAGE_FILE_MACHINE_AMD64;
-    *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = IMAGE_FILE_MACHINE_AMD64;
+        *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = IMAGE_FILE_MACHINE_AMD64;
+        *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = IMAGE_FILE_MACHINE_AMD64;
 #else
-    *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = 0xAA64;
-    *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = 0xAA64;
+        *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = 0xAA64;
+        *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = 0xAA64;
 #endif
-    const char16_t* root = u"C:\\Windows";
-    std::memcpy(k + kusd::NtSystemRoot, root, 2 * std::char_traits<char16_t>::length(root));
-    *reinterpret_cast<u32*>(k + kusd::NtBuildNumber) = g_config.build;
-    *reinterpret_cast<u32*>(k + kusd::NtProductType) = 1;  // NtProductWinNt
-    k[kusd::ProductTypeIsValid] = 1;
+        const char16_t* root = u"C:\\Windows";
+        std::memcpy(k + kusd::NtSystemRoot, root, 2 * std::char_traits<char16_t>::length(root));
+        *reinterpret_cast<u32*>(k + kusd::NtBuildNumber) = g_config.build;
+        *reinterpret_cast<u32*>(k + kusd::NtProductType) = 1;  // NtProductWinNt
 #if defined(POCKETNT_X64_GUEST)
-    *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 9;  // PROCESSOR_ARCHITECTURE_AMD64
+        *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 9;  // PROCESSOR_ARCHITECTURE_AMD64
 #else
-    *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 12;  // PROCESSOR_ARCHITECTURE_ARM64
+        *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 12;  // PROCESSOR_ARCHITECTURE_ARM64
 #endif
-    *reinterpret_cast<u32*>(k + kusd::NtMajorVersion) = 10;
-    *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
-    auto feature = [&](int f, bool on) { k[kusd::ProcessorFeatures + f] = on ? 1 : 0; };
+        *reinterpret_cast<u32*>(k + kusd::NtMajorVersion) = 10;
+        *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
+        auto feature = [&](int f, bool on) { k[kusd::ProcessorFeatures + f] = on ? 1 : 0; };
 #if defined(POCKETNT_X64_GUEST)
-    // Standard x64 baseline PF_* flags matching Box64 default CPUID (SSE..SSE4.2, cmpxchg16b, rdtscp, fastfail, NX).
-    for (int f : {2, 3, 6, 8, 9, 10, 12, 13, 14, 23, 28, 36, 37, 38, 42}) feature(f, true);
-    // KUSER_SHARED_DATA.XState (offset 0x3D8): legacy x87 (bit 0) + SSE (bit 1) = 0x3, FXSAVE size 0x200.
-    *reinterpret_cast<u64*>(k + 0x3D8) = 0x3;    // EnabledFeatures
-    *reinterpret_cast<u64*>(k + 0x3E0) = 0x3;    // EnabledVolatileFeatures
-    *reinterpret_cast<u32*>(k + 0x3E8) = 0x200;  // Size
-    *reinterpret_cast<u32*>(k + 0x3EC) = 0;      // ControlFlags
-    *reinterpret_cast<u32*>(k + 0x3F0) = 0x0;    // Features[0].Offset (x87)
-    *reinterpret_cast<u32*>(k + 0x3F4) = 0xA0;   // Features[0].Size
-    *reinterpret_cast<u32*>(k + 0x3F8) = 0xA0;   // Features[1].Offset (SSE)
-    *reinterpret_cast<u32*>(k + 0x3FC) = 0x100;  // Features[1].Size
+        // Standard x64 baseline PF_* flags matching Box64 default CPUID (SSE..SSE4.2, cmpxchg16b, rdtscp, fastfail, NX).
+        for (int f : {2, 3, 6, 8, 9, 10, 12, 13, 14, 23, 28, 36, 37, 38, 42}) feature(f, true);
+        // KUSER_SHARED_DATA.XState (offset 0x3D8): legacy x87 (bit 0) + SSE (bit 1) = 0x3, FXSAVE size 0x200.
+        *reinterpret_cast<u64*>(k + 0x3D8) = 0x3;    // EnabledFeatures
+        *reinterpret_cast<u64*>(k + 0x3E0) = 0x3;    // EnabledVolatileFeatures
+        *reinterpret_cast<u32*>(k + 0x3E8) = 0x200;  // Size
+        *reinterpret_cast<u32*>(k + 0x3EC) = 0;      // ControlFlags
+        *reinterpret_cast<u32*>(k + 0x3F0) = 0x0;    // Features[0].Offset (x87)
+        *reinterpret_cast<u32*>(k + 0x3F4) = 0xA0;   // Features[0].Size
+        *reinterpret_cast<u32*>(k + 0x3F8) = 0xA0;   // Features[1].Offset (SSE)
+        *reinterpret_cast<u32*>(k + 0x3FC) = 0x100;  // Features[1].Size
 #else
-    // PF_* feature flags: those of every ARM64 processor, and those Linux says this one has. JavaScript engines
-    // write FJCVTZS where flag 44 is set, and a processor before ARMv8.3 ends the program there.
-    for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) feature(f, true);
-    const unsigned long has = processor_features();
-    const unsigned long has2 = getauxval(AT_HWCAP2);
-    feature(30, (has & (HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2)) == (HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2));
-    feature(31, has & HWCAP_CRC32);
-    feature(34, has & HWCAP_ATOMICS);
-    feature(43, has & HWCAP_ASIMDDP);
-    feature(44, has & HWCAP_JSCVT);
-    feature(45, has & HWCAP_LRCPC);
-    // Not SVE and SME: the contexts of threads that programs get and set have no room for their registers here.
-    feature(62, has & HWCAP_USCAT);
-    feature(64, has & HWCAP_SHA3);
-    feature(65, has & HWCAP_SHA512);
-    feature(66, has2 & HWCAP2_I8MM);
-    feature(67, (has & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP));
-    feature(68, has2 & HWCAP2_BF16);
-    feature(69, has2 & HWCAP2_EBF16);
+        // PF_* feature flags: those of every ARM64 processor, and those Linux says this one has. JavaScript engines
+        // write FJCVTZS where flag 44 is set, and a processor before ARMv8.3 ends the program there.
+        for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) feature(f, true);
+        const unsigned long has = processor_features();
+        const unsigned long has2 = getauxval(AT_HWCAP2);
+        feature(30, (has & (HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2)) == (HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2));
+        feature(31, has & HWCAP_CRC32);
+        feature(34, has & HWCAP_ATOMICS);
+        feature(43, has & HWCAP_ASIMDDP);
+        feature(44, has & HWCAP_JSCVT);
+        feature(45, has & HWCAP_LRCPC);
+        // Not SVE and SME: the contexts of threads that programs get and set have no room for their registers here.
+        feature(62, has & HWCAP_USCAT);
+        feature(64, has & HWCAP_SHA3);
+        feature(65, has & HWCAP_SHA512);
+        feature(66, has2 & HWCAP2_I8MM);
+        feature(67, (has & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP));
+        feature(68, has2 & HWCAP2_BF16);
+        feature(69, has2 & HWCAP2_EBF16);
 #endif
-    *reinterpret_cast<u32*>(k + kusd::SuiteMask) = 0x110;  // single user terminal server
-    *reinterpret_cast<u32*>(k + kusd::ActiveConsoleId) = 1;
-    // Spin-wait backoff divides by this; Windows measures it at boot.
-    *reinterpret_cast<u16*>(k + kusd::CyclesPerYield) = 10;
-    *reinterpret_cast<u32*>(k + kusd::NumberOfPhysicalPages) =
-        static_cast<u32>(host_memory().total / 4096);
-    // Programs ask for the performance counter thousands of times a second: ntdll reads the processor's own, without a
-    // system call, where this says so. QpcBias stays 0.
-    *reinterpret_cast<u64*>(k + kusd::QpcFrequency) = performance_frequency();
-    k[kusd::QpcShift] = 0;
-    k[kusd::QpcBypassEnabled] = counter_frequency() != 0;
-    u32 none = 0;
-    __atomic_compare_exchange_n(reinterpret_cast<u32*>(k + kusd::Cookie), &none,
-                                static_cast<u32>(now_100ns(CLOCK_MONOTONIC) * 2654435761u) | 1, false, __ATOMIC_SEQ_CST,
-                                __ATOMIC_SEQ_CST);
-    *reinterpret_cast<u32*>(k + kusd::ActiveProcessorCount) = g_config.cpus;
-    k[kusd::ActiveGroupCount] = 1;
-    *reinterpret_cast<u16*>(k + kusd::UnparkedProcessorCount) = static_cast<u16>(g_config.cpus);
-    update_kusd();
-    std::thread([] {
-        for (;; sleep(60)) update_timezone();  // daylight saving time may begin or end
-    }).detach();
+        *reinterpret_cast<u32*>(k + kusd::SuiteMask) = 0x110;  // single user terminal server
+        *reinterpret_cast<u32*>(k + kusd::ActiveConsoleId) = 1;
+        // Spin-wait backoff divides by this; Windows measures it at boot.
+        *reinterpret_cast<u16*>(k + kusd::CyclesPerYield) = 10;
+        *reinterpret_cast<u32*>(k + kusd::NumberOfPhysicalPages) =
+            g_cached_phys_pages ? g_cached_phys_pages : static_cast<u32>(host_memory().total / 4096);
+        // Programs ask for the performance counter thousands of times a second: ntdll reads the processor's own, without a
+        // system call, where this says so. QpcBias stays 0.
+        *reinterpret_cast<u64*>(k + kusd::QpcFrequency) = performance_frequency();
+        k[kusd::QpcShift] = 0;
+        k[kusd::QpcBypassEnabled] = counter_frequency() != 0;
+        u32 none = 0;
+        __atomic_compare_exchange_n(reinterpret_cast<u32*>(k + kusd::Cookie), &none,
+                                    static_cast<u32>(now_100ns(CLOCK_MONOTONIC) * 2654435761u) | 1, false, __ATOMIC_SEQ_CST,
+                                    __ATOMIC_SEQ_CST);
+        *reinterpret_cast<u32*>(k + kusd::ActiveProcessorCount) = g_config.cpus;
+        k[kusd::ActiveGroupCount] = 1;
+        *reinterpret_cast<u16*>(k + kusd::UnparkedProcessorCount) = static_cast<u16>(g_config.cpus);
+        __atomic_store_n(&k[kusd::ProductTypeIsValid], 1, __ATOMIC_RELEASE);
+        update_kusd();
+    }
+    if (!is_child) {
+        std::thread([] {
+            for (;; sleep(60)) update_timezone();  // daylight saving time may begin or end
+        }).detach();
+    }
 }
 
 // ---- helpers ------------------------------------------------------------------------------
@@ -242,6 +252,59 @@ static std::string system32_file(const char* name) {
     ResolvedPath rp;
     resolve_nt_path(u"\\??\\C:\\Windows\\System32\\" + widen(name), rp);
     return rp.exists ? rp.host : std::string();
+}
+
+static std::vector<u8> read_file_bytes(const std::string& host) {
+    int fd = ::open(host.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || sb.st_size <= 0) {
+        ::close(fd);
+        return {};
+    }
+    std::vector<u8> out(static_cast<size_t>(sb.st_size));
+    size_t off = 0;
+    while (off < out.size()) {
+        ssize_t n = pread(fd, out.data() + off, out.size() - off, static_cast<off_t>(off));
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    out.resize(off);
+    return out;
+}
+
+static u64 load_nls_readonly(const char* name) {
+    if (auto it = g_prewarmed_nls.find(name); it != g_prewarmed_nls.end() && !it->second.empty()) {
+        const auto& bytes = it->second;
+        u64 base = alloc_guest(bytes.size());
+        std::memcpy(gp<void>(base), bytes.data(), bytes.size());
+        u64 b = base, s = bytes.size();
+        u32 old;
+        AddressSpace::get().protect(b, s, PAGE_READONLY, old);
+        return base;
+    }
+    return load_file_readonly(system32_file(name));
+}
+
+void boot_prewarm_assets() {
+    g_cached_phys_pages = static_cast<u32>(host_memory().total / 4096);
+    if (g_prewarmed_apiset.empty()) {
+        const std::string ap = system32_file("apisetschema.dll");
+        if (!ap.empty()) g_prewarmed_apiset = pe_section_bytes(ap, ".apiset");
+    }
+    char acp[32], oem[32];
+    std::snprintf(acp, sizeof(acp), "C_%u.NLS", g_config.acp);
+    std::snprintf(oem, sizeof(oem), "C_%u.NLS", g_config.oemcp);
+    const char* names[] = {acp, oem, "l_intl.nls"};
+    for (const char* name : names) {
+        if (g_prewarmed_nls.count(name)) continue;
+        const std::string host = system32_file(name);
+        if (!host.empty()) {
+            auto bytes = read_file_bytes(host);
+            if (!bytes.empty()) g_prewarmed_nls.emplace(name, std::move(bytes));
+        }
+    }
 }
 
 static void put_ustr(u64 at, u64& pool, const std::u16string& s) {
@@ -634,7 +697,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     ke::attach(spec.parent_pid);
     PN_INFO("[boot] pid %llu session %u", (unsigned long long)proc.pid, proc.session);
 
-    setup_kusd();
+    setup_kusd(spec.child);
 
     NTSTATUS s;
     auto exe = open_image_section(dos_to_nt(spec.image), s);
@@ -680,12 +743,14 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         PN_INFO("[wow] a 32-bit program, its ntdll at %llx", (unsigned long long)g_ntdll32);
     }
     // The folders of the user's profile. Programs expect the shell to have made them.
-    for (const char* d : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Favorites", "Links",
-                          "Saved Games", "Searches", "Contacts", "AppData/Local/Temp", "AppData/LocalLow",
-                          "AppData/Roaming/Microsoft/Windows/Recent", "AppData/Roaming/Microsoft/Windows/SendTo",
-                          "AppData/Roaming/Microsoft/Windows/Start Menu/Programs", "AppData/Local/Microsoft/Windows/INetCache"}) {
-        std::error_code ec;
-        std::filesystem::create_directories(fs_root() + "/Users/user/" + d, ec);
+    if (!spec.child) {
+        for (const char* d : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Favorites", "Links",
+                              "Saved Games", "Searches", "Contacts", "AppData/Local/Temp", "AppData/LocalLow",
+                              "AppData/Roaming/Microsoft/Windows/Recent", "AppData/Roaming/Microsoft/Windows/SendTo",
+                              "AppData/Roaming/Microsoft/Windows/Start Menu/Programs", "AppData/Local/Microsoft/Windows/INetCache"}) {
+            std::error_code ec;
+            std::filesystem::create_directories(fs_root() + "/Users/user/" + d, ec);
+        }
     }
     registry_init(fs_root(), u"S-1-5-21-1385281523-3014575127-2380912836-1000");
     if (const u32 build = installed_build()) {
@@ -693,8 +758,12 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         *reinterpret_cast<u32*>(g_kusd_rw + kusd::NtBuildNumber) = build;
     }
     csr_init();
-    timezone_init();
-    update_timezone();
+    if (!registry_is_prewarmed()) {
+        timezone_init();
+        update_timezone();
+    } else if (!spec.child) {
+        update_timezone();
+    }
 
     // The program.
     std::u16string image_dos = spec.image;
@@ -740,7 +809,10 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     *gp<u32>(p + peb::SessionId) = proc.session;
 
     // API set schema: the .apiset section of apisetschema.dll.
-    auto apiset = pe_section_bytes(system32_file("apisetschema.dll"), ".apiset");
+    std::vector<u8> apiset_local;
+    const std::vector<u8>& apiset = !g_prewarmed_apiset.empty()
+        ? g_prewarmed_apiset
+        : (apiset_local = pe_section_bytes(system32_file("apisetschema.dll"), ".apiset"));
     if (apiset.empty()) fatal("cannot read the API set schema");
     u64 am = alloc_guest(apiset.size());
     std::memcpy(gp<void>(am), apiset.data(), apiset.size());
@@ -760,9 +832,9 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     char acp[32], oem[32];
     std::snprintf(acp, sizeof(acp), "C_%u.NLS", g_config.acp);
     std::snprintf(oem, sizeof(oem), "C_%u.NLS", g_config.oemcp);
-    u64 acp_data = load_file_readonly(system32_file(acp));
-    u64 oem_data = g_config.oemcp == g_config.acp ? acp_data : load_file_readonly(system32_file(oem));
-    u64 case_data = load_file_readonly(system32_file("l_intl.nls"));
+    u64 acp_data = load_nls_readonly(acp);
+    u64 oem_data = g_config.oemcp == g_config.acp ? acp_data : load_nls_readonly(oem);
+    u64 case_data = load_nls_readonly("l_intl.nls");
     if (!acp_data || !oem_data || !case_data) fatal("missing code page tables (%s, %s, l_intl.nls)", acp, oem);
     *gp<u64>(p + peb::AnsiCodePageData) = acp_data;
     *gp<u64>(p + peb::OemCodePageData) = oem_data;

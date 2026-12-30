@@ -63,6 +63,12 @@ private:
 };
 
 void registry_init(const std::string& root, const std::u16string& user_sid);
+// Pre-warms the in-memory registry (hives + static defaults + journal replay + timezone) once
+// in the zygote so forked children inherit it via COW without re-parsing hives or journal.
+void registry_prewarm(const std::string& root, const std::u16string& user_sid);
+// Absorbs large batches of new journal records into the zygote's COW tree between forks.
+void registry_prewarm_sync();
+bool registry_is_prewarmed();
 // The build number of the installed Windows, 0 if its registry has none.
 u32 installed_build();
 
