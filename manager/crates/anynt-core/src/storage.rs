@@ -398,11 +398,12 @@ fn clear_dir_contents(dir: &Path) -> io::Result<u64> {
     Ok(freed)
 }
 
-/// Detect basic Windows rootfs validity and installed features (e.g. WOW64).
+/// Detect basic Windows rootfs validity and installed features (e.g. WOW64 / ARM64 Prism).
 pub fn inspect_rootfs(rootfs: &Path) -> RootfsSummary {
     let valid = rootfs.join("Windows/System32/ntdll.dll").is_file();
     let has_wow64 = rootfs.join("Windows/SysWOW64/ntdll.dll").is_file()
-        && rootfs.join("Windows/System32/wow64cpu.dll").is_file();
+        && (rootfs.join("Windows/System32/wow64cpu.dll").is_file()
+            || rootfs.join("Windows/System32/xtajit.dll").is_file());
     let has_journal = rootfs
         .join("Windows/System32/config/POCKETNT.JOURNAL")
         .is_file();

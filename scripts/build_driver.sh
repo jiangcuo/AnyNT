@@ -32,6 +32,13 @@ zig c++ -target $cpu-windows-gnu -std=c++20 -O2 -s -fno-exceptions -fno-rtti -sh
     -o build/guest/pntsxs$to.dll driver/sxs/cache.cpp driver/sxs/pntsxs.rc driver/sxs/pntsxs.def -lole32 -lshlwapi -luser32
 rm -f build/guest/pntsxs$to.lib build/guest/pntsxs$to.pdb
 echo "[driver] build/guest/pntsxs$to.dll"
+# pntwincredui.dll, Win32 credential prompt dialog for mstsc and CredUI callers.
+zig c++ -target $cpu-windows-gnu -std=c++20 -O2 -s -fno-exceptions -fno-rtti -shared \
+    -Wall -Wno-unused-parameter -Wno-missing-field-initializers \
+    -o build/guest/pntwincredui$to.dll driver/credui/credui.cpp driver/credui/pntwincredui.rc driver/credui/pntwincredui.def \
+    -luser32 -lgdi32 -lole32 -lsecur32 -lcomctl32
+rm -f build/guest/pntwincredui$to.lib build/guest/pntwincredui$to.pdb
+echo "[driver] build/guest/pntwincredui$to.dll"
 }
 build aarch64 "" & a=$!
 build x86_64 64 & b=$!

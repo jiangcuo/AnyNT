@@ -277,7 +277,7 @@ impl Manager {
         let summary = storage::inspect_rootfs(&cfg.rootfs_path);
         cfg.wow64_enabled = summary.has_wow64;
         if summary.has_wow64 {
-            cfg.os_label = "Windows 11 x64 + WOW64".into();
+            cfg.os_label = InstanceConfig::default_os_label(true);
         }
         self.paths.save_config(&cfg)?;
         Ok(cfg)

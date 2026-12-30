@@ -83,7 +83,12 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   (cd "$MANAGER_DIR" && cargo build --release --workspace)
 
   echo "[pkg] 3/3 Building Windows Guest PE components (System32 + SysWOW64)..."
-  ./scripts/build_driver_mingw.sh all
+  if [ "$TAR_ARCH" = "aarch64" ]; then
+    ./scripts/build_driver.sh
+    ./scripts/build_shell.sh
+  else
+    ./scripts/build_driver_mingw.sh all
+  fi
 fi
 
 # 2. Stage the complete FHS tree cleanly into a fresh directory.
@@ -122,32 +127,48 @@ done
 # Helper to find a guest PE file in build/guest{64,32}, build/guest, or optional fallback rootfs
 copy_guest_pe() {
   local sub="$1"
-  local file="$2"
+  local src_name="$2"
+  local dst_name="${3:-$2}"
   local primary=""
   if [ "$sub" = "System32" ]; then
-    for cand in "${BUILD_DIR}/guest64/${file}" "${BUILD_DIR}/guest/${file}" \
-                "${GUEST_FALLBACK_ROOTFS:-}/Windows/System32/${file}"; do
+    for cand in "${BUILD_DIR}/guest64/${src_name}" "${BUILD_DIR}/guest/${src_name}" \
+                "${GUEST_FALLBACK_ROOTFS:-}/Windows/System32/${dst_name}"; do
       if [ -f "$cand" ]; then primary="$cand"; break; fi
     done
   else
-    for cand in "${BUILD_DIR}/guest32/${file}" \
-                "${GUEST_FALLBACK_ROOTFS:-}/Windows/SysWOW64/${file}"; do
+    for cand in "${BUILD_DIR}/guest32/${src_name}" "${BUILD_DIR}/guest/${src_name}" \
+                "${GUEST_FALLBACK_ROOTFS:-}/Windows/SysWOW64/${dst_name}"; do
       if [ -f "$cand" ]; then primary="$cand"; break; fi
     done
   fi
   if [ -z "$primary" ]; then
-    echo "[pkg] ERROR: missing Windows Guest PE: ${sub}/${file}" >&2
-    echo "      Run: ./scripts/build_driver_mingw.sh all" >&2
+    echo "[pkg] ERROR: missing Windows Guest PE: ${sub}/${dst_name} (src: ${src_name})" >&2
+    if [ "$TAR_ARCH" = "aarch64" ]; then
+      echo "      Run: ./scripts/build_driver.sh && ./scripts/build_shell.sh" >&2
+    else
+      echo "      Run: ./scripts/build_driver_mingw.sh all" >&2
+    fi
     exit 1
   fi
-  install -m 0644 "$primary" "$STAGE_ROOT/share/anynt/guest/${sub}/${file}"
+  install -m 0644 "$primary" "$STAGE_ROOT/share/anynt/guest/${sub}/${dst_name}"
 }
 
-GUEST_SYS32=(pntshell.exe pntd3d.dll pntaudio.dll pntvk.dll pntsxs.dll pntwincredui.dll)
-GUEST_WOW64=(pntd3d.dll pntaudio.dll pntvk.dll pntsxs.dll pntwincredui.dll)
-
-for f in "${GUEST_SYS32[@]}"; do copy_guest_pe System32 "$f"; done
-for f in "${GUEST_WOW64[@]}"; do copy_guest_pe SysWOW64 "$f"; done
+if [ "$TAR_ARCH" = "aarch64" ]; then
+  # Windows 11 ARM64: native ARM64 shell & drivers + x64 (*64.dll) in System32, x86 (*32.dll) in SysWOW64
+  GUEST_ARM64_SYS32=(
+    pntshell.exe pntd3d.dll pntaudio.dll pntvk.dll pntsxs.dll pntwincredui.dll
+    pntd3d64.dll pntaudio64.dll pntvk64.dll pntsxs64.dll pntwincredui64.dll
+  )
+  for f in "${GUEST_ARM64_SYS32[@]}"; do copy_guest_pe System32 "$f" "$f"; done
+  for base in pntd3d pntaudio pntvk pntsxs pntwincredui; do
+    copy_guest_pe SysWOW64 "${base}32.dll" "${base}.dll"
+  done
+else
+  GUEST_SYS32=(pntshell.exe pntd3d.dll pntaudio.dll pntvk.dll pntsxs.dll pntwincredui.dll)
+  GUEST_WOW64=(pntd3d.dll pntaudio.dll pntvk.dll pntsxs.dll pntwincredui.dll)
+  for f in "${GUEST_SYS32[@]}"; do copy_guest_pe System32 "$f" "$f"; done
+  for f in "${GUEST_WOW64[@]}"; do copy_guest_pe SysWOW64 "$f" "$f"; done
+fi
 
 # Desktop entry & vector icon
 require_copy "packaging/anynt-manager.desktop" "$STAGE_ROOT/share/applications/anynt-manager.desktop" 0644
@@ -194,10 +215,10 @@ Maintainer: AnyNT Maintainers <jiangcuo@bingsin.com>
 Homepage: https://github.com/jiangcuo/AnyNT
 Depends: libc6, libstdc++6, libsdl2-2.0-0, libvulkan1, libgtk-3-0, libfontconfig1, libxkbcommon0, libx11-6
 Recommends: libpipewire-0.3-0 | libasound2, mesa-vulkan-drivers
-Description: Run unmodified Windows 11 x64 and 32-bit WOW64 apps natively on Linux
- AnyNT provides a user-mode Windows NT compatibility runtime (x86_64 SUD and
- LoongArch64 Box64+LBT), Windows Guest driver DLLs & desktop shell, the
- anyntctl CLI, and the native Rust + Slint desktop manager.
+Description: Run unmodified Windows 11 apps natively on Linux (x86_64, ARM64, LoongArch64)
+ AnyNT provides a user-mode Windows NT compatibility runtime (x86_64 SUD,
+ ARM64 seccomp, and LoongArch64 Box64+LBT), Windows Guest driver DLLs & desktop
+ shell, the anyntctl CLI, and the native Rust + Slint desktop manager.
 EOF
 
     cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'

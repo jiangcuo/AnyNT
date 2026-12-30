@@ -56,11 +56,21 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
   target_link_libraries(pocketnt PRIVATE pthread dl m rt)
 else()
   # x18 holds the Windows TEB while Windows code runs; the kernel must never use it.
-  target_compile_options(pocketnt PRIVATE -ffixed-x18 -fno-sanitize=shadow-call-stack
+  target_compile_options(pocketnt PRIVATE -ffixed-x18
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(pocketnt PRIVATE -fno-sanitize=shadow-call-stack)
+  endif()
   # Static, so the only host code the seccomp filter lets through is this binary and the vDSO.
   # Far from where programs are: those that cannot be moved are for 0x400000, where static programs are too.
-  target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base=0x1F00000000)
+  if(ANDROID OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base=0x1F00000000)
+  else()
+    target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,-Ttext-segment=0x1F00000000)
+  endif()
+  if(NOT ANDROID)
+    target_link_libraries(pocketnt PRIVATE pthread dl m rt)
+  endif()
 endif()
 
 # Makes the root filesystem from an image, in the app and on a computer.

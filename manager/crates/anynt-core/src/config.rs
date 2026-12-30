@@ -161,13 +161,32 @@ fn default_one() -> u8 {
 }
 
 impl InstanceConfig {
+    pub fn default_os_label(has_wow64: bool) -> String {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if has_wow64 {
+                "Windows 11 ARM64 + Prism".to_string()
+            } else {
+                "Windows 11 ARM64".to_string()
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if has_wow64 {
+                "Windows 11 x64 + WOW64".to_string()
+            } else {
+                "Windows 11 x64".to_string()
+            }
+        }
+    }
+
     pub fn new(id: String, name: String, storage: StorageKind, rootfs_path: PathBuf) -> Self {
         let session_name = format!("anynt_{}", sanitize_slug(&id));
         Self {
             id,
             name,
             notes: String::new(),
-            os_label: "Windows 11 x64".to_string(),
+            os_label: Self::default_os_label(false),
             storage,
             rootfs_path,
             session_name,
