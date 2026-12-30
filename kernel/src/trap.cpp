@@ -12,7 +12,10 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstddef>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <semaphore.h>
 #include <vector>
 #include <unordered_map>
@@ -26,12 +29,15 @@
 #include "ke.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
+#include "oldlinux.hpp"
+#include "trap.hpp"
 #include "unaligned.hpp"
 #include "syscall.hpp"
 #include "vm.hpp"
 #include "win32k/session.hpp"
 
 extern "C" [[noreturn]] void pn_enter(const uint64_t* regs);
+extern "C" void anynt_arm64_fast_syscall();
 
 namespace pn {
 
@@ -43,10 +49,27 @@ Process& process() { return *g_process; }
 std::shared_ptr<Process> process_ref() { return g_process; }
 
 static std::vector<std::pair<u64, u64>> g_host_text;  // executable host ranges
+static constexpr size_t kMaxTrampolines = 16;
+static std::atomic<u64> g_trampolines[kMaxTrampolines];
+
+static bool in_fast_syscall();
+
+static void register_trampoline(u64 addr) {
+    for (auto& t : g_trampolines) {
+        u64 expected = 0;
+        if (t.compare_exchange_strong(expected, addr, std::memory_order_release, std::memory_order_relaxed))
+            return;
+    }
+}
 
 static bool host_pc(u64 pc) {
     for (auto& [a, b] : g_host_text)
         if (pc >= a && pc < b) return true;
+    for (auto& t : g_trampolines) {
+        const u64 base = t.load(std::memory_order_acquire);
+        if (!base) break;
+        if (pc >= base && pc < base + kPage) return true;
+    }
     return false;
 }
 
@@ -225,6 +248,17 @@ bool deliver_apc(ucontext_t* uc, u32 status_for_x0) {
         if (th->apcs.empty()) return false;
         apc = th->apcs.front();
         th->apcs.pop_front();
+    }
+    if (in_fast_syscall()) {
+        u64 fpcr = 0, fpsr = 0, nzcv = 0;
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        asm volatile("mrs %0, fpsr" : "=r"(fpsr));
+        asm volatile("mrs %0, nzcv" : "=r"(nzcv));
+        if (auto* f = fpsimd_of(uc)) {
+            f->fpcr = static_cast<u32>(fpcr);
+            f->fpsr = static_cast<u32>(fpsr);
+        }
+        uc->uc_mcontext.pstate = nzcv;
     }
     Context ctx;
     context_from_uc(uc, ctx);
@@ -693,6 +727,9 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
         pn_enter(regs);
     }
     ENTER_HOST();
+    if (in_fast_syscall()) {
+        if (void* prev = depth == 0 ? th->altstack : th->callout_stacks[depth - 1]) set_signal_stack(prev);
+    }
     th->in_call.store(call);
     win32k::user_relock(locked);
     th->callouts.pop_back();
@@ -769,6 +806,9 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
         pn_enter(regs);
     }
     ENTER_HOST();
+    if (in_fast_syscall()) {
+        if (void* prev = depth == 0 ? th->altstack : th->callout_stacks[depth - 1]) set_signal_stack(prev);
+    }
     win32k::user_relock(locked);
     th->callouts.pop_back();
     u64 r = 0;
@@ -883,7 +923,7 @@ static bool translating(const Thread& th, const ucontext_t* uc) {
 }
 
 // This thread is about to run its program again at uc: what others asked for happens first.
-static void obey(Thread* th, ucontext_t* uc) {
+static void obey(Thread* th, ucontext_t* uc, bool* ctx_modified = nullptr) {
     {
         std::unique_lock lk(wait_mutex());
         if (g_ec && uc->uc_mcontext.pc == g_ntdll.KiUserEmulationDispatcher) {  // on its way there: still where it was
@@ -904,6 +944,7 @@ static void obey(Thread* th, ucontext_t* uc) {
             context_to_uc(*th->set_context, uc);
             uc->uc_mcontext.regs[18] = x18;
             th->set_context.reset();
+            if (ctx_modified) *ctx_modified = true;
         }
         if (u32* bell = doorbell(*th); bell && *bell) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
         th->rings = 0;
@@ -1317,4 +1358,481 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     return st::SUCCESS;
 }
 
+// ---- ARM64 fast syscall stub hotpatching -------------------------------------------------
+// Replaces exported Nt*/Zw* `svc #ssn; ret` stubs in ntdll.dll / win32u.dll with:
+//   movz x16, #ssn
+//   b    <trampoline_page>
+// bypassing seccomp + SIGSYS + rt_sigreturn while keeping seccomp as a 100% fallback for
+// excluded context-mutating/alertable/callback syscalls and any inline `svc`.
+
+namespace {
+
+constexpr size_t kFastStackSize = 256 * 1024;
+
+struct FastRegSave {
+    u64 x[31];         // 0..247 (x[16] = ssn, x[17] = original guest sp)
+    u64 pad;           // 248..255
+    __uint128_t q[8];  // 256..383 (q8..q15)
+};
+
+static_assert(sizeof(FastRegSave) == 384);
+static_assert(offsetof(FastRegSave, x) == 0);
+static_assert(offsetof(FastRegSave, q) == 256);
+static_assert(offsetof(mcontext_t, regs) == 8);
+static_assert(offsetof(mcontext_t, sp) == 256);
+static_assert(offsetof(mcontext_t, pc) == 264);
+static_assert(offsetof(mcontext_t, pstate) == 272);
+static_assert(offsetof(mcontext_t, __reserved) == 288);
+static_assert(offsetof(fpsimd_context, fpsr) == 8);
+static_assert(offsetof(fpsimd_context, fpcr) == 12);
+static_assert(offsetof(fpsimd_context, vregs) == 16);
+
+struct FastFrame {
+    ucontext_t uc;
+    u32 ssn = 0;
+    void* stack = nullptr;
+    fpsimd_context* fpsimd() { return reinterpret_cast<fpsimd_context*>(uc.uc_mcontext.__reserved); }
+};
+
+thread_local FastFrame* t_fast_f0 = nullptr;
+thread_local size_t t_fast_depth = 0;
+
+struct FastThreadState {
+    std::vector<FastFrame*> frames;
+    ~FastThreadState() {
+        t_fast_f0 = nullptr;
+        t_fast_depth = 0;
+        for (FastFrame* f : frames) {
+            if (!f) continue;
+            if (f->stack) munmap(f->stack, kFastStackSize);
+            delete f;
+        }
+    }
+};
+
+struct FastEnterResult {
+    void* host_sp;
+    FastFrame* frame;
+};
+
+struct FastDispatchResult {
+    mcontext_t* mc;
+    u64 slow;
+};
+
+FastThreadState& fast_state() {
+    static thread_local FastThreadState state;
+    return state;
+}
+
+__attribute__((noinline)) FastFrame* fast_alloc_frame(size_t d) {
+    auto& st = fast_state();
+    if (st.frames.size() <= d) st.frames.resize(d + 1, nullptr);
+    FastFrame* f = st.frames[d];
+    if (!f) {
+        f = new FastFrame{};
+        std::memset(&f->uc, 0, sizeof(f->uc));
+        auto* fp = f->fpsimd();
+        fp->head.magic = FPSIMD_MAGIC;
+        fp->head.size = sizeof(fpsimd_context);
+        auto* end = reinterpret_cast<_aarch64_ctx*>(reinterpret_cast<u8*>(fp) + sizeof(fpsimd_context));
+        end->magic = 0;
+        end->size = 0;
+        u64 fpcr = 0, fpsr = 0;
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        asm volatile("mrs %0, fpsr" : "=r"(fpsr));
+        fp->fpcr = static_cast<u32>(fpcr);
+        fp->fpsr = static_cast<u32>(fpsr);
+        f->stack = mmap(nullptr, kFastStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (f->stack == MAP_FAILED) fatal("no memory for fast syscall stack");
+        st.frames[d] = f;
+    }
+    if (d == 0) t_fast_f0 = f;
+    return f;
+}
+
+__attribute__((noinline)) FastEnterResult fast_enter_impl(const FastRegSave* save) {
+    const size_t d = t_fast_depth++;
+    FastFrame* f = (d == 0 && t_fast_f0) ? t_fast_f0 : fast_alloc_frame(d);
+    std::memcpy(f->uc.uc_mcontext.regs, save->x, sizeof(save->x));
+    f->uc.uc_mcontext.sp = save->x[17];
+    f->uc.uc_mcontext.pc = save->x[30];
+    f->uc.uc_mcontext.pstate = 0;
+    std::memcpy(&f->fpsimd()->vregs[8], save->q, sizeof(save->q));
+    f->ssn = static_cast<u32>(save->x[16] & 0xFFFFu);
+    return {static_cast<u8*>(f->stack) + kFastStackSize, f};
+}
+
+void snapshot_fp_flags(FastFrame* f) {
+    u64 fpcr = 0, fpsr = 0, nzcv = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    asm volatile("mrs %0, fpsr" : "=r"(fpsr));
+    asm volatile("mrs %0, nzcv" : "=r"(nzcv));
+    f->fpsimd()->fpcr = static_cast<u32>(fpcr);
+    f->fpsimd()->fpsr = static_cast<u32>(fpsr);
+    f->uc.uc_mcontext.pstate = nzcv;
+}
+
+bool ends_with_ci(const std::u16string& path, std::u16string_view suffix) {
+    if (path.size() < suffix.size()) return false;
+    const size_t off = path.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        char16_t c = path[off + i];
+        if (c >= u'a' && c <= u'z') c = static_cast<char16_t>(c - u'a' + u'A');
+        if (c != suffix[i]) return false;
+    }
+    return true;
+}
+
+bool fast_syscall_excluded(std::string_view suffix) {
+    if (suffix.empty()) return false;
+    switch (suffix[0]) {
+        case 'A':
+            return suffix == "AlertThread";
+        case 'C':
+            return suffix == "Continue" || suffix == "ContinueEx" || suffix == "CallbackReturn";
+        case 'G':
+            return suffix == "GetContextThread";
+        case 'R':
+            return suffix == "RaiseException" || suffix == "RaiseHardError";
+        case 'S':
+            return suffix == "SetContextThread" || suffix == "SuspendThread";
+        case 'T':
+            return suffix == "TerminateThread" || suffix == "TerminateProcess" ||
+                   suffix == "TerminateJobObject" || suffix == "TestAlert";
+        case 'U':
+            return suffix == "UserMsgWaitForMultipleObjectsEx" || suffix == "UserWaitMessage" ||
+                   suffix == "UserGetMessage" || suffix == "UserPeekMessage" ||
+                   suffix == "UserDispatchMessage" || suffix == "UserMessageCall" ||
+                   suffix == "UserCreateWindowEx" || suffix == "UserDestroyWindow" ||
+                   suffix == "UserEnumDisplayMonitors" || suffix == "UserLoadUserApiHook" ||
+                   suffix == "UserDoUninitMessagePumpHook";
+        default:
+            return false;
+    }
+}
+
+void* alloc_trampoline_near(u64 base, u32 image_size, u64 min_va, u64 max_va) {
+    constexpr i64 kMaxBranchRange = (1ll << 27) - static_cast<i64>(kPage);
+    auto in_range = [&](u64 tramp) {
+        const i64 d1 = static_cast<i64>(tramp) - static_cast<i64>(min_va + 4);
+        const i64 d2 = static_cast<i64>(tramp) - static_cast<i64>(max_va + 4);
+        return d1 >= -kMaxBranchRange && d1 <= kMaxBranchRange &&
+               d2 >= -kMaxBranchRange && d2 <= kMaxBranchRange;
+    };
+    auto try_cand = [&](u64 cand) -> void* {
+        if (!in_range(cand)) return nullptr;
+        MemInfo mi{};
+        if (AddressSpace::get().query(cand, mi) && mi.State != MEM_FREE) return nullptr;
+        void* p = map_at(cand, kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+        if (p == MAP_FAILED) return nullptr;
+        u32* code = static_cast<u32*>(p);
+        code[0] = 0x58000051u;  // ldr x17, [pc, #8]
+        code[1] = 0xD61F0220u;  // br  x17
+        const u64 target = reinterpret_cast<u64>(&anynt_arm64_fast_syscall);
+        std::memcpy(&code[2], &target, sizeof(target));
+        __builtin___clear_cache(static_cast<char*>(p), static_cast<char*>(p) + 16);
+        if (mprotect(p, kPage, PROT_READ | PROT_EXEC) != 0) {
+            munmap(p, kPage);
+            return nullptr;
+        }
+        return p;
+    };
+    const u64 up_start = align_up(base + image_size, kAllocationGranularity);
+    for (u64 k = 0; k < 1920; ++k) {
+        if (void* p = try_cand(up_start + k * kAllocationGranularity)) return p;
+    }
+    const u64 dn_start = align_down(base, kAllocationGranularity);
+    for (u64 k = 1; k <= 1920; ++k) {
+        const u64 off = k * kAllocationGranularity;
+        if (dn_start <= off + 0x100000) break;
+        if (void* p = try_cand(dn_start - off)) return p;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+static bool in_fast_syscall() { return t_fast_depth > 0; }
+
+extern "C" __attribute__((used, noinline)) FastEnterResult anynt_arm64_fast_enter(const FastRegSave* save) {
+    ENTER_HOST();
+    return fast_enter_impl(save);
+}
+
+extern "C" __attribute__((used, noinline)) FastDispatchResult anynt_arm64_fast_dispatch(FastFrame* f) {
+    Thread* th = t_self;
+    ucontext_t* uc = &f->uc;
+    ucontext_t* prev_in_call = th ? th->in_call.load(std::memory_order_relaxed) : nullptr;
+    if (th) th->in_call.store(uc, std::memory_order_release);
+    Call c{uc, th};
+    dispatch_syscall(f->ssn, c);
+    if (stopped()) park();
+    bool slow = c.replaced;
+    if (th) {
+        th->in_call.store(prev_in_call, std::memory_order_seq_cst);
+        if (th->control.load(std::memory_order_seq_cst)) {
+            snapshot_fp_flags(f);
+            bool modified = false;
+            obey(th, uc, &modified);
+            if (modified) slow = true;
+        }
+        if (!th->wrote_code.empty()) {
+            if (!slow) snapshot_fp_flags(f);
+            tell_translator(uc);
+            slow = true;
+        }
+        if (g_ec) {
+            to_emulator(uc);
+            slow = true;
+        }
+    }
+    --t_fast_depth;
+    return {&uc->uc_mcontext, slow ? 1ull : 0ull};
+}
+
+void patch_syscall_stubs(u64 base, const ImageInfo& img, const std::u16string& nt_path) {
+    if (g_ec || img.machine != IMAGE_FILE_MACHINE_ARM64 || !base || !img.size_of_image) return;
+    const bool is_ntdll = ends_with_ci(nt_path, u"\\NTDLL.DLL");
+    const bool is_win32u = !is_ntdll && ends_with_ci(nt_path, u"\\WIN32U.DLL");
+    if (!is_ntdll && !is_win32u) return;
+
+    static std::mutex g_patch_mu;
+    std::lock_guard lk(g_patch_mu);
+
+    const char* dll_name = is_ntdll ? "ntdll.dll" : "win32u.dll";
+    // Bind SSNs before overwriting `svc #imm16` instructions!
+    bind_syscalls(base, dll_name);
+
+    std::vector<std::pair<u64, u64>> exec_ranges;
+    exec_ranges.reserve(4);
+    for (const auto& sc : img.sections) {
+        if (sc.chars & 0x20000000u) {
+            const u64 lo = base + sc.va;
+            const u64 hi = std::min(base + img.size_of_image, base + sc.va + std::max(sc.vsize, sc.raw_size));
+            if (lo < hi) exec_ranges.emplace_back(lo, hi);
+        }
+    }
+    auto in_exec = [&](u64 va, u64 len) {
+        for (const auto& [lo, hi] : exec_ranges)
+            if (va >= lo && va + len <= hi) return true;
+        return false;
+    };
+
+    struct RawStub {
+        u64 va;
+        u32 ssn;
+        bool excluded;
+    };
+    std::vector<RawStub> raw;
+    raw.reserve(is_ntdll ? 1024 : 1600);
+    pe_exports(base, [&](const char* name, u64 va) {
+        if (!name || !((name[0] == 'N' && name[1] == 't') || (name[0] == 'Z' && name[1] == 'w'))) return;
+        if ((va & 3) != 0 || !in_exec(va, 8)) return;
+        const u32 w0 = *gp<u32>(va);
+        const u32 w1 = *gp<u32>(va + 4);
+        u64 patch_va = 0;
+        u32 ssn = 0;
+        if ((w0 & 0xFFE0001Fu) == 0xD4000001u && w1 == 0xD65F03C0u) {
+            patch_va = va;
+            ssn = (w0 >> 5) & 0xFFFFu;
+        } else if ((w0 & 0xFFFFFF3Fu) == 0xD503241Fu && in_exec(va, 12) &&
+                   (w1 & 0xFFE0001Fu) == 0xD4000001u && *gp<u32>(va + 8) == 0xD65F03C0u) {
+            patch_va = va + 4;
+            ssn = (w1 >> 5) & 0xFFFFu;
+        } else {
+            return;
+        }
+        raw.push_back({patch_va, ssn, fast_syscall_excluded(name + 2)});
+    });
+    if (raw.empty()) return;
+
+    std::sort(raw.begin(), raw.end(), [](const RawStub& a, const RawStub& b) { return a.va < b.va; });
+    std::vector<std::pair<u64, u32>> to_patch;
+    to_patch.reserve(raw.size());
+    size_t unique_stubs = 0, excluded_count = 0;
+    for (size_t i = 0; i < raw.size();) {
+        const u64 va = raw[i].va;
+        const u32 ssn = raw[i].ssn;
+        bool excl = raw[i].excluded;
+        size_t j = i + 1;
+        while (j < raw.size() && raw[j].va == va) {
+            excl |= raw[j].excluded;
+            ++j;
+        }
+        ++unique_stubs;
+        if (excl) ++excluded_count;
+        else to_patch.emplace_back(va, ssn);
+        i = j;
+    }
+    if (to_patch.empty()) return;
+
+    const u64 min_va = to_patch.front().first;
+    const u64 max_va = to_patch.back().first;
+    void* tramp_ptr = alloc_trampoline_near(base, img.size_of_image, min_va, max_va);
+    if (!tramp_ptr) {
+        PN_INFO("[fast-syscall] %s: no trampoline page within +-128 MiB of %llx, keeping seccomp",
+                dll_name, static_cast<unsigned long long>(base));
+        return;
+    }
+    const u64 tramp = reinterpret_cast<u64>(tramp_ptr);
+
+    // Coalesce touched 4 KiB pages into contiguous spans (1 span for ntdll.dll and win32u.dll).
+    struct PageSpan {
+        u64 addr;
+        u64 size;
+        u32 old_prot;
+    };
+    std::vector<PageSpan> spans;
+    spans.reserve(4);
+    for (const auto& [va, _] : to_patch) {
+        const u64 lo = align_down(va, kPage);
+        const u64 hi = align_up(va + 8, kPage);
+        if (!spans.empty() && lo <= spans.back().addr + spans.back().size) {
+            spans.back().size = std::max(spans.back().addr + spans.back().size, hi) - spans.back().addr;
+        } else {
+            spans.push_back({lo, hi - lo, 0});
+        }
+    }
+
+    auto& as = AddressSpace::get();
+    for (size_t i = 0; i < spans.size(); ++i) {
+        u64 b = spans[i].addr, sz = spans[i].size;
+        u32 old = 0;
+        if (!nt_success(as.protect(b, sz, PAGE_READWRITE, old))) {
+            for (size_t k = 0; k < i; ++k) {
+                u64 rb = spans[k].addr, rsz = spans[k].size;
+                u32 dummy = 0;
+                as.protect(rb, rsz, spans[k].old_prot, dummy);
+            }
+            munmap(tramp_ptr, kPage);
+            PN_INFO("[fast-syscall] %s: failed to make span %llx writable, keeping seccomp",
+                    dll_name, static_cast<unsigned long long>(spans[i].addr));
+            return;
+        }
+        spans[i].old_prot = old;
+    }
+
+    register_trampoline(tramp);
+
+    size_t patched = 0;
+    for (const auto& [va, ssn] : to_patch) {
+        const i64 delta = static_cast<i64>(tramp) - static_cast<i64>(va + 4);
+        if ((delta & 3) != 0 || delta < -(1ll << 27) || delta >= (1ll << 27)) continue;
+        u32* p = gp<u32>(va);
+        p[0] = 0xD2800010u | ((ssn & 0xFFFFu) << 5);                        // movz x16, #ssn
+        p[1] = 0x14000000u | (static_cast<u32>(delta >> 2) & 0x03FFFFFFu);  // b trampoline
+        ++patched;
+    }
+
+    for (const auto& sp : spans) {
+        __builtin___clear_cache(gp<char>(sp.addr), gp<char>(sp.addr + sp.size));
+        u64 rb = sp.addr, rsz = sp.size;
+        u32 dummy = 0;
+        as.protect(rb, rsz, sp.old_prot, dummy);
+    }
+
+    PN_INFO("[fast-syscall] %s: patched %zu/%zu stubs (excluded %zu) via trampoline %llx",
+            dll_name, patched, unique_stubs, excluded_count, static_cast<unsigned long long>(tramp));
+}
+
 }  // namespace pn
+
+asm(
+    ".text\n"
+    ".global anynt_arm64_fast_syscall\n"
+    ".type anynt_arm64_fast_syscall, %function\n"
+    ".p2align 4\n"
+    "anynt_arm64_fast_syscall:\n"
+    "    mov     x17, sp\n"
+    "    sub     sp, sp, #384\n"
+    "    stp     x0,  x1,  [sp, #0]\n"
+    "    stp     x2,  x3,  [sp, #16]\n"
+    "    stp     x4,  x5,  [sp, #32]\n"
+    "    stp     x6,  x7,  [sp, #48]\n"
+    "    stp     x8,  x9,  [sp, #64]\n"
+    "    stp     x10, x11, [sp, #80]\n"
+    "    stp     x12, x13, [sp, #96]\n"
+    "    stp     x14, x15, [sp, #112]\n"
+    "    stp     x16, x17, [sp, #128]\n"
+    "    stp     x18, x19, [sp, #144]\n"
+    "    stp     x20, x21, [sp, #160]\n"
+    "    stp     x22, x23, [sp, #176]\n"
+    "    stp     x24, x25, [sp, #192]\n"
+    "    stp     x26, x27, [sp, #208]\n"
+    "    stp     x28, x29, [sp, #224]\n"
+    "    str     x30,      [sp, #240]\n"
+    "    stp     q8,  q9,  [sp, #256]\n"
+    "    stp     q10, q11, [sp, #288]\n"
+    "    stp     q12, q13, [sp, #320]\n"
+    "    stp     q14, q15, [sp, #352]\n"
+    "    mov     x0, sp\n"
+    "    bl      anynt_arm64_fast_enter\n"
+    "    mov     sp, x0\n"
+    "    mov     x0, x1\n"
+    "    bl      anynt_arm64_fast_dispatch\n"
+    "    mov     x16, x0\n"
+    "    cbnz    x1, .Lanynt_fast_slow\n"
+    "    ldr     x17, [x16, #256]\n"
+    "    mov     sp,  x17\n"
+    "    add     x17, x16, #432\n"
+    "    ldp     q8,  q9,  [x17, #0]\n"
+    "    ldp     q10, q11, [x17, #32]\n"
+    "    ldp     q12, q13, [x17, #64]\n"
+    "    ldp     q14, q15, [x17, #96]\n"
+    "    ldr     x0,       [x16, #8]\n"
+    "    ldp     x18, x19, [x16, #152]\n"
+    "    ldp     x20, x21, [x16, #168]\n"
+    "    ldp     x22, x23, [x16, #184]\n"
+    "    ldp     x24, x25, [x16, #200]\n"
+    "    ldp     x26, x27, [x16, #216]\n"
+    "    ldp     x28, x29, [x16, #232]\n"
+    "    ldr     x30,      [x16, #248]\n"
+    "    ret\n"
+    ".Lanynt_fast_slow:\n"
+    "    add     x17, x16, #288\n"
+    "    ldp     w0,  w1,  [x17, #8]\n"
+    "    msr     fpsr, x0\n"
+    "    msr     fpcr, x1\n"
+    "    add     x17, x17, #16\n"
+    "    ldp     q0,  q1,  [x17, #0]\n"
+    "    ldp     q2,  q3,  [x17, #32]\n"
+    "    ldp     q4,  q5,  [x17, #64]\n"
+    "    ldp     q6,  q7,  [x17, #96]\n"
+    "    ldp     q8,  q9,  [x17, #128]\n"
+    "    ldp     q10, q11, [x17, #160]\n"
+    "    ldp     q12, q13, [x17, #192]\n"
+    "    ldp     q14, q15, [x17, #224]\n"
+    "    ldp     q16, q17, [x17, #256]\n"
+    "    ldp     q18, q19, [x17, #288]\n"
+    "    ldp     q20, q21, [x17, #320]\n"
+    "    ldp     q22, q23, [x17, #352]\n"
+    "    ldp     q24, q25, [x17, #384]\n"
+    "    ldp     q26, q27, [x17, #416]\n"
+    "    ldp     q28, q29, [x17, #448]\n"
+    "    ldp     q30, q31, [x17, #480]\n"
+    "    ldr     x17, [x16, #272]\n"
+    "    and     x17, x17, #0xF0000000\n"
+    "    msr     nzcv, x17\n"
+    "    ldr     x17, [x16, #256]\n"
+    "    mov     sp,  x17\n"
+    "    ldp     x0,  x1,  [x16, #8]\n"
+    "    ldp     x2,  x3,  [x16, #24]\n"
+    "    ldp     x4,  x5,  [x16, #40]\n"
+    "    ldp     x6,  x7,  [x16, #56]\n"
+    "    ldp     x8,  x9,  [x16, #72]\n"
+    "    ldp     x10, x11, [x16, #88]\n"
+    "    ldp     x12, x13, [x16, #104]\n"
+    "    ldp     x14, x15, [x16, #120]\n"
+    "    ldp     x18, x19, [x16, #152]\n"
+    "    ldp     x20, x21, [x16, #168]\n"
+    "    ldp     x22, x23, [x16, #184]\n"
+    "    ldp     x24, x25, [x16, #200]\n"
+    "    ldp     x26, x27, [x16, #216]\n"
+    "    ldp     x28, x29, [x16, #232]\n"
+    "    ldr     x30,      [x16, #248]\n"
+    "    ldr     x17,      [x16, #264]\n"
+    "    br      x17\n"
+    ".size anynt_arm64_fast_syscall, .-anynt_arm64_fast_syscall\n"
+    ".previous\n"
+);

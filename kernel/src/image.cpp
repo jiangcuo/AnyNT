@@ -18,10 +18,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include "file.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
+#include "trap.hpp"
 #include "vm.hpp"
 #include "thread.hpp"
 
@@ -619,16 +621,24 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
         as.protect(b, n, PAGE_READWRITE, old);
         for (auto& sc : img.sections)
             if (!runs_code(sc)) protect_section(at, img, sc, PAGE_READWRITE);
+        std::vector<u64> reloc_code_pages;
         relocate(gp<u8>(at), img, at - made_for, [&](u32 page) {
             for (auto& sc : img.sections) {
                 if (!runs_code(sc) || page < sc.va || page >= sc.va + sc.vsize) continue;
                 u64 p = at + page, two = 2 * kPage;  // a value may reach into the next page
                 as.protect(p, two, PAGE_READWRITE, old);
+                reloc_code_pages.push_back(p);
             }
         });
         write_base(gp<u8>(at), img, at);
 #if defined(POCKETNT_X64_GUEST)
         vm_notify_invalidate(at, align_up(img.size_of_image, kPage));
+#else
+        const u64 img_end = at + align_up(img.size_of_image, kPage);
+        for (u64 p : reloc_code_pages) {
+            const u64 end = std::min(p + 2 * kPage, img_end);
+            if (p < end) __builtin___clear_cache(gp<char>(p), gp<char>(end));
+        }
 #endif
         for (auto& sc : img.sections)
             if (runs_code(sc)) protect_section(at, img, sc, section_protection(sc.chars));
@@ -749,7 +759,16 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
 #if defined(POCKETNT_X64_GUEST)
     vm_notify_invalidate(at, align_up(img.size_of_image, kPage));
 #else
-    __builtin___clear_cache(gp<char>(at), gp<char>(at + align_up(img.size_of_image, kPage) + behind));
+    // Only flush icache for executable sections (+ oldcpu replacement pieces behind the image),
+    // skipping non-executable .rdata/.data/.rsrc/DWARF sections (which can be >90% of a PE binary).
+    const u64 img_end = at + align_up(img.size_of_image, kPage);
+    for (auto& sc : img.sections) {
+        if (!runs_code(sc)) continue;
+        const u64 sb = at + align_down(sc.va, kPage);
+        const u64 se = std::min(align_up(at + sc.va + std::max(sc.vsize, sc.raw_size), kPage), img_end);
+        if (sb < se) __builtin___clear_cache(gp<char>(sb), gp<char>(se));
+    }
+    if (behind) __builtin___clear_cache(gp<char>(img_end), gp<char>(img_end + behind));
 #endif
     pieces_ready(at, img, behind);
     // Page protections: headers read-only, then each section.
@@ -762,12 +781,40 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
     return st::SUCCESS;
 }
 
+static bool fast_syscall_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("POCKETNT_FAST_SYSCALL");
+        return !(v && std::strcmp(v, "0") == 0);
+    }();
+    return enabled;
+}
+
+static bool ends_with_ci(const std::u16string& path, std::u16string_view suffix) {
+    if (path.size() < suffix.size()) return false;
+    const size_t off = path.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        char16_t c = path[off + i];
+        if (c >= u'a' && c <= u'z') c = static_cast<char16_t>(c - u'a' + u'A');
+        if (c != suffix[i]) return false;
+    }
+    return true;
+}
+
+static void maybe_patch_syscalls(const std::shared_ptr<Section>& sec, u64 base) {
+    if (!fast_syscall_enabled() || g_ec || !sec->img.wide) return;
+    if (ends_with_ci(sec->nt_path, u"\\NTDLL.DLL") || ends_with_ci(sec->nt_path, u"\\WIN32U.DLL"))
+        patch_syscall_stubs(base, sec->img, sec->nt_path);
+}
+
 NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
-    if (g_verbose < 1 || !log_details()) return map_image_impl(sec, base, zero_bits);
-    const auto began = std::chrono::steady_clock::now();
+    const bool log = g_verbose >= 1 && log_details();
+    const auto began = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const NTSTATUS status = map_image_impl(sec, base, zero_bits);
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
-    logf("[image] map %s: %lld us (0x%x)", sec->host_path.c_str(), static_cast<long long>(us), status);
+    if (nt_success(status)) maybe_patch_syscalls(sec, base);
+    if (log) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
+        logf("[image] map %s: %lld us (0x%x)", sec->host_path.c_str(), static_cast<long long>(us), status);
+    }
     return status;
 }
 

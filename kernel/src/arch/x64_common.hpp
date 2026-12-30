@@ -81,7 +81,7 @@ extern std::atomic<int> g_x64_stop_seen;
 bool x64_stopped();
 [[noreturn]] void x64_park();
 void x64_update_control(Thread& th);
-void x64_obey(Thread* th, TrapContext* uc);
+bool x64_obey(Thread* th, TrapContext* uc);
 bool x64_stop_thread(Thread& th, std::unique_lock<std::mutex>& lk, int ms);
 void x64_cleanup_thread_common(Thread* th);
 

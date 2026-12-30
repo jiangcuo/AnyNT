@@ -351,8 +351,9 @@ void x64_update_control(Thread& th) {
                      std::memory_order_release);
 }
 
-void x64_obey(Thread* th, TrapContext* uc) {
+bool x64_obey(Thread* th, TrapContext* uc) {
     if (x64_stopped()) x64_park();
+    bool applied_context = false;
     {
         std::unique_lock lk(wait_mutex());
         th->halted = uc;
@@ -369,10 +370,12 @@ void x64_obey(Thread* th, TrapContext* uc) {
         if (th->set_context) {
             context_to_uc(*th->set_context, uc);
             th->set_context.reset();
+            applied_context = true;
         }
         x64_update_control(*th);
     }
     if (th->ending) exit_current_thread(th->ending_status);
+    return applied_context;
 }
 
 bool x64_stop_thread(Thread& th, std::unique_lock<std::mutex>& lk, int ms) {

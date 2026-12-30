@@ -20,6 +20,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bitset>
 #include <cerrno>
@@ -27,7 +28,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -37,6 +40,7 @@
 #include "../../ke.hpp"
 #include "../../log.hpp"
 #include "../../syscall.hpp"
+#include "../../trap.hpp"
 #include "../../vm.hpp"
 #include "../../win32k/session.hpp"
 
@@ -70,6 +74,10 @@
 
 namespace pn {
 
+// Stashed at the very end of the 8 KiB TEB64 allocation (well past sizeof(TEB) ~0x1850) so
+// anynt_sud_fast_syscall locates SignalTls* via %gs even in WOW64 where %fs holds TEB32.
+constexpr u32 kTebSignalTlsOffset = 0x1FF8;
+
 struct SignalTls {
     u64 host_fsbase;
     u64 teb64;
@@ -77,12 +85,14 @@ struct SignalTls {
     u8* sud_selector;
     u32 is_wow;
     u32 pad;
+    u64 fast_sp;
 };
 static_assert(offsetof(SignalTls, host_fsbase) == 0x00);
 static_assert(offsetof(SignalTls, teb64) == 0x08);
 static_assert(offsetof(SignalTls, teb32) == 0x10);
 static_assert(offsetof(SignalTls, sud_selector) == 0x18);
 static_assert(offsetof(SignalTls, is_wow) == 0x20);
+static_assert(offsetof(SignalTls, fast_sp) == 0x28);
 
 struct EnterX64 {
     u64 rax, rbx, rcx, rdx;
@@ -95,6 +105,11 @@ struct EnterX64 {
     u32 is_wow;
     u64 teb64;
     u64 teb32;
+    u64* fast_sp_slot;
+    const void* xmm_ptr;
+    u64 rflags;
+    u16 fcw;
+    u16 pad_fcw[3];
 };
 static_assert(offsetof(EnterX64, rax) == 0x00);
 static_assert(offsetof(EnterX64, rsp) == 0x38);
@@ -105,6 +120,39 @@ static_assert(offsetof(EnterX64, mxcsr) == 0x90);
 static_assert(offsetof(EnterX64, is_wow) == 0x94);
 static_assert(offsetof(EnterX64, teb64) == 0x98);
 static_assert(offsetof(EnterX64, teb32) == 0xA0);
+static_assert(offsetof(EnterX64, fast_sp_slot) == 0xA8);
+static_assert(offsetof(EnterX64, xmm_ptr) == 0xB0);
+static_assert(offsetof(EnterX64, rflags) == 0xB8);
+static_assert(offsetof(EnterX64, fcw) == 0xC0);
+
+struct FastFrame {
+    u64 r10, rdx, r8, r9;
+    u64 rsp, rbp, rbx, rsi, rdi;
+    u64 r12, r13, r14, r15;
+    u64 rax;
+    u64 pad0, pad1;
+    alignas(16) _libc_fpstate fp;  // saved directly by asm (cwd @ +0x00, mxcsr @ +0x18, _xmm[6..15] @ +0x100)
+};
+static_assert(offsetof(FastFrame, r10) == 0x00);
+static_assert(offsetof(FastFrame, rdx) == 0x08);
+static_assert(offsetof(FastFrame, r8) == 0x10);
+static_assert(offsetof(FastFrame, r9) == 0x18);
+static_assert(offsetof(FastFrame, rsp) == 0x20);
+static_assert(offsetof(FastFrame, rbp) == 0x28);
+static_assert(offsetof(FastFrame, rbx) == 0x30);
+static_assert(offsetof(FastFrame, rsi) == 0x38);
+static_assert(offsetof(FastFrame, rdi) == 0x40);
+static_assert(offsetof(FastFrame, r12) == 0x48);
+static_assert(offsetof(FastFrame, r13) == 0x50);
+static_assert(offsetof(FastFrame, r14) == 0x58);
+static_assert(offsetof(FastFrame, r15) == 0x60);
+static_assert(offsetof(FastFrame, rax) == 0x68);
+static_assert(offsetof(FastFrame, fp) == 0x80);
+static_assert(offsetof(_libc_fpstate, cwd) == 0x00);
+static_assert(offsetof(_libc_fpstate, mxcsr) == 0x18);
+static_assert(offsetof(_libc_fpstate, _xmm) == 0xA0);
+static_assert(sizeof(_libc_fpstate) == 0x200);
+static_assert(sizeof(FastFrame) == 0x280);
 
 }  // namespace pn
 
@@ -114,6 +162,7 @@ extern char anynt_sud_allow_end;
 extern char __executable_start;
 void anynt_rt_sigreturn(void);
 [[noreturn]] void anynt_enter_x64(const pn::EnterX64* regs);
+void anynt_sud_fast_syscall(void);
 void anynt_sig_sigsys(int, siginfo_t*, void*);
 void anynt_sig_fault(int, siginfo_t*, void*);
 void anynt_sig_stop(int, siginfo_t*, void*);
@@ -122,6 +171,7 @@ void anynt_sig_report(int, siginfo_t*, void*);
 pn::u64 anynt_stack_pool_base = 0;
 pn::u64 anynt_stack_pool_end = 0;
 
+void anynt_cpp_fast_syscall(pn::u32 ssn, pn::FastFrame* frame, pn::SignalTls* tls);
 void anynt_cpp_sigsys(int sig, siginfo_t* si, ucontext_t* uc, pn::u64 prev_sel);
 void anynt_cpp_fault(int sig, siginfo_t* si, ucontext_t* uc, pn::u64 prev_sel);
 void anynt_cpp_stop(int sig, siginfo_t* si, ucontext_t* uc, pn::u64 prev_sel);
@@ -135,6 +185,9 @@ static __thread u8 t_sud_selector __attribute__((tls_model("initial-exec"))) = S
 static __thread u64 t_host_fsbase __attribute__((tls_model("initial-exec"))) = 0;
 
 static std::vector<std::pair<u64, u64>> g_host_text;
+// Address of the trailing `ret` (0xC3) byte inside each patched ntdll.dll/win32u.dll stub,
+// indexed by SSN, so fast-syscall ucontext_t carries an authentic ntdll/win32u leaf-stub RIP.
+static std::atomic<u64> g_stub_ret_rip[0x10000];
 
 static u64 read_fsbase() {
     u64 v = 0;
@@ -193,6 +246,7 @@ static void* alloc_signal_slot(Thread* th) {
         tls->sud_selector = &t_sud_selector;
         tls->is_wow = g_wow ? 1u : 0u;
         tls->pad = 0;
+        tls->fast_sp = 0;
         return slot;
     }
     return nullptr;
@@ -237,7 +291,7 @@ void x64_backend_prepare_exit() {
 void x64_backend_on_thread_start(Thread*) {}
 
 size_t x64_backend_host_stack_size() {
-    return 512 * 1024;
+    return 1024 * 1024;
 }
 
 // ---- Call accessors (Windows x64 syscall ABI via Linux ucontext_t) --------------------------
@@ -454,6 +508,7 @@ struct Thread::Callout {
     sigjmp_buf back;
     std::vector<u8> out;
     NTSTATUS status = st::SUCCESS;
+    u64 prev_fast_sp = 0;
 };
 
 NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8>* out) {
@@ -480,6 +535,8 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     th->callouts.push_back(&co);
     const u32 locked = win32k::user_unlock_all();
     TrapContext* prev_call = th->in_call.exchange(nullptr);
+    auto* tls = static_cast<SignalTls*>(th->altstack);
+    co.prev_fast_sp = tls ? tls->fast_sp : 0;
 
     if (sigsetjmp(co.back, 1) == 0) {
         set_signal_stack(th->callout_stacks[depth]);
@@ -492,9 +549,11 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
         enter.is_wow = g_wow ? 1u : 0u;
         enter.teb64 = th->teb;
         enter.teb32 = g_wow ? (th->teb + kWowTeb) : 0;
+        enter.fast_sp_slot = tls ? &tls->fast_sp : nullptr;
         anynt_enter_x64(&enter);
     }
     t_sud_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (auto* t = static_cast<SignalTls*>(th->altstack)) t->fast_sp = co.prev_fast_sp;
     set_signal_stack(depth == 0 ? th->altstack : th->callout_stacks[depth - 1]);
     th->in_call.store(prev_call);
     win32k::user_relock(locked);
@@ -549,12 +608,16 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
     th->callouts.push_back(&co);
     const u32 locked = win32k::user_unlock_all();
     TrapContext* prev_call = th->in_call.exchange(nullptr);
+    auto* tls = static_cast<SignalTls*>(th->altstack);
+    co.prev_fast_sp = tls ? tls->fast_sp : 0;
+    enter.fast_sp_slot = tls ? &tls->fast_sp : nullptr;
 
     if (sigsetjmp(co.back, 1) == 0) {
         set_signal_stack(th->callout_stacks[depth]);
         anynt_enter_x64(&enter);
     }
     t_sud_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (auto* t = static_cast<SignalTls*>(th->altstack)) t->fast_sp = co.prev_fast_sp;
     set_signal_stack(depth == 0 ? th->altstack : th->callout_stacks[depth - 1]);
     th->in_call.store(prev_call);
     win32k::user_relock(locked);
@@ -591,7 +654,286 @@ static u32 match_mov_fs_insn(u64 rip) {
     return 0;
 }
 
+// ---- x86_64 ntdll.dll / win32u.dll syscall stub hotpatching ---------------------------------
+
+// Syscalls kept unpatched on kernel SUD SIGSYS (full ucontext_t / longjmp / thread-or-process
+// termination / alert control). Stripping the 2-char "Nt"/"Zw" prefix ensures Nt* and Zw*
+// aliases are excluded identically.
+static bool is_excluded_fast_syscall(const char* name) {
+    if (!((name[0] == 'N' && name[1] == 't') || (name[0] == 'Z' && name[1] == 'w')))
+        return true;
+    const char* stem = name + 2;
+    static constexpr const char* kExcluded[] = {
+        "Continue",
+        "ContinueEx",
+        "CallbackReturn",
+        "RaiseException",
+        "RaiseHardError",
+        "TerminateThread",
+        "TerminateProcess",
+        "TerminateJobObject",
+        "GetContextThread",
+        "SetContextThread",
+        "TestAlert",
+        "AlertThread",
+        "AlertResumeThread",
+    };
+    for (const char* e : kExcluded)
+        if (std::strcmp(stem, e) == 0) return true;
+    return false;
+}
+
+static bool path_ends_with_ci(const std::u16string& path, std::u16string_view suffix) {
+    if (path.size() < suffix.size()) return false;
+    const size_t off = path.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        char16_t c = path[off + i];
+        if (c >= u'a' && c <= u'z') c = static_cast<char16_t>(c - u'a' + u'A');
+        if (c != suffix[i]) return false;
+    }
+    return true;
+}
+
+static int win_to_host_prot(u32 prot) {
+    switch (prot & 0xFFu) {
+        case PAGE_EXECUTE:
+        case PAGE_EXECUTE_READ: return PROT_READ | PROT_EXEC;
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY: return PROT_READ | PROT_WRITE | PROT_EXEC;
+        case PAGE_READONLY: return PROT_READ;
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY: return PROT_READ | PROT_WRITE;
+        default: return PROT_READ | PROT_EXEC;
+    }
+}
+
+void patch_syscall_stubs(u64 base, const ImageInfo& img, const std::u16string& nt_path) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("POCKETNT_FAST_SYSCALL");
+        return !(v && std::strcmp(v, "0") == 0);
+    }();
+    if (!enabled) return;
+    // Patch only 64-bit AMD64 ntdll.dll / win32u.dll (32-bit WOW64 also enters 64-bit ntdll.dll).
+    if (img.machine != IMAGE_FILE_MACHINE_AMD64) return;
+    if (!path_ends_with_ci(nt_path, u"\\NTDLL.DLL") && !path_ends_with_ci(nt_path, u"\\WIN32U.DLL"))
+        return;
+
+    // Exact Windows 11 x64 24-byte syscall stub:
+    //   +00: 4C 8B D1                   mov r10, rcx
+    //   +03: B8 <u32 ssn>               mov eax, ssn
+    //   +08: F6 04 25 08 03 FE 7F 01    test byte ptr [0x7FFE0308], 1
+    //   +16: 75 03                      jne +3
+    //   +18: 0F 05                      syscall
+    //   +20: C3                         ret
+    //   +21: CD 2E                      int 0x2E
+    //   +23: C3                         ret
+    static constexpr u8 kStubTail[16] = {
+        0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+        0x75, 0x03,
+        0x0F, 0x05,
+        0xC3,
+        0xCD, 0x2E,
+        0xC3,
+    };
+
+    struct StubInfo {
+        u32 ssn = 0;
+        bool excluded = false;
+    };
+    std::map<u64, StubInfo> stubs;
+    const u64 img_end = base + img.size_of_image;
+    auto& as = AddressSpace::get();
+
+    pe_exports(base, [&](const char* name, u64 va) {
+        if (!name || !((name[0] == 'N' && name[1] == 't') || (name[0] == 'Z' && name[1] == 'w')))
+            return;
+        if (va < base || va + 24 > img_end || !as.readable(va, 24)) return;
+        const u8* p = gp<const u8>(va);
+        if (p[0] != 0x4C || p[1] != 0x8B || p[2] != 0xD1 || p[3] != 0xB8) return;
+        if (std::memcmp(p + 8, kStubTail, sizeof(kStubTail)) != 0) return;
+        u32 ssn = 0;
+        std::memcpy(&ssn, p + 4, 4);
+        if (ssn >= 0x10000) return;
+        auto [it, inserted] = stubs.emplace(va, StubInfo{ssn, false});
+        if (is_excluded_fast_syscall(name)) it->second.excluded = true;
+    });
+
+    if (stubs.empty()) return;
+
+    // Collect the exact set of pages touched by non-excluded stubs (typically 4 pages for ntdll,
+    // 12 pages for win32u) and record each page's original protection before toggling RW.
+    std::map<u64, int> page_prots;
+    int excluded_cnt = 0;
+    for (const auto& [va, info] : stubs) {
+        if (info.excluded) {
+            ++excluded_cnt;
+            continue;
+        }
+        const u64 p0 = align_down(va + 8, kPage);
+        const u64 p1 = align_down(va + 22, kPage);
+        for (u64 pg : {p0, p1}) {
+            if (page_prots.find(pg) != page_prots.end()) continue;
+            MemInfo mi{};
+            const int orig = as.query(pg, mi) ? win_to_host_prot(mi.Protect) : (PROT_READ | PROT_EXEC);
+            page_prots.emplace(pg, orig);
+        }
+    }
+    if (page_prots.empty()) return;
+
+    // Coalesce contiguous pages for mprotect(RW) and track which ranges succeeded.
+    std::set<u64> writable_pages;
+    for (auto it = page_prots.begin(); it != page_prots.end();) {
+        const u64 run_start = it->first;
+        u64 run_end = run_start + kPage;
+        auto next = std::next(it);
+        while (next != page_prots.end() && next->first == run_end) {
+            run_end += kPage;
+            ++next;
+        }
+        if (mprotect(gp<void>(run_start), run_end - run_start, PROT_READ | PROT_WRITE) == 0) {
+            for (u64 p = run_start; p < run_end; p += kPage) writable_pages.insert(p);
+        }
+        it = next;
+    }
+
+    // Patch bytes [8..23) in place:
+    //   +00..+07: 4C 8B D1 B8 <u32 ssn>   (unchanged -> bind_syscalls() & stub readers keep working!)
+    //   +08..+17: 49 BB <u64 trampoline>  (movabs r11, &anynt_sud_fast_syscall)
+    //   +18..+20: 41 FF E3                (jmp r11)
+    //   +21..+22: 90 90                   (nop; nop)
+    //   +23:      C3                      (original ret -> used as g_stub_ret_rip[ssn])
+    const u64 tramp = reinterpret_cast<u64>(&anynt_sud_fast_syscall);
+    u8 patch[15];
+    patch[0] = 0x49;
+    patch[1] = 0xBB;
+    std::memcpy(patch + 2, &tramp, 8);
+    patch[10] = 0x41;
+    patch[11] = 0xFF;
+    patch[12] = 0xE3;
+    patch[13] = 0x90;
+    patch[14] = 0x90;
+
+    int patched = 0;
+    for (const auto& [va, info] : stubs) {
+        if (info.excluded) continue;
+        const u64 p0 = align_down(va + 8, kPage);
+        const u64 p1 = align_down(va + 22, kPage);
+        if (!writable_pages.count(p0) || !writable_pages.count(p1)) continue;
+        std::memcpy(gp<u8>(va + 8), patch, sizeof(patch));
+        u64 expected = 0;
+        g_stub_ret_rip[info.ssn].compare_exchange_strong(expected, va + 23, std::memory_order_release);
+        ++patched;
+    }
+
+    // Restore original page protections (RX).
+    for (auto it = page_prots.begin(); it != page_prots.end();) {
+        if (!writable_pages.count(it->first)) {
+            ++it;
+            continue;
+        }
+        const u64 run_start = it->first;
+        const int prot = it->second;
+        u64 run_end = run_start + kPage;
+        auto next = std::next(it);
+        while (next != page_prots.end() && next->first == run_end && next->second == prot &&
+               writable_pages.count(next->first)) {
+            run_end += kPage;
+            ++next;
+        }
+        mprotect(gp<void>(run_start), run_end - run_start, prot);
+        it = next;
+    }
+
+    PN_INFO("[trap-x64-sud] hotpatched %d/%zu x64 syscall stubs in %s (%d excluded, %zu pages)",
+            patched, stubs.size(), narrow(nt_path).c_str(), excluded_cnt, writable_pages.size());
+}
+
 }  // namespace pn
+
+extern "C" void anynt_cpp_fast_syscall(pn::u32 ssn, pn::FastFrame* f, pn::SignalTls* tls) {
+    using namespace pn;
+    ucontext_t uc;
+
+    auto* g = uc.uc_mcontext.gregs;
+    g[REG_R8]      = static_cast<greg_t>(f->r8);
+    g[REG_R9]      = static_cast<greg_t>(f->r9);
+    g[REG_R10]     = static_cast<greg_t>(f->r10);
+    g[REG_R11]     = 0;
+    g[REG_R12]     = static_cast<greg_t>(f->r12);
+    g[REG_R13]     = static_cast<greg_t>(f->r13);
+    g[REG_R14]     = static_cast<greg_t>(f->r14);
+    g[REG_R15]     = static_cast<greg_t>(f->r15);
+    g[REG_RDI]     = static_cast<greg_t>(f->rdi);
+    g[REG_RSI]     = static_cast<greg_t>(f->rsi);
+    g[REG_RBP]     = static_cast<greg_t>(f->rbp);
+    g[REG_RBX]     = static_cast<greg_t>(f->rbx);
+    g[REG_RDX]     = static_cast<greg_t>(f->rdx);
+    g[REG_RAX]     = static_cast<greg_t>(ssn);
+    g[REG_RCX]     = static_cast<greg_t>(f->r10);
+    g[REG_RSP]     = static_cast<greg_t>(f->rsp);
+    g[REG_RIP]     = static_cast<greg_t>(g_stub_ret_rip[ssn & 0xFFFFu].load(std::memory_order_relaxed));
+    g[REG_EFL]     = static_cast<greg_t>(x64abi::kDefaultEFlags);
+    g[REG_CSGSFS]  = static_cast<greg_t>(x64abi::kSegCs);
+    g[REG_ERR]     = 0;
+    g[REG_TRAPNO]  = 0;
+    g[REG_OLDMASK] = 0;
+    g[REG_CR2]     = 0;
+
+    // Assembly saved cwd, mxcsr, and xmm6..xmm15 directly into f->fp (FXSAVE ABI layout).
+    f->fp.swd = 0;
+    f->fp.ftw = 0;
+    f->fp.fop = 0;
+    f->fp.mxcr_mask = 0xFFFFu;
+    uc.uc_mcontext.fpregs = &f->fp;
+
+    Thread* th = t_self;
+    if (th) th->in_call.store(&uc, std::memory_order_release);
+    Call c{&uc, th};
+    dispatch_syscall(ssn, c);
+    if (x64_stopped()) x64_park();
+    bool redirected = c.replaced;
+    if (th) {
+        th->in_call.store(nullptr);
+        if (th->control.load(std::memory_order_acquire)) {
+            if (x64_obey(th, &uc)) redirected = true;
+        }
+    }
+    if (__builtin_expect(redirected, 0)) {
+        // Execution was redirected (deliver_apc / SetThreadContext while suspended in syscall).
+        // Keep tls->fast_sp unchanged so this host stack frame is reclaimed on the next fast call.
+        EnterX64 enter{};
+        enter.rax = static_cast<u64>(g[REG_RAX]);
+        enter.rbx = static_cast<u64>(g[REG_RBX]);
+        enter.rcx = static_cast<u64>(g[REG_RCX]);
+        enter.rdx = static_cast<u64>(g[REG_RDX]);
+        enter.rsi = static_cast<u64>(g[REG_RSI]);
+        enter.rdi = static_cast<u64>(g[REG_RDI]);
+        enter.rbp = static_cast<u64>(g[REG_RBP]);
+        enter.rsp = static_cast<u64>(g[REG_RSP]);
+        enter.r8  = static_cast<u64>(g[REG_R8]);
+        enter.r9  = static_cast<u64>(g[REG_R9]);
+        enter.r10 = static_cast<u64>(g[REG_R10]);
+        enter.r11 = static_cast<u64>(g[REG_R11]);
+        enter.r12 = static_cast<u64>(g[REG_R12]);
+        enter.r13 = static_cast<u64>(g[REG_R13]);
+        enter.r14 = static_cast<u64>(g[REG_R14]);
+        enter.r15 = static_cast<u64>(g[REG_R15]);
+        enter.rip = static_cast<u64>(g[REG_RIP]);
+        enter.selector_ptr = tls->sud_selector;
+        enter.mxcsr = f->fp.mxcsr ? f->fp.mxcsr : x64abi::kDefaultMxCsr;
+        enter.is_wow = tls->is_wow;
+        enter.teb64 = tls->teb64;
+        enter.teb32 = tls->teb32;
+        enter.fast_sp_slot = nullptr;
+        enter.xmm_ptr = f->fp._xmm;
+        // Mask out TF (0x100) so popfq inside anynt_enter_x64 cannot trigger a host SIGTRAP.
+        enter.rflags = (static_cast<u64>(g[REG_EFL]) & (x64abi::kUserEFlagsMask & ~0x100u)) |
+                       x64abi::kDefaultEFlags;
+        enter.fcw = f->fp.cwd ? f->fp.cwd : x64abi::kDefaultFpCw;
+        anynt_enter_x64(&enter);
+    }
+    f->rax = static_cast<u64>(g[REG_RAX]);
+}
 
 extern "C" void anynt_cpp_sigsys(int, siginfo_t* si, ucontext_t* uc, pn::u64) {
     using namespace pn;
@@ -841,6 +1183,7 @@ void trap_thread_init(Thread* th) {
     if (!slot) fatal("signal stack pool exhausted");
     set_signal_stack(slot);
     th->altstack = slot;
+    *gp<u64>(th->teb + kTebSignalTlsOffset) = reinterpret_cast<u64>(slot);
 
     sigset_t all;
     sigemptyset(&all);
@@ -866,6 +1209,7 @@ void trap_thread_init(Thread* th) {
     x64_write_initial_context(ctx, ctx_addr, entry_rsp);
 
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
+        auto* tls = static_cast<SignalTls*>(th->altstack);
         EnterX64 enter{};
         enter.rcx = ctx_addr;
         enter.rdx = g_ntdll.base;
@@ -877,6 +1221,7 @@ void trap_thread_init(Thread* th) {
         enter.is_wow = g_wow ? 1u : 0u;
         enter.teb64 = th->teb;
         enter.teb32 = g_wow ? (th->teb + kWowTeb) : 0;
+        enter.fast_sp_slot = tls ? &tls->fast_sp : nullptr;
         anynt_enter_x64(&enter);
     }
 

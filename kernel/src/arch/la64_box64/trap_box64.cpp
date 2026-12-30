@@ -21,6 +21,7 @@
 #include "../../ke.hpp"
 #include "../../log.hpp"
 #include "../../syscall.hpp"
+#include "../../trap.hpp"
 #include "../../vm.hpp"
 #include "../../win32k/session.hpp"
 
@@ -49,6 +50,8 @@ void about_to_write(u64 addr, u64 len) {
     if (!g_box64_ready.load(std::memory_order_acquire) || !len) return;
     box64_cpu_prepare_host_write(addr, len);
 }
+
+void patch_syscall_stubs(u64, const ImageInfo&, const std::u16string&) {}
 
 // ---- Backend hooks called by x64_common.cpp -------------------------------------------------
 
