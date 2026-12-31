@@ -242,6 +242,12 @@ fn run(cli: Cli) -> anynt_core::Result<i32> {
                     .unwrap_or_else(|| "(未设置)".into())
             );
             println!("快照数量:   {}", cfg.snapshots.len());
+            #[cfg(target_os = "macos")]
+            println!(
+                "会话 Socket: {}",
+                runtime::macos_socket_path(&cfg.session_name).display()
+            );
+            #[cfg(not(target_os = "macos"))]
             println!("会话 Socket: @{}", cfg.session_name);
         }
         Commands::Editions { image } => {
@@ -407,7 +413,12 @@ fn run(cli: Cli) -> anynt_core::Result<i32> {
         Commands::SyncDrivers { id } => {
             let n = mgr.sync_guest_drivers(&id)?;
             if n == 0 {
-                println!("未在宿主机找到 Guest 驱动目录 (请先运行 scripts/build_driver_mingw.sh 或设置 ANYNT_GUEST_DIR)");
+                let build_hint = if cfg!(target_arch = "aarch64") {
+                    "scripts/build_driver.sh && scripts/build_shell.sh"
+                } else {
+                    "scripts/build_driver_mingw.sh"
+                };
+                println!("未在宿主机找到 Guest 驱动目录 (请先运行 {build_hint} 或设置 ANYNT_GUEST_DIR)");
             } else {
                 println!("已同步 {n} 个 AnyNT Guest PE 驱动/外壳文件到 `{id}`");
             }

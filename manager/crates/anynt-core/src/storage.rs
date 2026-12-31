@@ -9,7 +9,25 @@ use crate::config::{SnapshotKind, SnapshotMeta, StorageKind};
 use crate::{text, CoreError, Result};
 use chrono::Utc;
 
-/// Probe whether `dir`'s filesystem supports instant zero-copy reflink (`FICLONE` / Btrfs / XFS).
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clonefile(src: &Path, dst: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) == 0 }
+}
+
+/// Probe whether `dir`'s filesystem supports instant zero-copy reflink (`FICLONE` on Linux, APFS `clonefile` on macOS).
 pub fn supports_reflink(dir: &Path) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
@@ -36,7 +54,11 @@ pub fn supports_reflink(dir: &Path) -> bool {
             let rc = unsafe { libc::ioctl(df.as_raw_fd(), FICLONE as _, sf.as_raw_fd()) };
             rc == 0
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            macos_clonefile(&src, &dst)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             false
         }
@@ -56,13 +78,30 @@ pub fn detect_storage_kind(base_dir: &Path) -> StorageKind {
     }
 }
 
-/// Return a short human-readable filesystem type label on Linux (e.g. "btrfs", "xfs", "ext4").
+/// Return a short human-readable filesystem type label (e.g. "btrfs", "xfs", "ext4", "apfs").
 pub fn filesystem_label(path: &Path) -> String {
     let target = if path.exists() {
         path
     } else {
         path.parent().unwrap_or_else(|| Path::new("/"))
     };
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) {
+            let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } == 0 {
+                let name = unsafe { CStr::from_ptr(sfs.f_fstypename.as_ptr()) }
+                    .to_string_lossy()
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         if let Ok(canon) = fs::canonicalize(target) {
@@ -118,6 +157,26 @@ pub fn copy_tree_cow(src: &Path, dst: &Path) -> Result<()> {
         }
         let status = Command::new("cp")
             .args(["-a", "--reflink=auto"])
+            .arg(src)
+            .arg(dst)
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if dst.exists() {
+            fs::remove_dir_all(dst)?;
+        }
+        if macos_clonefile(src, dst) {
+            return Ok(());
+        }
+        let status = Command::new("cp")
+            .args(["-cR"])
             .arg(src)
             .arg(dst)
             .status();
@@ -419,4 +478,29 @@ pub struct RootfsSummary {
     pub valid: bool,
     pub has_wow64: bool,
     pub has_journal: bool,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_apfs_reflink_and_fs_label() {
+        let tmp = std::env::temp_dir().join(format!("anynt_apfs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let label = filesystem_label(&tmp);
+        assert!(!label.is_empty());
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/hello.txt"), b"hello-apfs-cow").unwrap();
+        let dst = tmp.join("dst");
+        copy_tree_cow(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("sub/hello.txt")).unwrap(), b"hello-apfs-cow");
+        if label == "apfs" {
+            assert!(supports_reflink(&tmp));
+            assert_eq!(detect_storage_kind(&tmp), StorageKind::ReflinkCow);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
