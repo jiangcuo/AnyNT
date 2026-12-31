@@ -69,6 +69,7 @@ struct Window {
     u32 tid = 0, pid = 0;
     sstring text;
     u64 text_buf = 0;  // the window text in the desktop heap, for user32
+    u64 extra = 0;     // kernel (g_session_base) copy of wnd::pExtraBytes
     Rect update;               // what is to be painted (screen coordinates); see set_update
     bool erase = false, ncpaint = false;
     bool destroying = false, dead = false;

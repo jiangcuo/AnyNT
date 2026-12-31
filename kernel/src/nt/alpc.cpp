@@ -493,7 +493,7 @@ NTSTATUS gather(u64 msg, u64 attrs, Outgoing& o, bool brief) {
         }
     if (valid & ATTR_VIEW)
         if (Attribute a = attribute(attrs, ATTR_VIEW)) {
-            o.view = a.wide(0x10);
+            o.view = session_kernel_va(a.wide(0x10));
             o.view_size = a.wide(0x18);
         }
     if (valid & ATTR_CONTEXT)
@@ -639,7 +639,7 @@ void give(Port* p, Incoming& in, u64 msg, u64 attrs, bool brief) {
     if (Attribute a = attribute(attrs, ATTR_VIEW); a && in.view) {
         a.word(0, 0);
         a.wide(8, 0);
-        a.wide(0x10, in.view);
+        a.wide(0x10, session_user_va(in.view));
         a.wide(0x18, in.view_size);
         valid |= ATTR_VIEW;
     }
@@ -864,6 +864,7 @@ NTSTATUS sessions_send(Call& c) {
 }
 
 std::atomic<bool> g_reads_events{false};
+std::atomic<bool> g_eventlog_failed{false};
 
 // Whether a port is one of Windows' services', which then start and get the time they need.
 bool wait_for_service(const std::u16string& name) {
@@ -883,7 +884,7 @@ bool wait_for_service(const std::u16string& name) {
         if (Cell* cell = ke::find_name(name); cell && !com && !accounts) return true;
     }
     // Many programs write an event as they start. Nobody who only writes waits for a log nobody reads.
-    if (port == u"EVENTLOG" && !g_reads_events) return false;
+    if (port == u"EVENTLOG" && (!g_reads_events || g_eventlog_failed)) return false;
     if (!win32k::want_services()) return false;
     if (accounts) wait_for_logon();
     if (port == u"EVENTLOG") win32k::want_event_log();  // not one of those that start by themselves
@@ -904,6 +905,7 @@ bool wait_for_service(const std::u16string& name) {
         }
         ::usleep(15000);
     }
+    if (port == u"EVENTLOG") g_eventlog_failed = true;
     PN_INFO("[port] Windows' services did not come up for %s", narrow(name).c_str());
     return false;
 }
@@ -1495,7 +1497,7 @@ NTSYS(NtAlpcCreateSectionView) {
     u64 base = align_up(block, kPage);
     Guard g;
     alpc().views[base] = View{block, size, 1, po->port};
-    a.wide(0x10, base);
+    a.wide(0x10, session_user_va(base));
     a.wide(0x18, size);
     return st::SUCCESS;
 }
@@ -1504,7 +1506,7 @@ NTSYS(NtAlpcCreateSectionView) {
 NTSYS(NtAlpcDeleteSectionView) {
     Guard g;
     auto& v = alpc().views;
-    auto it = v.find(c.arg(2));
+    auto it = v.find(session_kernel_va(c.arg(2)));
     if (it == v.end()) return st::INVALID_PARAMETER;
     if (it->second.refs) it->second.refs--;
     if (!it->second.refs) {

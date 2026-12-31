@@ -64,7 +64,7 @@ enum class Op : u32 {
     Pad, Flush, Present, Context,
     CreateImage, DestroyImage, CreateBuffer, MoveBuffer, DestroyBuffer, CreateView, DestroyView, CreateShader, DestroyShader, CreateLayout,
     DestroyLayout, CreateBlend, DestroyBlend, CreateDepth, DestroyDepth, CreateRaster, DestroyRaster, CreateSampler, DestroySampler,
-    ImageUpload, ImageReadback, CopyBuffer, CopyImage, Resolve, GenerateMips,
+    ImageUpload, ImageReadback, CopyBuffer, CopyImage, Resolve, GenerateMips, VideoBlit,
     VertexBuffers, IndexBuffer, Topology, Layout, Shader, Constants, Textures, Samplers, Targets, ComputeUavs, Viewports, Scissors, Blend,
     DepthState, Raster, StreamTargets,
     ClearTarget, ClearDepth, ClearUav, ClearRects, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
@@ -114,6 +114,13 @@ struct TransferCmd : Command {
 };
 struct CopyBufferCmd : Command { u32 to, from; u32 to_offset, from_offset, bytes, pad; Place place; /* when from is 0 */ };
 struct CopyImageCmd : Command { u32 to, to_mip, to_layer, x, y, z, from, from_mip, from_layer, fx, fy, fz, w, h, d, format; };
+struct VideoBlitCmd : Command {
+    u32 to, to_mip, to_layer;
+    u32 from, from_mip, from_layer;
+    u32 sx0, sy0, sx1, sy1;
+    u32 dx0, dy0, dx1, dy1;
+    u32 color_space, pad;  // bit 0: BT.709 (1) vs BT.601 (0), bit 1: full range, bit 2: BT.2020
+};
 struct VertexBuffer { u32 buffer, stride, offset; };
 struct VertexBuffersCmd : Command { u32 start, count; /* VertexBuffer, padded */ };
 struct IndexBufferCmd : Command { u32 buffer, format, offset, pad; };

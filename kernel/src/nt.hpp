@@ -138,8 +138,30 @@ struct ObjectAttributes {
     u64 SecurityQualityOfService;
 };
 static_assert(sizeof(ObjectAttributes) == 0x30);
+#if defined(POCKETNT_DARWIN_A64JIT)
+// 4 GiB host window base for virtualized <4 GiB guest VAs in 32-bit WOW64 processes
+// (0 for 64-bit ARM64/x64 processes -> single predicted-not-taken branch, zero overhead).
+extern u64 g_wow32_base;
+inline u64 guest_to_host_va(u64 addr) {
+    return (g_wow32_base && addr && addr < 0x100000000ull) ? (g_wow32_base + addr) : addr;
+}
+inline u64 host_to_guest_va(u64 host_addr) {
+    return (g_wow32_base && host_addr >= g_wow32_base && host_addr < g_wow32_base + 0x100000000ull)
+               ? (host_addr - g_wow32_base)
+               : host_addr;
+}
+template <typename T>
+inline T* gp(u64 addr) { return reinterpret_cast<T*>(guest_to_host_va(addr)); }
+#else
+inline u64 guest_to_host_va(u64 addr) { return addr; }
+inline u64 host_to_guest_va(u64 host_addr) { return host_addr; }
+// Guest memory is the host's memory: Windows and the kernel share one address space.
+template <typename T>
+inline T* gp(u64 addr) { return reinterpret_cast<T*>(addr); }
+#endif
+
 // OBJ_INHERIT and the like, for the handle that is made.
-inline u32 handle_attributes(u64 attrs) { return attrs ? reinterpret_cast<const ObjectAttributes*>(attrs)->Attributes : 0; }
+inline u32 handle_attributes(u64 attrs) { return attrs ? gp<const ObjectAttributes>(attrs)->Attributes : 0; }
 constexpr u32 OBJ_PROTECT_CLOSE = 0x1;
 constexpr u32 OBJ_INHERIT = 0x2;
 constexpr u32 OBJ_CASE_INSENSITIVE = 0x40;
@@ -280,10 +302,6 @@ constexpr u64 kPage = 0x1000;
 
 inline u64 align_up(u64 v, u64 a) { return (v + a - 1) & ~(a - 1); }
 inline u64 align_down(u64 v, u64 a) { return v & ~(a - 1); }
-
-// Guest memory is the host's memory: Windows and the kernel share one address space.
-template <typename T>
-inline T* gp(u64 addr) { return reinterpret_cast<T*>(addr); }
 
 std::u16string read_ustr(u64 unicode_string_ptr);
 std::string narrow(const std::u16string& s);

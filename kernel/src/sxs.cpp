@@ -420,10 +420,10 @@ void parse_manifest_tree(const std::string& raw_xml, const std::u16string& cur_d
             };
             for (const std::u16string& cand : candidates) {
                 ResolvedPath rp;
-                if (!nt_success(resolve_nt_path(cand, rp))) continue;
+                if (!nt_success(resolve_nt_path(cand, rp)) || !rp.exists) continue;
                 if (!visited.insert(rp.host).second) break;
                 std::string text = read_text_file(rp.host);
-                if (text.empty()) break;
+                if (text.empty()) continue;
                 std::u16string next_dir = cand.substr(0, cand.rfind(u'\\') + 1);
                 PN_TRACE("[sxs] assembly %s in %s (%zu bytes)", name.c_str(), narrow(next_dir).c_str(), text.size());
                 parse_manifest_tree(text, next_dir, exe_dir, visited, out);
@@ -440,7 +440,7 @@ ManifestData collect_private_manifests(const std::u16string& program, u64 base) 
     std::string xml = manifest_of(base);
     if (xml.empty()) {
         ResolvedPath rp;
-        if (nt_success(resolve_nt_path(program + u".manifest", rp))) xml = read_text_file(rp.host);
+        if (nt_success(resolve_nt_path(program + u".manifest", rp)) && rp.exists) xml = read_text_file(rp.host);
     }
     if (xml.empty()) return out;
     std::set<std::string> visited;
@@ -459,7 +459,7 @@ ManifestData collect_private_manifests(const std::u16string& program, u64 base) 
 void add_shared_dlls(std::vector<Private>& out, u64 base) {
     ResolvedPath rp;
     const std::u16string store = u"C:\\Windows\\WinSxS\\";
-    if (!nt_success(resolve_nt_path(u"\\??\\" + store + u"Manifests", rp))) return;
+    if (!nt_success(resolve_nt_path(u"\\??\\" + store + u"Manifests", rp)) || !rp.exists) return;
     DIR* dir = opendir(rp.host.c_str());
     if (!dir) return;
     u32 nt;

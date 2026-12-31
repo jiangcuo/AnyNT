@@ -7,8 +7,14 @@
 #include <sys/uio.h>
 #include <sys/statvfs.h>
 #include <sys/mman.h>
+#if defined(__linux__)
 #include <sys/random.h>
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <sys/attr.h>
+#include <sys/vnode.h>
+#include <cstdlib>
+#endif
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -25,6 +31,7 @@
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../oldlinux.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "../win32k/session.hpp"
@@ -78,13 +85,11 @@ std::u16string file_nt_path(Object* o) { return static_cast<File*>(o)->nt_path; 
 // Where the file really is, if a link led to it.
 static std::string final_path(const File& f) {
     if (f.link || f.fd < 0) return f.host_path;
-    char at[32], real[4096];
-    snprintf(at, sizeof at, "/proc/self/fd/%d", f.fd);
-    const ssize_t n = readlink(at, real, sizeof real);
+    const std::string real = fd_to_path(f.fd);
     // The way to the drive may have links of the host's.
     const Volume* v = volume_of(f.host_path);
     const size_t skip = v ? v->host.size() : 0, rest = f.host_path.size() - skip;
-    if (n >= static_cast<ssize_t>(rest) && f.host_path.compare(skip, rest, real + n - rest, rest) == 0) return f.host_path;
+    if (real.size() >= rest && f.host_path.compare(skip, rest, real, real.size() - rest, rest) == 0) return f.host_path;
     return follow_links(f.host_path);
 }
 
@@ -142,7 +147,7 @@ void file_prewarm_xattr(const std::string& root) {
     struct stat sb{};
     if (stat(root.c_str(), &sb) != 0) return;
     u32 a = 0;
-    if (getxattr(root.c_str(), kAttributes, &a, sizeof a) < 0 &&
+    if (xattr_get(root.c_str(), kAttributes, &a, sizeof a) < 0 &&
         (errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS))
         mark_dev_no_xattr(sb.st_dev);
 }
@@ -152,9 +157,16 @@ static u32 attributes_of(const struct stat& sb, const std::string& path, int fd 
     const u32 type = S_ISDIR(sb.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : 0;
     u32 a = 0;
     bool have_xattr = false;
-    if (!dev_no_xattr(sb.st_dev)) {
-        const ssize_t r = fd >= 0 ? fgetxattr(fd, kAttributes, &a, sizeof a)
-                                  : getxattr(path.c_str(), kAttributes, &a, sizeof a);
+#if defined(__APPLE__)
+    // On macOS APFS, set_attributes() marks modified files with UF_NODUMP so the 99.99% of untouched
+    // files skip the full-path getxattr()/fgetxattr() APFS B-tree lookup on every stat/open/readdir.
+    const bool check_xattr = ((sb.st_flags & UF_NODUMP) != 0) && !dev_no_xattr(sb.st_dev);
+#else
+    const bool check_xattr = !dev_no_xattr(sb.st_dev);
+#endif
+    if (check_xattr) {
+        const ssize_t r = fd >= 0 ? xattr_fget(fd, kAttributes, &a, sizeof a)
+                                  : xattr_get(path.c_str(), kAttributes, &a, sizeof a);
         if (r == sizeof a) have_xattr = true;
         else if (r < 0 && (errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS)) mark_dev_no_xattr(sb.st_dev);
     }
@@ -200,7 +212,12 @@ static bool set_attributes(const std::string& path, u32 a) {
         return true;
     };
     if (have && dev_no_xattr(sb.st_dev)) return apply_ro_fallback();
-    if (setxattr(path.c_str(), kAttributes, &a, sizeof a, 0) == 0) return true;
+    if (xattr_set(path.c_str(), kAttributes, &a, sizeof a, 0) == 0) {
+#if defined(__APPLE__)
+        if (!have || !(sb.st_flags & UF_NODUMP)) ::chflags(path.c_str(), (have ? sb.st_flags : 0u) | UF_NODUMP);
+#endif
+        return true;
+    }
     if (errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS) {
         if (have) mark_dev_no_xattr(sb.st_dev);
         // Filesystems without user xattrs (e.g. NFSv4.0): still honor the read-only bit via mode on regular files.
@@ -215,7 +232,7 @@ struct BasicInfo {
 };
 
 static BasicInfo basic_of(const struct stat& sb, const std::string& path, int fd = -1, std::string_view base = {}) {
-    return BasicInfo{nt_time(sb.st_mtim), nt_time(sb.st_atim), nt_time(sb.st_mtim), nt_time(sb.st_ctim),
+    return BasicInfo{nt_time(stat_mtime(sb)), nt_time(stat_atime(sb)), nt_time(stat_mtime(sb)), nt_time(stat_ctime(sb)),
                      attributes_of(sb, path, fd, base), 0};
 }
 
@@ -260,7 +277,7 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
     std::u16string path;
     NTSTATUS s = object_path(attrs, path);
     if (!nt_success(s)) return s;
-    if (is_console_path(upcase(path))) {
+    if (path.size() >= 14 && path[0] == u'\\' && (path[1] == u'D' || path[1] == u'd') && is_console_path(upcase(path))) {
         std::shared_ptr<File> f;
         // A console that a program makes for itself, a pseudoconsole, has its host also where the others are the terminal's.
         bool hosted = g_config.console_windows && !console_enabled();
@@ -275,6 +292,75 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
         put_iosb(iosb, st::SUCCESS, FILE_OPENED);
         return st::SUCCESS;
     }
+#if defined(__APPLE__)
+    // Single-path-walk APFS fast-path for common read-only FILE_OPEN and create-new opens
+    // (eliminates lstat + stat(parent) + open redundant path walks while preserving symlinks,
+    // optical disc checks, sharing modes, and case-sensitive fallback semantics).
+    if (!(options & (FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE))) {
+        std::string fast_host;
+        bool ci_non_root = false;
+        if (disposition == FILE_OPEN && !wants_write(access) &&
+            fs_fast_ascii_host_path(path, fast_host) && !on_disc(fast_host)) {
+            int fd = ::open(fast_host.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat sb{};
+                if (fstat(fd, &sb) == 0) {
+                    const bool dir = S_ISDIR(sb.st_mode);
+                    if (dir && (options & FILE_NON_DIRECTORY_FILE)) {
+                        ::close(fd);
+                        return st::FILE_IS_A_DIRECTORY;
+                    }
+                    s = share_open(fd, access, share);
+                    if (!nt_success(s)) {
+                        ::close(fd);
+                        return s;
+                    }
+                    auto f = make_fd_file(fd, true, Device::Disk);
+                    f->host_path = std::move(fast_host);
+                    f->nt_path = std::move(path);
+                    f->directory = dir;
+                    f->access = access;
+                    f->options = options;
+                    f->delete_on_close = options & FILE_DELETE_ON_CLOSE;
+                    put_word(handle_out, handles().insert(f, access, attrs ? gp<ObjectAttributes>(attrs)->Attributes : 0));
+                    put_iosb(iosb, st::SUCCESS, FILE_OPENED);
+                    return st::SUCCESS;
+                }
+                ::close(fd);
+            }
+        } else if ((disposition == FILE_CREATE || disposition == FILE_OPEN_IF ||
+                    disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE) &&
+                   wants_write(access) &&
+                   fs_fast_ascii_host_path(path, fast_host, &ci_non_root) &&
+                   ci_non_root && !on_disc(fast_host)) {
+            int fd = ::open(fast_host.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                fs_notify_create(fast_host);
+                if (u64 sd = gp<ObjectAttributes>(attrs)->SecurityDescriptor) set_file_security(fast_host, sd, 7);
+                journal(fast_host, kCreated);
+                s = share_open(fd, access, share, true);
+                if (!nt_success(s)) {
+                    ::close(fd);
+                    return s;
+                }
+                if (attributes & kKeptAttributes & ~FILE_ATTRIBUTE_ARCHIVE) {
+                    set_attributes(fast_host, attributes | FILE_ATTRIBUTE_ARCHIVE);
+                }
+                auto f = make_fd_file(fd, true, Device::Disk);
+                f->host_path = std::move(fast_host);
+                f->nt_path = std::move(path);
+                f->directory = false;
+                f->access = access;
+                f->options = options;
+                f->delete_on_close = options & FILE_DELETE_ON_CLOSE;
+                put_word(handle_out, handles().insert(f, access, attrs ? gp<ObjectAttributes>(attrs)->Attributes : 0));
+                put_iosb(iosb, st::SUCCESS, FILE_CREATED);
+                return st::SUCCESS;
+            }
+            if (errno == EEXIST && disposition == FILE_CREATE) return st::OBJECT_NAME_COLLISION;
+        }
+    }
+#endif
     ResolvedPath rp;
     struct stat sb;
     s = resolve_nt_path(path, rp, &sb);
@@ -372,7 +458,6 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
             const int open_flags = (wants_write(access) ? O_RDWR : O_RDONLY) | O_CREAT | O_EXCL | O_CLOEXEC;
             created_fd = ::open(rp.host.c_str(), open_flags, 0644);
             if (created_fd < 0) return errno_status(errno);
-            fstat(created_fd, &sb);
         }
         info = FILE_CREATED;
         fs_notify_create(rp.host);
@@ -381,10 +466,14 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
     }
 
     int fd = created_fd;
-    bool dir = as_link ? link.directory : S_ISDIR(sb.st_mode);
+    bool dir = created_fd >= 0 ? false : (as_link ? link.directory : S_ISDIR(sb.st_mode));
     if (fd < 0) {
         if (as_link) {
+#if defined(__APPLE__)
+            fd = ::open(rp.host.c_str(), O_SYMLINK | O_EVTONLY | O_CLOEXEC);
+#else
             fd = ::open(rp.host.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+#endif
         } else if (dir) {
             fd = ::open(rp.host.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         } else {
@@ -395,7 +484,7 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
     if (fd < 0) return errno_status(errno);
     bool replaces = exists && !dir && !as_link &&
                     (disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF);
-    s = as_link ? st::SUCCESS : share_open(fd, access | (replaces ? 0x2u : 0u), share);
+    s = as_link ? st::SUCCESS : share_open(fd, access | (replaces ? 0x2u : 0u), share, created_fd >= 0);
     if (!nt_success(s)) {
         PN_TRACE("    open %s: in use (access %x, share %x)", narrow(path).c_str(), access, share);
         ::close(fd);
@@ -442,8 +531,14 @@ static std::shared_ptr<File> file_of(u64 h, NTSTATUS& s) { return ref_as<File>(h
 // what follows: the event, the APC, or a packet at the port the file is associated with.
 // Synchronous errors (NT_ERROR, >= 0xC0000000, including STATUS_END_OF_FILE) never signal the event,
 // queue an APC, or post to an IOCP: the caller handles the failure inline.
-void complete_io(Call& c, u64 event, u64 iosb, NTSTATUS s, u64 info) {
+static void complete_io_file(Call& c, const std::shared_ptr<File>& f, u64 event, u64 iosb, NTSTATUS s, u64 info) {
     put_iosb(iosb, s, info);
+    // Lockless fast-path for normal synchronous Disk I/O (no event, no APC, no IOCP, already signaled).
+    if (s < 0xC0000000 && !event && !c.arg(2) &&
+        (!f || (!f->has_port.load(std::memory_order_acquire) &&
+                (f->io_done.load(std::memory_order_acquire) || (f->port_flags & 2))))) {
+        return;
+    }
     std::shared_ptr<Event> ev;
     NTSTATUS es;
     if (event) ev = ref_as<Event>(event, ObjType::Event, es);
@@ -454,16 +549,21 @@ void complete_io(Call& c, u64 event, u64 iosb, NTSTATUS s, u64 info) {
         }
         return;
     }
-    auto f = ref_as<File>(c.arg(0), ObjType::File, es);
     u64 apc = c.arg(2), ctx = c.arg(3);
     std::lock_guard lk(wait_mutex());
     if (ev) ev->set(true);
-    if (f && !(f->port_flags & 2) && !f->io_done) {
-        f->io_done = true;
+    if (f && !(f->port_flags & 2) && !f->io_done.load(std::memory_order_relaxed)) {
+        f->io_done.store(true, std::memory_order_release);
         wake_object(*f);
     }
     if (apc && c.th) c.th->apcs.push_back(Apc{apc, ctx, iosb, 0});
     else if (f && f->port && ctx && !(f->port_flags & 1)) iocp_post(f->port.get(), f->port_key, ctx, s, info);
+}
+
+void complete_io(Call& c, u64 event, u64 iosb, NTSTATUS s, u64 info) {
+    NTSTATUS es;
+    auto f = (s < 0xC0000000) ? ref_as<File>(c.arg(0), ObjType::File, es) : nullptr;
+    complete_io_file(c, f, event, iosb, s, info);
 }
 
 NTSYS(NtReadFile) {
@@ -480,31 +580,60 @@ NTSYS(NtReadFile) {
     if (f->dev == Device::ConDrv) {
         u64 done = 0;
         s = condrv_transfer(*f, buf, len, false, done);
-        if (nt_success(s)) complete_io(c, c.arg(1), c.arg(4), s, done);
+        if (nt_success(s)) {
+#if defined(__APPLE__)
+            ke::record_io(false, done);
+#endif
+            complete_io_file(c, f, c.arg(1), c.arg(4), s, done);
+        }
         return s;
     }
     if (f->dev == Device::Console) {
         u64 done = 0;
         s = console_read(c, *f, buf, len, done);
-        if (s == st::SUCCESS || s == st::END_OF_FILE) complete_io(c, c.arg(1), c.arg(4), s, done);
+        if (s == st::SUCCESS || s == st::END_OF_FILE) {
+#if defined(__APPLE__)
+            if (done) ke::record_io(false, done);
+#endif
+            complete_io_file(c, f, c.arg(1), c.arg(4), s, done);
+        }
         return s;
     }
+#if defined(POCKETNT_DARWIN_A64JIT)
+    const bool bounce = len && vm_needs_bounce(buf, len, true);
+    static thread_local std::vector<u8> tl_read_bounce;
+    if (bounce && tl_read_bounce.size() < len) tl_read_bounce.resize(len);
+    void* dst = bounce ? static_cast<void*>(tl_read_bounce.data()) : gp<void>(buf);
+#else
+    void* dst = gp<void>(buf);
+#endif
     if (f->dev == Device::Pipe || f->dev == Device::Null) {
-        n = ::read(f->fd, gp<void>(buf), len);
+        n = ::read(f->fd, dst, len);
     } else {
         std::lock_guard lk(f->mu);
         int64_t off = off_ptr ? *gp<int64_t>(off_ptr) : -2;
-        // -2 (FILE_USE_FILE_POINTER_POSITION) or no offset: the current position.
-        u64 at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
-        if (!disc_read(*f, gp<void>(buf), len, at, n)) n = pread(f->fd, gp<void>(buf), len, at);
-        if (n > 0) f->set_pos(at + n);
+        // -2 (FILE_USE_FILE_POINTER_POSITION) or no offset: sequential read() advances kernel fd
+        // position in 1 syscall instead of lseek(CUR) + pread + lseek(SET) (3 syscalls!).
+        if ((off == -2 || !off_ptr) && !on_disc(f->host_path)) {
+            n = ::read(f->fd, dst, len);
+        } else {
+            u64 at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
+            if (!disc_read(*f, dst, len, at, n)) n = pread(f->fd, dst, len, at);
+            if (n > 0) f->set_pos(at + n);
+        }
     }
     if (n < 0) return errno_status(errno);
+#if defined(POCKETNT_DARWIN_A64JIT)
+    if (bounce && n > 0 && !vm_copy_to_guest(buf, tl_read_bounce.data(), static_cast<size_t>(n))) return st::ACCESS_VIOLATION;
+#endif
     if (n == 0 && len) {
-        complete_io(c, c.arg(1), c.arg(4), st::END_OF_FILE, 0);
+        complete_io_file(c, f, c.arg(1), c.arg(4), st::END_OF_FILE, 0);
         return st::END_OF_FILE;
     }
-    complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, n);
+#if defined(__APPLE__)
+    ke::record_io(false, static_cast<u64>(n));
+#endif
+    complete_io_file(c, f, c.arg(1), c.arg(4), st::SUCCESS, n);
     return st::SUCCESS;
 }
 
@@ -521,34 +650,64 @@ NTSYS(NtWriteFile) {
     if (f->dev == Device::ConDrv) {
         u64 done = 0;
         s = condrv_transfer(*f, buf, len, true, done);
-        if (nt_success(s)) complete_io(c, c.arg(1), c.arg(4), s, done);
+        if (nt_success(s)) {
+#if defined(__APPLE__)
+            ke::record_io(true, done);
+#endif
+            complete_io_file(c, f, c.arg(1), c.arg(4), s, done);
+        }
         return s;
     }
     if (f->dev == Device::Console) {
         u64 done = 0;
         s = console_write(c, *f, buf, len, done);
-        if (nt_success(s)) complete_io(c, c.arg(1), c.arg(4), s, done);
+        if (nt_success(s)) {
+#if defined(__APPLE__)
+            ke::record_io(true, done);
+#endif
+            complete_io_file(c, f, c.arg(1), c.arg(4), s, done);
+        }
         return s;
     }
+#if defined(POCKETNT_DARWIN_A64JIT)
+    const bool bounce = len && vm_needs_bounce(buf, len, false);
+    static thread_local std::vector<u8> tl_write_bounce;
+    const void* src = gp<const void>(buf);
+    if (bounce) {
+        if (tl_write_bounce.size() < len) tl_write_bounce.resize(len);
+        if (!vm_copy_from_guest(tl_write_bounce.data(), buf, len)) return st::ACCESS_VIOLATION;
+        src = tl_write_bounce.data();
+    }
+#else
+    const void* src = gp<const void>(buf);
+#endif
     if (f->dev == Device::Pipe || f->dev == Device::Null) {
-        n = ::write(f->fd, gp<void>(buf), len);
+        n = ::write(f->fd, src, len);
     } else {
         std::lock_guard lk(f->mu);
         int64_t off = off_ptr ? *gp<int64_t>(off_ptr) : -2;
-        u64 at;
-        // FILE_WRITE_TO_END_OF_FILE, or a file opened to append (FILE_APPEND_DATA without FILE_WRITE_DATA).
-        if (off == -1 || ((f->access & 6) == 4 && !(f->access & 0x52000000))) {
-            struct stat sb;
-            fstat(f->fd, &sb);
-            at = sb.st_size;
+        const bool append_only = (off == -1) || ((f->access & 6) == 4 && !(f->access & 0x52000000));
+        if (!append_only && (off == -2 || !off_ptr)) {
+            n = ::write(f->fd, src, len);
+            if (n > 0) f->changed = true;
         } else {
-            at = (off == -2 || !off_ptr) ? f->pos() : static_cast<u64>(off);
+            u64 at;
+            if (append_only) {
+                struct stat sb;
+                fstat(f->fd, &sb);
+                at = sb.st_size;
+            } else {
+                at = static_cast<u64>(off);
+            }
+            n = pwrite(f->fd, src, len, at);
+            if (n > 0) f->set_pos(at + n), f->changed = true;
         }
-        n = pwrite(f->fd, gp<void>(buf), len, at);
-        if (n > 0) f->set_pos(at + n), f->changed = true;
     }
     if (n < 0) return errno_status(errno);
-    complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, n);
+#if defined(__APPLE__)
+    ke::record_io(true, static_cast<u64>(n));
+#endif
+    complete_io_file(c, f, c.arg(1), c.arg(4), st::SUCCESS, n);
     return st::SUCCESS;
 }
 
@@ -560,10 +719,13 @@ static NTSTATUS scattered(Call& c, bool write) {
     if (!f) return s;
     if (f->dev != Device::Disk || !c.arg(7)) return st::INVALID_PARAMETER;
     std::vector<iovec> parts;
+    std::vector<u64> part_vas;
     u32 left = c.arg32(6);
     for (u64 p = c.arg(5); left; p += 8) {
         u32 n = std::min<u32>(left, 4096);
-        parts.push_back({gp<void>(*gp<u64>(p)), n});
+        u64 va = *gp<u64>(p);
+        parts.push_back({gp<void>(va), n});
+        part_vas.push_back(va);
         left -= n;
     }
     int64_t at = *gp<int64_t>(c.arg(7));
@@ -571,7 +733,43 @@ static NTSTATUS scattered(Call& c, bool write) {
     for (size_t i = 0; i < parts.size(); i += 512) {
         int count = static_cast<int>(std::min<size_t>(512, parts.size() - i));
         if (!write && !disc_fill(f->host_path)) return st::UNSUCCESSFUL;
-        ssize_t n = write ? pwritev(f->fd, &parts[i], count, at) : preadv(f->fd, &parts[i], count, at);
+        ssize_t n = 0;
+#if defined(POCKETNT_DARWIN_A64JIT)
+        bool bounce = false;
+        size_t batch_bytes = 0;
+        for (int j = 0; j < count; ++j) {
+            batch_bytes += parts[i + j].iov_len;
+            if (vm_needs_bounce(part_vas[i + j], parts[i + j].iov_len, !write)) bounce = true;
+        }
+        if (bounce) {
+            std::vector<u8> tmp(batch_bytes);
+            if (write) {
+                size_t off = 0;
+                for (int j = 0; j < count; ++j) {
+                    if (!vm_copy_from_guest(tmp.data() + off, part_vas[i + j], parts[i + j].iov_len))
+                        return st::ACCESS_VIOLATION;
+                    off += parts[i + j].iov_len;
+                }
+                n = pwrite(f->fd, tmp.data(), tmp.size(), at);
+            } else {
+                n = pread(f->fd, tmp.data(), tmp.size(), at);
+                if (n > 0) {
+                    size_t rem = static_cast<size_t>(n), off = 0;
+                    for (int j = 0; j < count && rem > 0; ++j) {
+                        size_t chunk = std::min(rem, parts[i + j].iov_len);
+                        if (!vm_copy_to_guest(part_vas[i + j], tmp.data() + off, chunk))
+                            return st::ACCESS_VIOLATION;
+                        off += chunk;
+                        rem -= chunk;
+                    }
+                }
+            }
+        } else {
+            n = write ? pwritev(f->fd, &parts[i], count, at) : preadv(f->fd, &parts[i], count, at);
+        }
+#else
+        n = write ? pwritev(f->fd, &parts[i], count, at) : preadv(f->fd, &parts[i], count, at);
+#endif
         if (n < 0) return errno_status(errno);
         done += static_cast<u64>(n);
         at += n;
@@ -582,6 +780,9 @@ static NTSTATUS scattered(Call& c, bool write) {
         complete_io(c, c.arg(1), c.arg(4), st::END_OF_FILE, 0);
         return st::END_OF_FILE;
     }
+#if defined(__APPLE__)
+    ke::record_io(write, done);
+#endif
     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, done);
     return st::SUCCESS;
 }
@@ -801,7 +1002,9 @@ static NTSTATUS fill_file_info_stat(File* f, u32 cls, u64 buf, u32 len, u32& wri
 
 static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written) {
     struct stat sb {};
-    bool have = f->fd >= 0 && fstat(f->fd, &sb) == 0;
+    const bool needs_stat = !(cls == 7 || cls == 8 || cls == 9 || cls == 14 || cls == 16 || cls == 17 ||
+                              cls == 41 || cls == 43 || cls == 48 || cls == 55 || cls == 71 || cls == 74);
+    bool have = needs_stat && f->fd >= 0 && fstat(f->fd, &sb) == 0;
     if (f->link) sb.st_size = 0;
     return fill_file_info_stat(f, cls, buf, len, written, sb, have);
 }
@@ -833,7 +1036,7 @@ static NTSTATUS another_name(const std::string& from, const std::string& to) {
         std::vector<char> part(1 << 20);
         for (ssize_t n; ok && (n = ::read(in, part.data(), part.size())) != 0;) ok = n > 0 && ::write(out, part.data(), n) == n;
         const int e = errno;
-        const timespec times[2] = {sb.st_atim, sb.st_mtim};
+        const timespec times[2] = {stat_atime(sb), stat_mtime(sb)};
         if (ok) ::futimens(out, times);
         ::close(in);
         if (out >= 0) ::close(out);
@@ -898,6 +1101,7 @@ NTSYS(NtSetInformationFile) {
             std::lock_guard lk(wait_mutex());
             if (cls == 30 && f->port) return st::INVALID_PARAMETER;
             f->port = port;
+            f->has_port.store(port != nullptr, std::memory_order_release);
             f->port_key = *gp<u64>(buf + 8);
             break;
         }
@@ -1203,13 +1407,13 @@ static u32 dir_entry_size(u32 cls, u32 name_bytes) {
 }
 
 static void write_dir_entry(u32 cls, u64 at, const struct stat& sb, const std::string& path,
-                            std::string_view base, const std::u16string& wname) {
-    u32 nb = static_cast<u32>(wname.size() * 2);
+                            std::string_view base, const char16_t* wdata, u32 wlen) {
+    u32 nb = wlen * 2;
     u32 size = dir_entry_size(cls, nb);
     std::memset(gp<void>(at), 0, size);
     if (cls == 12) {
         *gp<u32>(at + 8) = nb;
-        std::memcpy(gp<void>(at + 0x0C), wname.data(), nb);
+        std::memcpy(gp<void>(at + 0x0C), wdata, nb);
         return;
     }
     BasicInfo bi = basic_of(sb, path, -1, base);
@@ -1230,8 +1434,105 @@ static void write_dir_entry(u32 cls, u64 at, const struct stat& sb, const std::s
         case 60: *gp<u64>(at + 0x48) = sb.st_ino; name_off = 0x58; break;
         case 63: *gp<u64>(at + 0x48) = sb.st_ino; name_off = 0x70; break;
     }
-    std::memcpy(gp<void>(at + name_off), wname.data(), nb);
+    std::memcpy(gp<void>(at + name_off), wdata, nb);
 }
+
+#if defined(__APPLE__)
+// Bulk-read all directory entries + full stat metadata in ~1 syscall per 400 entries via APFS getattrlistbulk().
+static bool read_dir_bulk_apple(File& f, const CompiledMask& cm) {
+    if (f.fd < 0 || ::lseek(f.fd, 0, SEEK_SET) < 0) return false;
+    f.bulk_entries.clear();
+    if (f.bulk_entries.capacity() < 256) f.bulk_entries.reserve(256);
+
+    auto push_dot = [&](const char* nm, const struct stat& sb) {
+        if (!cm.all && !cm.matches(nm)) return;
+        File::BulkDirEntry be;
+        be.name = nm;
+        be.ino = sb.st_ino;
+        be.mtime = sb.st_mtimespec;
+        be.ctime = sb.st_ctimespec;
+        be.atime = sb.st_atimespec;
+        be.mode = sb.st_mode;
+        be.flags = sb.st_flags;
+        be.objtype = VDIR;
+        f.bulk_entries.push_back(std::move(be));
+    };
+    struct stat dsb{};
+    if (fstat(f.fd, &dsb) == 0) push_dot(".", dsb);
+    struct stat psb{};
+    if (fstatat(f.fd, "..", &psb, 0) == 0) push_dot("..", psb);
+
+    struct attrlist al{};
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE |
+                    ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME |
+                    ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS | ATTR_CMN_FILEID;
+    al.fileattr = ATTR_FILE_DATALENGTH;
+
+    alignas(8) char buf[65536];
+    for (;;) {
+        int n = getattrlistbulk(f.fd, &al, buf, sizeof(buf), 0);
+        if (n < 0) {
+            f.bulk_entries.clear();
+            return false;
+        }
+        if (n == 0) break;
+        const char* p = buf;
+        for (int i = 0; i < n; ++i) {
+            u32 rec_len = 0;
+            std::memcpy(&rec_len, p, 4);
+            const char* cur = p + 4;
+            attribute_set_t ret{};
+            std::memcpy(&ret, cur, sizeof(ret));
+            cur += sizeof(ret);
+
+            const char* nm = "";
+            u32 nm_len = 0;
+            if (ret.commonattr & ATTR_CMN_NAME) {
+                attrreference_t nr{};
+                std::memcpy(&nr, cur, sizeof(nr));
+                nm = cur + nr.attr_dataoffset;
+                nm_len = nr.attr_length ? (nr.attr_length - 1) : 0;
+                cur += sizeof(nr);
+            }
+            fsobj_type_t otype = VNON;
+            if (ret.commonattr & ATTR_CMN_OBJTYPE) { std::memcpy(&otype, cur, 4); cur += 4; }
+            timespec mt{}, ct{}, at{};
+            if (ret.commonattr & ATTR_CMN_MODTIME) { std::memcpy(&mt, cur, sizeof(mt)); cur += sizeof(mt); }
+            if (ret.commonattr & ATTR_CMN_CHGTIME) { std::memcpy(&ct, cur, sizeof(ct)); cur += sizeof(ct); }
+            if (ret.commonattr & ATTR_CMN_ACCTIME) { std::memcpy(&at, cur, sizeof(at)); cur += sizeof(at); }
+            u32 mode = 0, flags = 0;
+            u64 ino = 0;
+            if (ret.commonattr & ATTR_CMN_ACCESSMASK) { std::memcpy(&mode, cur, 4); cur += 4; }
+            if (ret.commonattr & ATTR_CMN_FLAGS)      { std::memcpy(&flags, cur, 4); cur += 4; }
+            if (ret.commonattr & ATTR_CMN_FILEID)     { std::memcpy(&ino, cur, 8); cur += 8; }
+            off_t data_sz = 0;
+            if (ret.fileattr & ATTR_FILE_DATALENGTH) { std::memcpy(&data_sz, cur, 8); cur += 8; }
+
+            if (nm_len > 0) {
+                std::string sname(nm, nm_len);
+                if (cm.all || cm.matches(sname)) {
+                    File::BulkDirEntry be;
+                    be.name = std::move(sname);
+                    be.size = (otype == VDIR) ? 0 : static_cast<u64>(data_sz);
+                    be.ino = ino;
+                    be.mtime = mt;
+                    be.ctime = ct;
+                    be.atime = at;
+                    be.mode = mode;
+                    be.flags = flags;
+                    be.objtype = static_cast<u8>(otype);
+                    f.bulk_entries.push_back(std::move(be));
+                }
+            }
+            p += rec_len;
+        }
+    }
+    std::sort(f.bulk_entries.begin(), f.bulk_entries.end(),
+              [](const File::BulkDirEntry& a, const File::BulkDirEntry& b) { return dir_name_less(a.name, b.name); });
+    return true;
+}
+#endif
 
 extern std::vector<std::string> pipe_list_names(const std::u16string& mask);
 
@@ -1249,9 +1550,19 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32 
     bool first = !f->listed;
     if (!f->listed || restart) {
         f->entries.clear();
+#if defined(__APPLE__)
+        f->bulk_entries.clear();
+        f->use_bulk = false;
+#endif
         f->mask = mask_ptr ? read_ustr(mask_ptr) : u"";
         if (f->pipe_dir) {
             f->entries = pipe_list_names(f->mask);
+        } else if (f->link) {
+            // A directory symlink or junction opened with FILE_OPEN_REPARSE_POINT is an empty
+            // directory reparse point on NTFS (only "." and ".."): never follow it with opendir()!
+            const CompiledMask cm(f->mask);
+            if (cm.all || cm.matches(".")) f->entries.push_back(".");
+            if (cm.all || cm.matches("..")) f->entries.push_back("..");
         } else {
             const CompiledMask cm(f->mask);
             if (cm.exact) {
@@ -1259,14 +1570,21 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32 
                 std::string real;
                 if (fs_find_in_dir(f->host_path, narrow(f->mask), real)) f->entries.push_back(std::move(real));
             } else {
-                DIR* d = opendir(f->host_path.c_str());
-                if (!d) return errno_status(errno);
-                while (dirent* e = readdir(d)) {
-                    std::string name(e->d_name);
-                    if (cm.all || cm.matches(name)) f->entries.push_back(std::move(name));
+#if defined(__APPLE__)
+                if (!f->link && cls != 12 && read_dir_bulk_apple(*f, cm)) {
+                    f->use_bulk = true;
+                } else
+#endif
+                {
+                    DIR* d = opendir(f->host_path.c_str());
+                    if (!d) return errno_status(errno);
+                    while (dirent* e = readdir(d)) {
+                        std::string name(e->d_name);
+                        if (cm.all || cm.matches(name)) f->entries.push_back(std::move(name));
+                    }
+                    closedir(d);
+                    std::sort(f->entries.begin(), f->entries.end(), dir_name_less);
                 }
-                closedir(d);
-                std::sort(f->entries.begin(), f->entries.end(), dir_name_less);
             }
         }
         f->listed = true;
@@ -1276,50 +1594,137 @@ static NTSTATUS query_directory(Call& c, u64 h, u64 iosb, u64 buf, u32 len, u32 
     u64 at = buf, prev = 0;
     u32 used = 0;
     int count = 0;
-    const bool use_fstatat = !f->pipe_dir && f->fd >= 0 && !f->link;
-    while (f->next_entry < f->entries.size()) {
-        const std::string& name = f->entries[f->next_entry];
-        std::u16string w = widen(name);
-        u32 size = dir_entry_size(cls, static_cast<u32>(w.size() * 2));
-        u32 aligned = static_cast<u32>(align_up(size, 8));
-        if (at - buf + size > len) {
-            if (!count) {
-                put_iosb(iosb, st::BUFFER_OVERFLOW, 0);
-                return st::BUFFER_OVERFLOW;
+    char16_t ascii_wbuf[512];
+    std::u16string wide_fallback;
+    auto to_utf16 = [&](const std::string& name, const char16_t*& out_ptr, u32& out_len) {
+        if (name.size() <= 512) {
+            bool ascii = true;
+            for (size_t i = 0; i < name.size(); ++i) {
+                unsigned char ch = static_cast<unsigned char>(name[i]);
+                if (ch >= 0x80) { ascii = false; break; }
+                ascii_wbuf[i] = ch;
             }
-            break;
+            if (ascii) {
+                out_ptr = ascii_wbuf;
+                out_len = static_cast<u32>(name.size());
+                return;
+            }
         }
-        struct stat sb {};
-        std::string entry;
-        if (cls != 12) {
-            if (f->pipe_dir) {
-                sb.st_mode = S_IFREG | 0666;
-                sb.st_size = 1;
-            } else {
-                bool st_ok = false;
-                if (use_fstatat) {
-                    st_ok = fstatat(f->fd, name.c_str(), &sb, AT_SYMLINK_NOFOLLOW) == 0;
-                } else {
-                    entry = f->host_path + "/" + name;
-                    st_ok = lstat(entry.c_str(), &sb) == 0;
+        wide_fallback = widen(name);
+        out_ptr = wide_fallback.data();
+        out_len = static_cast<u32>(wide_fallback.size());
+    };
+
+#if defined(__APPLE__)
+    if (f->use_bulk) {
+        while (f->next_entry < f->bulk_entries.size()) {
+            const auto& be = f->bulk_entries[f->next_entry];
+            const char16_t* wptr = nullptr;
+            u32 wlen = 0;
+            to_utf16(be.name, wptr, wlen);
+            u32 size = dir_entry_size(cls, wlen * 2);
+            u32 aligned = static_cast<u32>(align_up(size, 8));
+            if (at - buf + size > len) {
+                if (!count) {
+                    put_iosb(iosb, st::BUFFER_OVERFLOW, 0);
+                    return st::BUFFER_OVERFLOW;
                 }
-                if (st_ok && S_ISLNK(sb.st_mode)) {
-                    if (entry.empty()) entry = f->host_path + "/" + name;
+                break;
+            }
+            struct stat sb{};
+            std::string entry;
+            if (be.objtype == VLNK) {
+                entry = f->host_path + "/" + be.name;
+                if (lstat(entry.c_str(), &sb) == 0 && S_ISLNK(sb.st_mode)) {
                     if (tag_of(sb, entry)) sb.st_size = 0;
                     else stat(entry.c_str(), &sb);
-                } else if (st_ok && entry.empty() && (S_ISDIR(sb.st_mode) || !dev_no_xattr(sb.st_dev))) {
-                    entry = f->host_path + "/" + name;
+                }
+            } else {
+                sb.st_mode = (be.mode & 07777u) | (be.objtype == VDIR ? S_IFDIR : S_IFREG);
+                sb.st_flags = be.flags;
+                sb.st_ino = be.ino;
+                sb.st_size = static_cast<off_t>(be.size);
+                sb.st_mtimespec = be.mtime;
+                sb.st_atimespec = be.atime;
+                sb.st_ctimespec = be.ctime;
+                if (be.objtype == VDIR || (be.flags & UF_NODUMP)) {
+                    entry = f->host_path + "/" + be.name;
                 }
             }
+            write_dir_entry(cls, at, sb, entry, be.name, wptr, wlen);
+            if (prev) *gp<u32>(prev) = static_cast<u32>(at - prev);
+            prev = at;
+            used = static_cast<u32>(at - buf) + size;
+            at += aligned;
+            ++count;
+            ++f->next_entry;
+            if (single) break;
         }
-        write_dir_entry(cls, at, sb, entry, name, w);
-        if (prev) *gp<u32>(prev) = static_cast<u32>(at - prev);
-        prev = at;
-        used = static_cast<u32>(at - buf) + size;
-        at += aligned;
-        ++count;
-        ++f->next_entry;
-        if (single) break;
+    } else
+#endif
+    {
+        const bool use_fstatat = !f->pipe_dir && f->fd >= 0 && !f->link;
+        while (f->next_entry < f->entries.size()) {
+            const std::string& name = f->entries[f->next_entry];
+            const char16_t* wptr = nullptr;
+            u32 wlen = 0;
+            to_utf16(name, wptr, wlen);
+            u32 size = dir_entry_size(cls, wlen * 2);
+            u32 aligned = static_cast<u32>(align_up(size, 8));
+            if (at - buf + size > len) {
+                if (!count) {
+                    put_iosb(iosb, st::BUFFER_OVERFLOW, 0);
+                    return st::BUFFER_OVERFLOW;
+                }
+                break;
+            }
+            struct stat sb {};
+            std::string entry;
+            if (cls != 12) {
+                if (f->pipe_dir) {
+                    sb.st_mode = S_IFREG | 0666;
+                    sb.st_size = 1;
+                } else if (f->link) {
+                    if (name == ".") {
+                        entry = f->host_path;
+                        if (lstat(entry.c_str(), &sb) == 0 && S_ISLNK(sb.st_mode) && tag_of(sb, entry)) sb.st_size = 0;
+                    } else {
+                        const size_t sl = f->host_path.rfind('/');
+                        entry = (sl == std::string::npos || sl == 0) ? "/" : f->host_path.substr(0, sl);
+                        stat(entry.c_str(), &sb);
+                    }
+                } else {
+                    bool st_ok = false;
+                    if (use_fstatat) {
+                        st_ok = fstatat(f->fd, name.c_str(), &sb, AT_SYMLINK_NOFOLLOW) == 0;
+                    } else {
+                        entry = f->host_path + "/" + name;
+                        st_ok = lstat(entry.c_str(), &sb) == 0;
+                    }
+                    if (st_ok && S_ISLNK(sb.st_mode)) {
+                        if (entry.empty()) entry = f->host_path + "/" + name;
+                        if (tag_of(sb, entry)) sb.st_size = 0;
+                        else stat(entry.c_str(), &sb);
+                    } else if (st_ok && entry.empty() && (S_ISDIR(sb.st_mode)
+#if defined(__APPLE__)
+                                                          || ((sb.st_flags & UF_NODUMP) != 0 && !dev_no_xattr(sb.st_dev))
+#else
+                                                          || !dev_no_xattr(sb.st_dev)
+#endif
+                                                          )) {
+                        entry = f->host_path + "/" + name;
+                    }
+                }
+            }
+            write_dir_entry(cls, at, sb, entry, name, wptr, wlen);
+            if (prev) *gp<u32>(prev) = static_cast<u32>(at - prev);
+            prev = at;
+            used = static_cast<u32>(at - buf) + size;
+            at += aligned;
+            ++count;
+            ++f->next_entry;
+            if (single) break;
+        }
     }
     if (!count) {
         NTSTATUS e = first ? st::NO_SUCH_FILE : st::NO_MORE_FILES;
@@ -1383,11 +1788,15 @@ NTSYS(NtDeviceIoControlFile) {
     if (f->dev == Device::Random) {  // whatever is asked (IOCTL_KSEC_RNG and friends): random bytes
         u64 out = c.arg(8);
         u32 len = c.arg32(9);
+#if defined(__APPLE__)
+        if (len) arc4random_buf(gp<void>(out), len);
+#else
         for (u32 done = 0; done < len;) {
             ssize_t n = getrandom(gp<void>(out + done), len - done, 0);
             if (n <= 0) return st::UNSUCCESSFUL;
             done += n;
         }
+#endif
         complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, len);
         return st::SUCCESS;
     }
@@ -1504,7 +1913,12 @@ NTSYS(NtDeviceIoControlFile) {
 static bool become(File& f, int flags) {  // the handle stays, for what is there now
     const int fd = ::open(f.host_path.c_str(), flags | O_CLOEXEC, 0644);
     if (fd < 0) return false;
+#if defined(__APPLE__)
+    const bool ok = ::dup2(fd, f.fd) >= 0;
+    if (ok) set_fd_cloexec(f.fd);
+#else
     const bool ok = dup3(fd, f.fd, O_CLOEXEC) >= 0;
+#endif
     ::close(fd);
     return ok;
 }
@@ -1542,7 +1956,11 @@ static NTSTATUS set_link(Call& c, File& f) {
     }
     if (!make_link(f.host_path, link)) return errno == EPERM || errno == EOPNOTSUPP ? st::INVALID_DEVICE_REQUEST : errno_status(errno);
     f.link = true;
+#if defined(__APPLE__)
+    become(f, O_SYMLINK | O_EVTONLY);
+#else
     become(f, O_PATH | O_NOFOLLOW);
+#endif
     complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 0);
     return st::SUCCESS;
 }
@@ -1763,7 +2181,7 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
             sec->nt_path = f->nt_path;
         } else {
             if (!size) return st::INVALID_PARAMETER;
-            sec->fd = static_cast<int>(syscall(SYS_memfd_create, "section", MFD_CLOEXEC));
+            sec->fd = memfd_create_compat("section", true);
             if (sec->fd < 0 || ftruncate(sec->fd, align_up(size, kPage)) != 0) return st::NO_MEMORY;
         }
         sec->size = size;

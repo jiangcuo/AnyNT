@@ -24,8 +24,10 @@
 #include <string_view>
 
 #include "file.hpp"
+#include "ke.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
+#include "os_compat.hpp"
 #include "trap.hpp"
 #include "vm.hpp"
 #include "thread.hpp"
@@ -37,11 +39,18 @@ Section::~Section() {
 }
 
 int reopen_file(int fd) {
+    int mode = fcntl(fd, F_GETFL);
+    if (mode < 0) return dup(fd);
+#if defined(__APPLE__)
+    std::string p = fd_to_path(fd);
+    int own = p.empty() ? -1 : ::open(p.c_str(), (mode & O_ACCMODE) | O_CLOEXEC);
+    return own >= 0 ? own : dup(fd);
+#else
     char path[32];
     std::snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-    int mode = fcntl(fd, F_GETFL);
-    int own = mode < 0 ? -1 : ::open(path, (mode & O_ACCMODE) | O_CLOEXEC);
+    int own = ::open(path, (mode & O_ACCMODE) | O_CLOEXEC);
     return own >= 0 ? own : dup(fd);
+#endif
 }
 
 void Section::use_file(int file) {
@@ -480,7 +489,11 @@ constexpr char kOriginMagic[8] = {'P', 'N', 'T', 'I', 'A', '6', '0', '2'};
 constexpr char kOriginMagicPieces[8] = {'P', 'N', 'T', 'P', 'A', '6', '0', '2'};  // made where atomics are replaced
 #endif
 // Where they go: above what programs usually get, and the session (win32k::g_session_base).
+#if defined(POCKETNT_DARWIN_A64JIT)
+constexpr u64 kSharedLow = 0x7800000000, kSharedHigh = 0x7F00000000;
+#else
 constexpr u64 kSharedLow = 0x2000000000, kSharedHigh = 0x2F00000000;
+#endif
 constexpr u64 kSharedLimit = 2ull << 30;  // Keep the on-disk image cache below 2 GiB.
 constexpr u32 kMinSharedImageSize = 64 * 1024;  // Skip tiny stubs/shims (< 64 KiB).
 
@@ -492,8 +505,9 @@ bool origin_of(int fd, const std::string& path, Origin& o) {
     std::memset(&o, 0, sizeof o);
     std::memcpy(o.magic, no_atomics() ? kOriginMagicPieces : kOriginMagic, 8);
     o.device = sb.st_dev, o.inode = sb.st_ino, o.size = static_cast<u64>(sb.st_size);
-    o.changed_s = sb.st_ctim.tv_sec, o.changed_ns = sb.st_ctim.tv_nsec;
-    o.modified_s = sb.st_mtim.tv_sec, o.modified_ns = sb.st_mtim.tv_nsec;
+    const timespec ct = stat_ctime(sb), mt = stat_mtime(sb);
+    o.changed_s = ct.tv_sec, o.changed_ns = ct.tv_nsec;
+    o.modified_s = mt.tv_sec, o.modified_ns = mt.tv_nsec;
     o.path_len = static_cast<u32>(path.size());
     return true;
 }
@@ -506,9 +520,22 @@ bool same_origin(const Origin& a, const Origin& b) {
 
 u64 shared_hash(const std::string& path, bool ec = g_ec) {
     u64 h = 0xCBF29CE484222325ull;
-    for (unsigned char c : path) h = (h ^ c) * 0x100000001B3ull;
+    for (unsigned char c : path) {
+#if defined(__APPLE__)
+        if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 'a' + 'A');
+#endif
+        h = (h ^ c) * 0x100000001B3ull;
+    }
     if (ec) h = ~h;  // the view for x64 programs is a file of its own
     return h;
+}
+
+bool same_origin_path(const char* a, const std::string& b) {
+#if defined(__APPLE__)
+    return strncasecmp(a, b.data(), b.size()) == 0;
+#else
+    return std::memcmp(a, b.data(), b.size()) == 0;
+#endif
 }
 
 std::string shared_name_from_hash(u64 h) {
@@ -579,10 +606,16 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
     bool ok = lay_out(sec, image, pieces);
     pieces.resize(align_up(pieces.size() * 4, kPage) / 4);
     const u64 behind = pieces.size() * 4, end_of_all = size + behind;
-    o.base = moves ? new_base(end_of_all) : img.image_base;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // Pad before Origin tail to 16 KiB host page boundary so MAP_PRIVATE 16K mmap never overlaps Origin.
+    const u64 tail_off = align_up(end_of_all, 16384ull);
+#else
+    const u64 tail_off = end_of_all;
+#endif
+    o.base = moves ? new_base(tail_off) : img.image_base;
     if (ok && o.base) settle(image, img, o.base);
-    ok = ok && o.base && (fd = mkostemp(temp.data(), O_CLOEXEC)) >= 0 &&
-         ftruncate(fd, static_cast<off_t>(end_of_all + kPage)) == 0 &&
+    ok = ok && o.base && (fd = mkostemp_cloexec(temp.data())) >= 0 &&
+         ftruncate(fd, static_cast<off_t>(tail_off + kPage)) == 0 &&
          (!behind || pwrite(fd, pieces.data(), behind, static_cast<off_t>(size)) == static_cast<ssize_t>(behind));
     static const u8 zeros[kPage] = {};
     for (u64 at = 0; ok && at < size;) {
@@ -603,7 +636,7 @@ int make_shared_image(const Section& sec, const std::string& name, Origin& o) {
     std::string tail(reinterpret_cast<char*>(&o), sizeof o);
     tail += sec.host_path;
     ok = ok && tail.size() <= kPage &&
-         pwrite(fd, tail.data(), tail.size(), static_cast<off_t>(end_of_all)) == static_cast<ssize_t>(tail.size()) &&
+         pwrite(fd, tail.data(), tail.size(), static_cast<off_t>(tail_off)) == static_cast<ssize_t>(tail.size()) &&
          rename(temp.c_str(), name.c_str()) == 0;
     if (!ok && fd >= 0) {
         unlink(temp.c_str());
@@ -625,7 +658,7 @@ int try_open_shared(const Section& sec, const std::string& name, Origin& o) {
         Origin there;
         std::memcpy(&there, tail, sizeof there);
         if (same_origin(o, there) && there.image_size == sec.img.size_of_image &&
-            std::memcmp(tail + sizeof there, sec.host_path.data(), sec.host_path.size()) == 0) {
+            same_origin_path(tail + sizeof there, sec.host_path)) {
             const time_t now = time(nullptr);
             if (now < sb.st_mtime || now - sb.st_mtime > 3600) {
                 timespec used[2] = {{0, UTIME_OMIT}, {now, 0}};
@@ -639,11 +672,12 @@ int try_open_shared(const Section& sec, const std::string& name, Origin& o) {
     return -1;
 }
 
-int shared_image(const Section& sec, Origin& o) {
+int shared_image(const Section& sec, Origin& o, std::string* out_name = nullptr) {
     if (g_images.empty() || !sec.img.wide || sec.img.size_of_image < kPage) return -1;
     if (!is_cacheable(sec) || !origin_of(sec.fd, sec.host_path, o)) return -1;
     const u64 h = shared_hash(sec.host_path);
     const std::string name = shared_name_from_hash(h);
+    if (out_name) *out_name = name;
     if (int fd = try_open_shared(sec, name, o); fd >= 0) return fd;
 
     // Serialize cold cache builds per 64-way hash shard so parallel processes build each DLL once.
@@ -662,13 +696,19 @@ int shared_image(const Section& sec, Origin& o) {
     return fd;
 }
 
-NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_for, u64& base, u64 below) {
+NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, const Origin& o, const std::string& shared_path, u64& base, u64 below) {
+    const u64 made_for = o.base;
     const ImageInfo& img = sec->img;
     auto& as = AddressSpace::get();
     u64 at = base ? base : made_for;
     struct stat sb;
     if (fstat(fd, &sb) != 0) return st::INVALID_IMAGE_FORMAT;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // Apple Silicon always has LSE atomics (no oldcpu replacement pieces behind image).
+    const u64 behind = 0;
+#else
     const u64 behind = static_cast<u64>(sb.st_size) - kPage - align_up(img.size_of_image, kPage);
+#endif
     NTSTATUS s = !base && below && at + img.size_of_image > below
                      ? st::CONFLICTING_ADDRESSES
                      : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READONLY, fd, 0, false, sec, 0, 0, behind);
@@ -710,7 +750,7 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
             }
         });
         write_base(gp<u8>(at), img, at);
-#if defined(POCKETNT_X64_GUEST)
+#if defined(POCKETNT_X64_GUEST) || defined(POCKETNT_DARWIN_A64JIT)
         vm_notify_invalidate(at, align_up(img.size_of_image, kPage));
 #else
         const u64 img_end = at + align_up(img.size_of_image, kPage);
@@ -731,6 +771,13 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
         protect_section(at, img, sc, prot);
     }
     if (g_ec) ec_mark_image(at);
+#if defined(POCKETNT_DARWIN_A64JIT)
+    if (at == made_for && !g_wow && !shared_path.empty()) {
+        ImageCacheOrigin ico{o.device, o.inode, o.size, o.changed_s, o.changed_ns,
+                             o.modified_s, o.modified_ns, o.image_size};
+        vm_notify_image_cache(shared_path + ".jitcache", at, align_up(img.size_of_image, kPage), ico);
+    }
+#endif
     base = at;
     return st::SUCCESS;
 }
@@ -755,6 +802,11 @@ void tidy_shared_images() {
             if (stat(path.c_str(), &sb) == 0 && now - sb.st_mtime > 3600) unlink(path.c_str());
             continue;
         }
+        if (name.size() == 25 && name.compare(16, 9, ".jitcache") == 0) {
+            const std::string img_path = g_images + "/" + name.substr(0, 16);
+            if (stat(img_path.c_str(), &sb) != 0) unlink(path.c_str());
+            continue;
+        }
         if (name.size() != 16) continue;
         int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
@@ -772,8 +824,10 @@ void tidy_shared_images() {
         good = src >= 0 && (shared_name(from, false) == path || shared_name(from, true) == path) &&
                origin_of(src, from, is) && same_origin(was, is);
         if (src >= 0) ::close(src);
-        if (!good) unlink(path.c_str());
-        else {
+        if (!good) {
+            unlink(path.c_str());
+            unlink((path + ".jitcache").c_str());
+        } else {
             cached.push_back({path, size, used});
             total += size;
         }
@@ -783,7 +837,10 @@ void tidy_shared_images() {
         std::sort(cached.begin(), cached.end(), [](const Cached& a, const Cached& b) { return a.used < b.used; });
         for (const auto& image : cached) {
             if (total <= kSharedLimit) break;
-            if (unlink(image.path.c_str()) == 0) total -= image.size;
+            if (unlink(image.path.c_str()) == 0) {
+                unlink((image.path + ".jitcache").c_str());
+                total -= image.size;
+            }
         }
     }
 }
@@ -823,11 +880,15 @@ void images_init(const std::string& root, bool tidy) {
 
 static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
     const ImageInfo& img = sec->img;
-    // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
-    const u64 below = img.wide ? zero_bits : 0;
+    // A 32-bit program that looks into a 64-bit file (or any PE32, including .NET IL-only/resource DLLs)
+    // has to get it where 32-bit pointers reach (<2 GiB for WOW64 PE32).
+    const u64 below = img.wide
+                          ? zero_bits
+                          : (g_wow ? (zero_bits ? std::min<u64>(zero_bits, 0x7FFFFFFFull) : 0x7FFFFFFFull) : 0);
     Origin o;
-    if (int fd = shared_image(*sec, o); fd >= 0) {
-        NTSTATUS s = map_shared_image(sec, fd, o.base, base, below);
+    std::string shared_path;
+    if (int fd = shared_image(*sec, o, &shared_path); fd >= 0) {
+        NTSTATUS s = map_shared_image(sec, fd, o, shared_path, base, below);
         ::close(fd);
         return s;
     }
@@ -846,9 +907,20 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
                      : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
     if (!nt_success(s)) {
         if (base) return s;  // caller asked for a fixed address
-        if (!img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
+        if (!img.il_only && !img.reloc_rva && !(img.dll_characteristics & 0x40)) return st::CONFLICTING_ADDRESSES;
         at = 0;
-        s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, img.x86() ? 0x7FFFFFFF : img.wide ? below : 0xFFFFFFFF, 0, behind);
+#if defined(POCKETNT_DARWIN_A64JIT)
+        // On macOS, ONLY 32-bit WOW64 processes (`g_wow`) have the <4 GiB virtual window;
+        // every PE32 loaded inside WOW64 (native x86, .NET IL-only, or resource DLL) maps <2 GiB.
+        // In 64-bit processes (`!g_wow`), a 32-bit PE (e.g. LOAD_LIBRARY_AS_IMAGE_RESOURCE on
+        // SysWOW64\cmd.exe) cannot execute x86 code and must map >=4 GiB (avoiding __PAGEZERO).
+        const u64 map_zero_bits = (g_wow && !img.wide)
+                                      ? (below ? std::min<u64>(below, 0x7FFFFFFFull) : 0x7FFFFFFFull)
+                                      : below;
+#else
+        const u64 map_zero_bits = (img.x86() || (g_wow && !img.wide)) ? 0x7FFFFFFF : (img.wide || img.il_only) ? below : 0xFFFFFFFF;
+#endif
+        s = as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, map_zero_bits, 0, behind);
         if (!nt_success(s)) return s;
     }
     if (apart) {
@@ -860,7 +932,7 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
         return st::INVALID_IMAGE_FORMAT;
     }
     settle(gp<u8>(at), img, at);
-#if defined(POCKETNT_X64_GUEST)
+#if defined(POCKETNT_X64_GUEST) || defined(POCKETNT_DARWIN_A64JIT)
     vm_notify_invalidate(at, align_up(img.size_of_image, kPage));
 #else
     // Only flush icache for executable sections (+ oldcpu replacement pieces behind the image),
@@ -914,7 +986,12 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
     const bool log = g_verbose >= 1 && log_details();
     const auto began = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const NTSTATUS status = map_image_impl(sec, base, zero_bits);
-    if (nt_success(status)) maybe_patch_syscalls(sec, base);
+    if (nt_success(status)) {
+        maybe_patch_syscalls(sec, base);
+#if defined(__APPLE__)
+        ke::record_io(false, sec->img.size_of_headers ? sec->img.size_of_headers : kPage);
+#endif
+    }
     if (log) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
         logf("[image] map %s: %lld us (0x%x)", sec->host_path.c_str(), static_cast<long long>(us), status);

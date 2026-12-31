@@ -11,6 +11,38 @@ namespace pntvk {
 
 namespace {
 
+#if defined(__APPLE__)
+constexpr int kSendFlags = 0;
+#else
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
+bool send_all(int sock_fd, const void* data, size_t len) {
+    const auto* p = static_cast<const char*>(data);
+    while (len > 0) {
+        ssize_t k = send(sock_fd, p, len, kSendFlags);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        p += k;
+        len -= static_cast<size_t>(k);
+    }
+    return true;
+}
+
+#if defined(__APPLE__)
+bool recv_exact(int sock_fd, void* data, size_t len) {
+    auto* p = static_cast<char*>(data);
+    while (len > 0) {
+        ssize_t k = recv(sock_fd, p, len, 0);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        p += k;
+        len -= static_cast<size_t>(k);
+    }
+    return true;
+}
+#endif
+
 bool send_fd_reply(int sock_fd, u32 id, int fd) {
     iovec iov{&id, sizeof(id)};
     alignas(struct cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))] = {};
@@ -24,7 +56,7 @@ bool send_fd_reply(int sock_fd, u32 id, int fd) {
     cm->cmsg_type = SCM_RIGHTS;
     cm->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(cm), &fd, sizeof(fd));
-    return sendmsg(sock_fd, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(id));
+    return sendmsg(sock_fd, &msg, kSendFlags) == static_cast<ssize_t>(sizeof(id));
 }
 
 bool send_query_reply(int sock_fd, i32 status, const std::vector<u8>& payload) {
@@ -32,7 +64,7 @@ bool send_query_reply(int sock_fd, i32 status, const std::vector<u8>& payload) {
     ControlReply reply{status, static_cast<u32>(payload.size())};
     std::memcpy(buf.data(), &reply, sizeof(reply));
     if (!payload.empty()) std::memcpy(buf.data() + sizeof(reply), payload.data(), payload.size());
-    return send(sock_fd, buf.data(), buf.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(buf.size());
+    return send_all(sock_fd, buf.data(), buf.size());
 }
 
 }  // namespace
@@ -45,6 +77,16 @@ int serve_control_once(int sock_fd, ControlHandler& handler) {
     if (p.revents & (POLLERR | POLLNVAL)) return -1;
     if (!(p.revents & POLLIN)) return (p.revents & POLLHUP) ? -1 : 0;
 
+    ControlHeader hdr{};
+    std::vector<u8> payload;
+#if defined(__APPLE__)
+    if (!recv_exact(sock_fd, &hdr, sizeof(hdr))) return -1;
+    if (hdr.size > kMaxQueryBytes) return -1;
+    if (hdr.size > 0) {
+        payload.resize(hdr.size);
+        if (!recv_exact(sock_fd, payload.data(), hdr.size)) return -1;
+    }
+#else
     std::vector<u8> buf(sizeof(ControlHeader) + kMaxQueryBytes);
     ssize_t n = -1;
     do {
@@ -53,10 +95,13 @@ int serve_control_once(int sock_fd, ControlHandler& handler) {
     if (n <= 0) return -1;
     if (static_cast<size_t>(n) < sizeof(ControlHeader)) return -1;
 
-    ControlHeader hdr{};
     std::memcpy(&hdr, buf.data(), sizeof(hdr));
     const u32 avail = static_cast<u32>(n - static_cast<ssize_t>(sizeof(ControlHeader)));
     if (hdr.size > avail || hdr.size > kMaxQueryBytes) return -1;
+    if (hdr.size > 0) {
+        payload.assign(buf.data() + sizeof(ControlHeader), buf.data() + sizeof(ControlHeader) + hdr.size);
+    }
+#endif
 
     if (hdr.kind == ControlKind::MapMemoryFd) {
         u32 id = 0;
@@ -64,7 +109,7 @@ int serve_control_once(int sock_fd, ControlHandler& handler) {
         if (!handler.on_map_memory(hdr.flags, hdr.arg, id, fd) || !id || fd < 0) {
             if (fd >= 0) ::close(fd);
             const u32 zero = 0;
-            (void)send(sock_fd, &zero, sizeof(zero), MSG_NOSIGNAL);
+            (void)send_all(sock_fd, &zero, sizeof(zero));
             return 1;
         }
         const bool ok = send_fd_reply(sock_fd, id, fd);
@@ -74,7 +119,7 @@ int serve_control_once(int sock_fd, ControlHandler& handler) {
 
     if (hdr.kind == ControlKind::Query) {
         std::vector<u8> out;
-        const i32 status = handler.on_query(static_cast<Op>(hdr.op), buf.data() + sizeof(ControlHeader), hdr.size, out);
+        const i32 status = handler.on_query(static_cast<Op>(hdr.op), payload.data(), hdr.size, out);
         if (out.size() > kMaxQueryBytes) {
             out.clear();
             return send_query_reply(sock_fd, -1, out) ? 1 : -1;

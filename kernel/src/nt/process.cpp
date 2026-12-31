@@ -122,7 +122,11 @@ u8 priority_class(int pid) {
 
 // Programs may ask to stay behind the others: idle 1, below normal 5. Android does not let an app go ahead of them.
 void set_priority_class(int pid, u8 cls) {
+#if defined(__APPLE__)
+    setpriority(PRIO_PROCESS, static_cast<id_t>(pid), cls == 1 ? kNiceIdle : cls == 5 ? kNiceBelow : 0);
+#else
     for (int tid : host_thread_ids(pid)) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), cls == 1 ? kNiceIdle : cls == 5 ? kNiceBelow : 0);
+#endif
 }
 
 static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32* ret) {
@@ -657,7 +661,10 @@ NTSYS(NtSetInformationThread) {
 
 static void load_context(Call& c, const Context& ctx) {
     context_to_uc(ctx, c.uc);
-#if !defined(POCKETNT_X64_GUEST)
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // x18 is the TEB and belongs to the kernel: no context a thread loads can change it.
+    if (c.th) c.uc->x[18] = c.th->teb;
+#elif !defined(POCKETNT_X64_GUEST)
     // x18 is the TEB and belongs to the kernel: no context a thread loads can change it.
     if (c.th) c.uc->uc_mcontext.regs[18] = c.th->teb;
 #endif
@@ -787,6 +794,9 @@ NTSYS(NtTerminateProcess) {
             std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(ra & mask));
             bt += b;
         }
+#elif defined(POCKETNT_DARWIN_A64JIT)
+        u64 fp = c.uc->x[29];
+        std::string bt;
 #else
         u64 fp = c.uc->uc_mcontext.regs[29];
         std::string bt;
@@ -937,9 +947,24 @@ NTSYS(NtAlertThread) {
     return st::SUCCESS;
 }
 
-NTSYS(NtGetCurrentProcessorNumber) { return static_cast<NTSTATUS>(std::max(0, sched_getcpu())); }
+static int current_cpu() {
+#if defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+    u64 tpidrro = 0;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tpidrro));
+    u32 cpu = static_cast<u32>(tpidrro & 7ull);
+    return static_cast<int>(g_config.cpus ? (cpu % g_config.cpus) : cpu);
+#else
+    return 0;
+#endif
+#else
+    return std::max(0, sched_getcpu());
+#endif
+}
+
+NTSYS(NtGetCurrentProcessorNumber) { return static_cast<NTSTATUS>(current_cpu()); }
 NTSYS(NtGetCurrentProcessorNumberEx) {
-    int cpu = std::max(0, sched_getcpu());
+    int cpu = current_cpu();
     if (c.arg(0)) {
         *gp<u16>(c.arg(0)) = 0;
         gp<u8>(c.arg(0))[2] = static_cast<u8>(cpu);

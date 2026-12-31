@@ -42,6 +42,13 @@ extern u64 g_session_base;
 constexpr u64 kSessionSize = 768ull << 20;
 inline bool in_session(u64 p) { return p >= g_session_base && p < g_session_base + kSessionSize; }
 
+// On macOS ARM64 WOW64 (where g_session_base >= 4 GiB), maps a zero-copy MAP_SHARED alias
+// of kSessionFd inside the virtual 4 GiB low-VA window (0xC0000000) so 32-bit user32/ALPC
+// views stay < 4 GiB while sharing identical session pages with 64-bit processes.
+u64 session_delta();
+u64 session_user_va(u64 p);
+u64 session_kernel_va(u64 p);
+
 u64 shm_alloc(u64 size);  // zeroed, 16-byte aligned; whole pages for large blocks
 void shm_free(u64 p);     // ignores what shm_alloc did not return
 

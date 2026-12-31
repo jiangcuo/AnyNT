@@ -398,22 +398,23 @@ struct Maps {
 void fill_default_message_maps(u64 sh) {
     constexpr u32 kMax = 0x3ff;
     Maps& m = shared_state<Maps>(SLOT_MSGMAPS);
+    const u64 delta = session_delta();
     // The controls' own procedures take every message below WM_USER; what they leave goes
     // to DefWindowProc from there.
     for (u64 i = 0; i < 31; ++i) {
         *gp<u32>(sh + si::awmControl + i * 0x10) = kMax;
-        *gp<u64>(sh + si::awmControl + i * 0x10 + 8) = m.all;
+        *gp<u64>(sh + si::awmControl + i * 0x10 + 8) = m.all + delta;
     }
     *gp<u32>(sh + si::DefWindowMsgs) = kMax;
-    *gp<u64>(sh + si::DefWindowMsgs + 8) = m.server;
+    *gp<u64>(sh + si::DefWindowMsgs + 8) = m.server + delta;
     *gp<u32>(sh + si::DefWindowSpecMsgs) = kMax;
-    *gp<u64>(sh + si::DefWindowSpecMsgs + 8) = m.client;
+    *gp<u64>(sh + si::DefWindowSpecMsgs + 8) = m.client + delta;
 }
 
 namespace {
 // Text in a message between an ANSI caller and a Unicode window, or the other way round.
 struct MessageText {
-    HeapBlock buf;
+    WowBlock buf;
     u64 out = 0, room = 0;  // where text the window gives goes, and how many characters fit
     bool to_ansi = false;
     u64 lp;

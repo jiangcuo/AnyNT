@@ -18,6 +18,7 @@
 #include "../fs.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../spawn.hpp"
 #include "../syscall.hpp"
 #include "../win32k/host.hpp"
@@ -121,7 +122,15 @@ std::shared_ptr<Process> remote_process(u64 handle) {
 static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const std::vector<int>& owned, const std::u16string& image_nt,
                             const Section& sec, std::shared_ptr<Process>& proc, std::shared_ptr<Thread>& th) {
     int sv[2];
+#if defined(__APPLE__)
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
+    for (int i = 0; i < 2; ++i) {
+        set_fd_cloexec(sv[i]);
+        set_sock_nosigpipe(sv[i]);
+    }
+#else
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
+#endif
     fds[kChildCtlFd] = sv[1];
     int pid = spawn_child(fds);
     ::close(sv[1]);
@@ -135,7 +144,7 @@ static NTSTATUS start_child(const BootSpec& spec, std::vector<int> fds, const st
     u32 len = static_cast<u32>(data.size());
     data.insert(0, reinterpret_cast<const char*>(&len), sizeof(len));
     ReadyMsg ready{};
-    bool ok = ::send(ctl, data.data(), data.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(data.size());
+    bool ok = send_nosig(ctl, data.data(), data.size(), 0) == static_cast<ssize_t>(data.size());
     size_t got = 0;
     while (ok && got < sizeof(ready)) {
         pollfd p{ctl, POLLIN, 0};
@@ -472,7 +481,7 @@ void resume_remote(Thread& th) {
     if (th.remote_started || !th.remote || th.remote->ctl < 0) return;
     th.remote_started = true;
     char go = 1;
-    ::send(th.remote->ctl, &go, 1, MSG_NOSIGNAL);
+    send_nosig(th.remote->ctl, &go, 1, 0);
 }
 
 }  // namespace pn

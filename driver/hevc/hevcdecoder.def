@@ -1,0 +1,4 @@
+LIBRARY hevcdecoder.dll
+EXPORTS
+    DllGetClassObject = HevcDllGetClassObject
+    DllCanUnloadNow = HevcDllCanUnloadNow

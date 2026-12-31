@@ -126,7 +126,10 @@ Window* new_window(WndClass* k, u32 tid) {
     w->f<u32>(wnd::tid) = tid;
     w->f<u32>(wnd::pid) = w->pid;
     w->f<i32>(wnd::cbwndExtra) = w->cls->cbwnd;
-    if (w->cls->cbwnd > 0) w->f<u64>(wnd::pExtraBytes) = heap_alloc(u64(w->cls->cbwnd));
+    if (w->cls->cbwnd > 0) {
+        w->extra = heap_alloc(u64(w->cls->cbwnd));
+        w->f<u64>(wnd::pExtraBytes) = session_user_va(w->extra);
+    }
     w->cls->windows++;
     return w;
 }
@@ -228,7 +231,7 @@ void bury(Window* w) {
     while (yard.size() > 256) {
         Window* o = yard.front();
         yard.pop_front();
-        heap_free(o->f<u64>(wnd::pExtraBytes));
+        heap_free(o->extra);
         heap_free(o->pwnd);
         if (o->text_buf) heap_free(o->text_buf);
         shm_delete(o);
@@ -256,11 +259,11 @@ static_assert(sizeof(CreateStruct) == 0x50);
 // Sends a message whose lParam points at a structure; the structure comes back updated.
 template <typename T>
 u64 send_struct(Call& c, Window* w, u32 msg, u64 wp, T& s) {
-    u64 p = heap_alloc(sizeof(T));
+    u64 p = wow_alloc(sizeof(T));
     std::memcpy(gp<void>(p), &s, sizeof(T));
     u64 r = send_message(c, w, msg, wp, p);
     std::memcpy(&s, gp<void>(p), sizeof(T));
-    heap_free(p);
+    wow_free(p);
     return r;
 }
 
@@ -657,9 +660,9 @@ NTSYS(NtUserCreateWindowEx) {
     cs.dwExStyle = exstyle;
     // Each name is as the caller had it, ANSI or not; the window's procedure wants its own kind.
     bool to_ansi = (w->f<u8>(wnd::state + 2) & 8) != 0;
-    HeapBlock names[2];
+    WowBlock names[2];
     {
-        auto convert = [&](u64& at, u64 large_string, const std::u16string& text, HeapBlock& to) {
+        auto convert = [&](u64& at, u64 large_string, const std::u16string& text, WowBlock& to) {
             if (at < 0x10000 || large_string < 0x10000) return;
             bool from_ansi = (*gp<u32>(large_string + 4) & 0x80000000u) != 0;
             if (from_ansi == to_ansi) return;
@@ -1136,7 +1139,7 @@ bool show_window(Call& c, Window* w, u32 cmd) {
 NTSYS(NtUserSetDialogPointer) {
     Window* w = window(c.arg(0));
     if (!w || w->pid != static_cast<u32>(process().pid)) return 0;
-    u64 extra = w->f<u64>(wnd::pExtraBytes);
+    u64 extra = w->extra;
     if (extra) *gp<u64>(extra + 8) = c.arg(1);
     if (c.arg(1)) w->f<u8>(wnd::state + 2) |= 1;
     else w->f<u8>(wnd::state + 2) &= ~1;
@@ -1302,8 +1305,8 @@ static u64 set_window_long(Call& c, Window* w, i32 index, u64 v, bool ptr, bool 
     case -2: break;  // the common controls set it with every message; nothing here depends on it
     case -21: old = w->f<u64>(wnd::dwUserData); w->f<u64>(wnd::dwUserData) = v; break;
     default:
-        if (index >= 0 && index + (ptr ? 8 : 4) <= w->cls->cbwnd) {
-            u64 p = w->f<u64>(wnd::pExtraBytes) + u64(index);
+        if (index >= 0 && index + (ptr ? 8 : 4) <= w->cls->cbwnd && w->extra) {
+            u64 p = w->extra + u64(index);
             if (ptr) {
                 old = *gp<u64>(p);
                 *gp<u64>(p) = v;

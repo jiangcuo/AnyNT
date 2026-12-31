@@ -159,6 +159,29 @@ std::string collect(Query& q) {
     return out;
 }
 
+std::string enumerate_instances(std::u16string_view set, std::u16string_view mask) {
+    std::string out(8, '\0');
+    auto put = [&](size_t at, u32 v) { std::memcpy(out.data() + at, &v, 4); };
+    u32 count = 0;
+    if (same(set, u"Processor Information")) {
+        u32 id = 0;
+        for (const Processor& p : processors()) {
+            ++id;
+            if (!matches(p.name, mask.empty() ? u"*" : mask)) continue;
+            size_t at = out.size();
+            out.resize(at + 8);
+            out.append(reinterpret_cast<const char*>(p.name.c_str()), (p.name.size() + 1) * 2);
+            out.resize((out.size() + 7) & ~size_t{7});
+            put(at, static_cast<u32>(out.size() - at));
+            put(at + 4, p.name == u"_Total" ? 0xFFFFFFFF : p.name == u"0,_Total" ? 0xFFFF : id - 1);
+            ++count;
+        }
+    }
+    put(0, count);
+    put(4, count ? 8u : 0u);
+    return out;
+}
+
 std::shared_ptr<Query> query_of(NTSTATUS& s, u64 handle) {
     auto f = ref_as<File>(handle, ObjType::File, s);
     return f && f->dev == Device::Pcw ? std::static_pointer_cast<Query>(f->state) : nullptr;
@@ -219,6 +242,21 @@ NTSTATUS pcw_ioctl(Call& c, const std::shared_ptr<File>& f, u32 code, u64 in, u3
             bool fits = data.size() <= out_len;
             if (fits) std::memcpy(gp<void>(out), data.data(), data.size());
             rs = fits ? st::SUCCESS : st::BUFFER_OVERFLOW;  // the caller comes back with this much room
+            complete_io(c, c.arg(1), c.arg(4), rs, data.size());
+            return rs;
+        }
+        case 0x224017: {  // enumerate instances: {set_len:16, mask_len:16, pad:32, set_ptr:64, mask_ptr:64, machine_ptr:64}
+            if (in_len < 0x20) return st::INVALID_PARAMETER;
+            auto text = [&](u32 bytes, u32 at) {
+                u64 p = *gp<u64>(in + at);
+                return p ? std::u16string(gp<char16_t>(p), *gp<u16>(in + bytes) / 2) : std::u16string();
+            };
+            std::u16string set = text(0, 8), mask = text(2, 0x10);
+            std::string data = enumerate_instances(set, mask);
+            bool fits = data.size() <= out_len;
+            if (fits) std::memcpy(gp<void>(out), data.data(), data.size());
+            NTSTATUS rs = fits ? st::SUCCESS : st::BUFFER_OVERFLOW;
+            PN_TRACE("    enumerate '%s' '%s' -> %zu bytes (out %u) rs %x", narrow(set).c_str(), narrow(mask).c_str(), data.size(), out_len, rs);
             complete_io(c, c.arg(1), c.arg(4), rs, data.size());
             return rs;
         }

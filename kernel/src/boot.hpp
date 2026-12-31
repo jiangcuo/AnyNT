@@ -7,6 +7,9 @@
 
 #include "image.hpp"
 #include "spawn.hpp"
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/mach_time.h>
+#endif
 
 namespace pn {
 
@@ -38,7 +41,12 @@ u64 interrupt_time_100ns();
 // What QueryPerformanceCounter tells: the processor's counter, which ntdll reads by itself. Where the firmware has not
 // said how fast that is, it is a clock of 10 MHz, and a system call.
 inline u64 counter_frequency() {
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Canonical 1 GHz across BOTH exec() (1 GHz on M4) and fork() (24 MHz on M4 XNU / M1-M3),
+    // matching anynt-a64jit's runtime-normalized MRS CNTVCT_EL0 / CNTFRQ_EL0 so QpcBypassEnabled=1
+    // stays zero-syscall fast with zero cross-process epoch/rate skew!
+    return 1'000'000'000ull;
+#elif defined(__aarch64__)
     u64 v;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(v));
     return v;
@@ -51,10 +59,17 @@ inline u64 performance_frequency() {
     return v ? v : 10'000'000;
 }
 inline u64 performance_counter() {
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{1, 1};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    return static_cast<u64>((static_cast<unsigned __int128>(mach_continuous_time()) * tb.numer) / tb.denom);
+#elif defined(__aarch64__)
     if (!counter_frequency()) return interrupt_time_100ns();
     u64 v;
-    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
 #else
     return interrupt_time_100ns();

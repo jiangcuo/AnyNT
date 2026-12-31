@@ -33,10 +33,10 @@ u32 syscall_number(std::string_view name);  // of ntdll.dll
 
 // Guest pointer helpers used by handlers.
 template <typename T>
-inline T* out_ptr(u64 p) { return p ? reinterpret_cast<T*>(p) : nullptr; }
+inline T* out_ptr(u64 p) { return p ? gp<T>(p) : nullptr; }
 inline void put_iosb(u64 iosb, NTSTATUS s, u64 info) {
     if (!iosb) return;
-    auto* io = reinterpret_cast<IoStatusBlock*>(iosb);
+    auto* io = gp<IoStatusBlock>(iosb);
     io->Status = s;
     io->Information = info;
 }
@@ -57,15 +57,15 @@ struct LateStatus {
     bool narrow = false;
     void pend() {
         if (!g_wow || !at) return;
-        at = *reinterpret_cast<const u32*>(at);
+        at = *gp<const u32>(at);
         narrow = true;
     }
     void put(NTSTATUS s, u64 info) const {
         if (!at) return;
-        if (narrow) reinterpret_cast<u32*>(at)[1] = static_cast<u32>(info);
-        else reinterpret_cast<u64*>(at)[1] = info;
+        if (narrow) gp<u32>(at)[1] = static_cast<u32>(info);
+        else gp<u64>(at)[1] = info;
         std::atomic_thread_fence(std::memory_order_release);
-        *reinterpret_cast<u32*>(at) = static_cast<u32>(s);  // last: it is what programs watch
+        *gp<u32>(at) = static_cast<u32>(s);  // last: it is what programs watch
     }
 };
 // The full NT path named by an OBJECT_ATTRIBUTES, with RootDirectory resolved.

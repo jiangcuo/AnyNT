@@ -11,6 +11,9 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -271,6 +274,12 @@ void lay_out(const Entry& e, const std::string& path, const Wim& wim, std::vecto
 // How many chunks may be unpacked at once: each takes its unpacked size, 64 MB in .esd files, and about half of it.
 int thread_count() {
     int n = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+#if defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof mem;
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && mem > 0)
+        n = std::min(n, static_cast<int>((mem / 1024) / 2 / (100 * 1024)));
+#else
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[200];
         unsigned long long kb = 0;
@@ -278,6 +287,7 @@ int thread_count() {
             if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) n = std::min(n, static_cast<int>(kb / 2 / (100 * 1024)));
         std::fclose(f);
     }
+#endif
     return std::clamp(n, 1, 16);
 }
 

@@ -1,4 +1,4 @@
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
 // A debugging aid: POCKETNT_HRTRACE=shell32.dll,comdlg32.dll logs every failing result those
 // modules test for.
 //

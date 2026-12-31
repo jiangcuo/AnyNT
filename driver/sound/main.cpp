@@ -1,4 +1,4 @@
-// The process that handles host audio (Android AAudio, or Linux PipeWire/ALSA). It mixes what
+// The process that handles host audio (Android AAudio, macOS CoreAudio, or Linux PipeWire/ALSA). It mixes what
 // the session's programs play into one stream and hands the microphone to those that record.
 // The kernel starts it when a stream starts to run (kernel/src/win32k/host.cpp), with the
 // session's sound memory as descriptor 3; when nothing has run for a while it ends by itself.
@@ -6,6 +6,8 @@
 // POCKETNT_SOUND=file.wav writes what would be heard into a file instead, at the same speed.
 #if defined(__ANDROID__)
 #include <aaudio/AAudio.h>
+#elif defined(__APPLE__)
+#include <AudioToolbox/AudioToolbox.h>
 #else
 #if defined(PNT_USE_PIPEWIRE)
 #include <pipewire/pipewire.h>
@@ -19,14 +21,18 @@
 #endif
 
 #include <errno.h>
+#if defined(__APPLE__)
+#include <os/os_sync_wait_on_address.h>
+#else
 #include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -42,19 +48,49 @@ using namespace sound;
 Shared* g_shared;
 std::atomic<bool> g_failed{false};  // a stream broke off: open it anew
 
-long futex(std::atomic<uint32_t>& w, int op, uint32_t val, const timespec* ts = nullptr) {
-    return syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w), op, val, ts, nullptr, 0);
+long futex_wait(std::atomic<uint32_t>& w, uint32_t val, const timespec* ts = nullptr) {
+#if defined(__APPLE__)
+    void* addr = reinterpret_cast<uint32_t*>(&w);
+    if (!ts) {
+        return os_sync_wait_on_address(addr, static_cast<uint64_t>(val), sizeof(uint32_t),
+                                       OS_SYNC_WAIT_ON_ADDRESS_SHARED);
+    }
+    if (ts->tv_sec < 0 || (ts->tv_sec == 0 && ts->tv_nsec <= 0)) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    uint64_t ns = static_cast<uint64_t>(ts->tv_sec) * 1000000000ull + static_cast<uint64_t>(ts->tv_nsec);
+    return os_sync_wait_on_address_with_timeout(addr, static_cast<uint64_t>(val), sizeof(uint32_t),
+                                                OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                                OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+#else
+    return syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w), FUTEX_WAIT, val, ts, nullptr, 0);
+#endif
+}
+
+long futex_wake(std::atomic<uint32_t>& w, uint32_t n) {
+#if defined(__APPLE__)
+    if (n == 0) return 0;
+    void* addr = reinterpret_cast<uint32_t*>(&w);
+    int r = (n == 1)
+                ? os_sync_wake_by_address_any(addr, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED)
+                : os_sync_wake_by_address_all(addr, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    if (r < 0 && errno == ENOENT) return 0;
+    return r < 0 ? -1 : static_cast<long>(n);
+#else
+    return syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w), FUTEX_WAKE, n, nullptr, nullptr, 0);
+#endif
 }
 
 void ticked() {
     g_shared->tick.fetch_add(1);
-    futex(g_shared->tick, FUTEX_WAKE, 0x7FFFFFFF);
+    futex_wake(g_shared->tick, 0x7FFFFFFF);
 }
 
 void notify_failed() {
     g_failed = true;
     g_shared->wake.fetch_add(1);
-    futex(g_shared->wake, FUTEX_WAKE, 1);
+    futex_wake(g_shared->wake, 1);
 }
 
 float value(const std::atomic<uint32_t>& bits) { return std::bit_cast<float>(bits.load(std::memory_order_relaxed)); }
@@ -176,6 +212,144 @@ void close_stream(AudioStream*& s) {
     if (!s) return;
     AAudioStream_requestStop(s->s);
     AAudioStream_close(s->s);
+    delete s;
+    s = nullptr;
+}
+
+#elif defined(__APPLE__)  // macOS: CoreAudio AudioQueue backend
+
+struct AudioStream {
+    static constexpr uint32_t kNumBufs = 3;
+    AudioQueueRef queue = nullptr;
+    AudioQueueBufferRef bufs[kNumBufs]{};
+    bool recording = false;
+    std::atomic<bool> stopping{false};
+    std::atomic<bool> ever_running{false};
+};
+
+void ca_play_callback(void* userdata, AudioQueueRef q, AudioQueueBufferRef buf) {
+    auto* s = static_cast<AudioStream*>(userdata);
+    if (s->stopping.load(std::memory_order_acquire)) return;
+    s->ever_running.store(true, std::memory_order_release);
+    uint32_t n = buf->mAudioDataBytesCapacity / sizeof(Frame);
+    if (n > 0) {
+        mix(static_cast<Frame*>(buf->mAudioData), n);
+        buf->mAudioDataByteSize = n * sizeof(Frame);
+        if (AudioQueueEnqueueBuffer(q, buf, 0, nullptr) != noErr) {
+            notify_failed();
+            return;
+        }
+        ticked();
+    }
+}
+
+void ca_record_callback(void* userdata, AudioQueueRef q, AudioQueueBufferRef buf,
+                        const AudioTimeStamp* /*start*/, UInt32 /*num_packets*/,
+                        const AudioStreamPacketDescription* /*desc*/) {
+    auto* s = static_cast<AudioStream*>(userdata);
+    if (s->stopping.load(std::memory_order_acquire)) return;
+    s->ever_running.store(true, std::memory_order_release);
+    uint32_t n = buf->mAudioDataByteSize / sizeof(float);
+    if (n > 0) {
+        record(static_cast<const float*>(buf->mAudioData), n);
+        ticked();
+    }
+    if (AudioQueueEnqueueBuffer(q, buf, 0, nullptr) != noErr) {
+        notify_failed();
+    }
+}
+
+void ca_property_listener(void* userdata, AudioQueueRef q, AudioQueuePropertyID prop) {
+    auto* s = static_cast<AudioStream*>(userdata);
+    if (prop != kAudioQueueProperty_IsRunning || s->stopping.load(std::memory_order_acquire)) return;
+    UInt32 running = 0;
+    UInt32 size = sizeof(running);
+    if (AudioQueueGetProperty(q, kAudioQueueProperty_IsRunning, &running, &size) != noErr) return;
+    if (running != 0) {
+        s->ever_running.store(true, std::memory_order_release);
+    } else if (s->ever_running.load(std::memory_order_acquire)) {
+        notify_failed();
+    }
+}
+
+AudioStream* open_stream(bool recording) {
+    const char* backend = getenv("POCKETNT_SOUND_BACKEND");
+    if (backend && strcmp(backend, "null") == 0) return nullptr;
+
+    auto* s = new AudioStream{};
+    s->recording = recording;
+
+    AudioStreamBasicDescription fmt{};
+    fmt.mSampleRate = static_cast<Float64>(kRate);
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    fmt.mBitsPerChannel = 32;
+    fmt.mChannelsPerFrame = recording ? 1 : 2;
+    fmt.mBytesPerFrame = recording ? sizeof(float) : sizeof(Frame);
+    fmt.mFramesPerPacket = 1;
+    fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+
+    OSStatus st = recording
+                      ? AudioQueueNewInput(&fmt, ca_record_callback, s, nullptr, nullptr, 0, &s->queue)
+                      : AudioQueueNewOutput(&fmt, ca_play_callback, s, nullptr, nullptr, 0, &s->queue);
+    if (st != noErr || !s->queue) {
+        fprintf(stderr, "[sound] CoreAudio open %s failed: %d\n", recording ? "input" : "output",
+                static_cast<int>(st));
+        delete s;
+        return nullptr;
+    }
+
+    // Recover automatically if macOS stops the queue on default device/headphone route changes.
+    AudioQueueAddPropertyListener(s->queue, kAudioQueueProperty_IsRunning, ca_property_listener, s);
+
+    const UInt32 buf_bytes = kPeriod * fmt.mBytesPerFrame;
+    for (uint32_t i = 0; i < AudioStream::kNumBufs; ++i) {
+        st = AudioQueueAllocateBuffer(s->queue, buf_bytes, &s->bufs[i]);
+        if (st != noErr || !s->bufs[i]) {
+            AudioQueueRemovePropertyListener(s->queue, kAudioQueueProperty_IsRunning, ca_property_listener, s);
+            AudioQueueDispose(s->queue, true);
+            delete s;
+            return nullptr;
+        }
+        if (!recording) {
+            mix(static_cast<Frame*>(s->bufs[i]->mAudioData), kPeriod);
+            s->bufs[i]->mAudioDataByteSize = buf_bytes;
+        }
+        st = AudioQueueEnqueueBuffer(s->queue, s->bufs[i], 0, nullptr);
+        if (st != noErr) {
+            AudioQueueRemovePropertyListener(s->queue, kAudioQueueProperty_IsRunning, ca_property_listener, s);
+            AudioQueueDispose(s->queue, true);
+            delete s;
+            return nullptr;
+        }
+    }
+
+    st = AudioQueueStart(s->queue, nullptr);
+    if (st != noErr) {
+        fprintf(stderr, "[sound] CoreAudio start %s failed: %d\n", recording ? "input" : "output",
+                static_cast<int>(st));
+        AudioQueueRemovePropertyListener(s->queue, kAudioQueueProperty_IsRunning, ca_property_listener, s);
+        AudioQueueDispose(s->queue, true);
+        delete s;
+        return nullptr;
+    }
+
+    if (!recording) {
+        g_shared->latency = kPeriod * AudioStream::kNumBufs;
+        ticked();
+    }
+    return s;
+}
+
+void close_stream(AudioStream*& s) {
+    if (!s) return;
+    s->stopping.store(true, std::memory_order_release);
+    if (s->queue) {
+        AudioQueueRemovePropertyListener(s->queue, kAudioQueueProperty_IsRunning, ca_property_listener, s);
+        AudioQueueStop(s->queue, true);
+        AudioQueueDispose(s->queue, true);
+        s->queue = nullptr;
+    }
     delete s;
     s = nullptr;
 }
@@ -591,10 +765,10 @@ int main() {
             if (file) wav.header();
             uint64_t rem = clock_at > now_ns() ? clock_at - now_ns() : 0;
             timespec ts{0, static_cast<long>(rem < 20000000 ? rem : 1000000)};
-            futex(g_shared->wake, FUTEX_WAIT, seen, &ts);
+            futex_wait(g_shared->wake, seen, &ts);
             continue;
         }
         timespec ts{0, 250000000};
-        futex(g_shared->wake, FUTEX_WAIT, seen, &ts);
+        futex_wait(g_shared->wake, seen, &ts);
     }
 }

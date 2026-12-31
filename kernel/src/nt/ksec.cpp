@@ -8,7 +8,11 @@
 //    -1 for null. The answer to BCryptResolveProviders is the CRYPT_PROVIDER_REFS of bcrypt.h, its
 //    pointers again offsets that the caller turns into addresses. What a context like "SSL" may
 //    use, and in which order, is in the registry: BCryptEnumContextFunctions.
+#if defined(__linux__)
 #include <sys/random.h>
+#elif defined(__APPLE__)
+#include <cstdlib>
+#endif
 
 #include <string>
 #include <vector>
@@ -258,11 +262,15 @@ static NTSTATUS enum_names(u64 in, u32 in_len, u64 out, u32 out_len, u64& info, 
 NTSTATUS ksec_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
     info = 0;
     if (code == kIoctlRandom || code == kIoctlRandomRekey) {
+#if defined(__APPLE__)
+        if (out_len) arc4random_buf(gp<void>(out), out_len);
+#else
         for (u32 done = 0; done < out_len;) {
             ssize_t n = getrandom(gp<void>(out + done), out_len - done, 0);
             if (n <= 0) return st::UNSUCCESSFUL;
             done += static_cast<u32>(n);
         }
+#endif
         info = out_len;
         return st::SUCCESS;
     }

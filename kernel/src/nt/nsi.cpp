@@ -4,8 +4,10 @@
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#if defined(__linux__)
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#endif
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -17,6 +19,7 @@
 
 #include "../boot.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../vm.hpp"
 
 namespace pn {
@@ -26,7 +29,8 @@ namespace {
 // The gateway of the default route, where the host lets one ask (an app may not).
 void find_gateway(std::vector<Interface>& all) {
     // Which interface traffic to the outside uses: connecting a UDP socket sends nothing.
-    int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int s = socket_cloexec(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return;
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(53);
@@ -42,6 +46,7 @@ void find_gateway(std::vector<Interface>& all) {
             if (x.a.sin6_family == AF_INET && reinterpret_cast<sockaddr_in&>(x.a).sin_addr.s_addr == a.sin_addr.s_addr) out = &i;
     if (!out) return;
     out->gateway = true;
+#if defined(__linux__)
     int nl = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (nl < 0) return;
     struct {
@@ -73,6 +78,7 @@ void find_gateway(std::vector<Interface>& all) {
         }
     }
     ::close(nl);
+#endif
 }
 
 u8 prefix_of(const sockaddr* mask) {
@@ -92,7 +98,7 @@ std::vector<Interface> interfaces() {
     std::vector<Interface> all;
     ifaddrs* list = nullptr;
     if (getifaddrs(&list) != 0) return all;
-    int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int s = socket_cloexec(AF_INET, SOCK_DGRAM, 0);
     for (ifaddrs* i = list; i; i = i->ifa_next) {
         if (!i->ifa_addr || (i->ifa_addr->sa_family != AF_INET && i->ifa_addr->sa_family != AF_INET6)) continue;
         if (!(i->ifa_flags & IFF_UP) || std::strncmp(i->ifa_name, "dummy", 5) == 0) continue;
@@ -103,7 +109,7 @@ std::vector<Interface> interfaces() {
             n.index = if_nametoindex(i->ifa_name);
             n.up = i->ifa_flags & IFF_RUNNING;
             n.type = i->ifa_flags & IFF_LOOPBACK ? 24 : n.name.starts_with("wlan") ? 71 : n.name.starts_with("rmnet") ? 243
-                     : n.name.starts_with("tun") ? 53 : 6;
+                     : (n.name.starts_with("tun") || n.name.starts_with("utun")) ? 53 : 6;
             ifreq r{};
             std::strncpy(r.ifr_name, i->ifa_name, IFNAMSIZ - 1);
             if (ioctl(s, SIOCGIFMTU, &r) == 0) n.mtu = static_cast<u32>(r.ifr_mtu);

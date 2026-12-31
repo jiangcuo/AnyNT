@@ -14,7 +14,7 @@ void show_composition(bool on) {
     static thread_local bool hidden = false;
     if (on != hidden || !t_self || !t_self->win32) return;
     hidden = !on;
-    *gp<u64>(t_self->teb + ci::Teb + ci::pDeskInfo) = desktop_info(on);
+    *gp<u64>(t_self->teb + ci::Teb + ci::pDeskInfo) = session_user_va(desktop_info(on));
 }
 
 void thread_attach(Call& c) {
@@ -28,7 +28,7 @@ void thread_attach(Call& c) {
     // it with the owner of handle entries, which here is the thread id.
     *gp<u64>(th->teb + 0x78) = t->tid;
     u64 cinfo = th->teb + ci::Teb;
-    *gp<u64>(cinfo + ci::ulClientDelta) = 0;
+    *gp<u64>(cinfo + ci::ulClientDelta) = session_delta();
     const u32 version = program_version();
     *gp<u32>(cinfo + ci::dwExpWinVer) = version;
     if (version < 0x600) *gp<u32>(cinfo + ci::dwCompatFlags2) |= 1u << 29;
@@ -38,7 +38,7 @@ void thread_attach(Call& c) {
         UserGuard g;
         static bool found = false;
         if (g_wow && !std::exchange(found, true)) find_narrow_procedures();
-        *gp<u64>(cinfo + ci::pDeskInfo) = desktop_info();
+        *gp<u64>(cinfo + ci::pDeskInfo) = session_user_va(desktop_info());
         queue_of(t->tid);
         desktop();  // user32 reads GetDesktopWindow from the desktop information
     }

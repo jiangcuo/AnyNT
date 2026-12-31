@@ -18,13 +18,14 @@ inline bool g_decode_rgtc = false;  // and for BC4 and BC5 (Mali, Xclipse)
 inline bool g_no_d24 = false;       // the GPU has no 24 bits of depth with a stencil: they are 32 (Xclipse)
 
 struct Format {
-    VkFormat color = VK_FORMAT_UNDEFINED;  // as a colour or vertex format
+    VkFormat color = VK_FORMAT_UNDEFINED;  // as a colour or vertex format (plane 0 for biplanar YUV)
     VkFormat depth = VK_FORMAT_UNDEFINED;  // for an image that can be a depth buffer
-    uint8_t bytes = 0;                     // of a texel or block
+    uint8_t bytes = 0;                     // of a texel or block (plane 0 bytes/texel for biplanar)
     uint8_t type = 0;                      // to shaders: 0 float, 1 unsigned, 2 signed
     uint8_t block = 1;
     uint8_t view = 0;                      // 1: alpha reads as one; 2: the depth, 3: the stencil of a depth buffer
     uint8_t decode = 0;                    // 1 to 7: from BC1 to BC7, unpacked on their way
+    uint8_t planar = 0;                    // 1: NV12 (R8 + R8G8); 2: P010/P016 (R16 + R16G16)
 };
 
 inline Format format_of(uint32_t dxgi) {
@@ -70,6 +71,11 @@ inline Format format_of(uint32_t dxgi) {
     P(94, BC6H_UFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6) P(95, BC6H_UFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6) P(96, BC6H_SFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6)
     P(97, BC7_UNORM_BLOCK, R8G8B8A8_UNORM, 7) P(98, BC7_UNORM_BLOCK, R8G8B8A8_UNORM, 7) P(99, BC7_SRGB_BLOCK, R8G8B8A8_SRGB, 7)
 #undef P
+    // Biplanar 4:2:0 video formats: backed by two independent Vulkan images (Plane 0 Y + Plane 1 UV)
+    // so every Vulkan driver (incl. MoltenVK/Metal) supports per-plane R8/R8G8 & R16/R16G16 SRV/RTV views.
+    case 103: return {VK_FORMAT_R8_UNORM,  VK_FORMAT_UNDEFINED, 1, 0, 1, 0, 0, 1};  // DXGI_FORMAT_NV12
+    case 104: return {VK_FORMAT_R16_UNORM, VK_FORMAT_UNDEFINED, 2, 0, 1, 0, 0, 2};  // DXGI_FORMAT_P010
+    case 105: return {VK_FORMAT_R16_UNORM, VK_FORMAT_UNDEFINED, 2, 0, 1, 0, 0, 2};  // DXGI_FORMAT_P016
     F(115, A4R4G4B4_UNORM_PACK16, 2, 0)
     }
 #undef F

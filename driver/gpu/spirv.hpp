@@ -38,7 +38,7 @@ enum Op : u32 {
     OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
     OpDemoteToHelperInvocation = 5380,
 };
-enum Storage : u32 { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, StorageBuffer = 12 };
+enum Storage : u32 { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12 };
 enum Decoration : u32 {
     Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Patch = 15, Centroid = 16, Sample = 17, NonWritable = 24,
     NonReadable = 25, Stream = 29, Location = 30, Component = 31, Index = 32, Binding = 33, DescriptorSet = 34, Offset = 35, XfbBuffer = 36,

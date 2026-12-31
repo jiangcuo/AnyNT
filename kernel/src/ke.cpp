@@ -3,11 +3,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -25,6 +23,7 @@
 #include "nt/condrv.hpp"
 #include "nt/alpc.hpp"
 #include "nt/token.hpp"
+#include "os_compat.hpp"
 #include "registry.hpp"
 #include "syscall.hpp"
 #include "thread.hpp"
@@ -65,9 +64,7 @@ std::unordered_map<Cell*, std::weak_ptr<Object>>& proxies() {
     return *m;
 }
 
-long futex(std::atomic<u32>* w, int op, u32 val) {
-    return syscall(SYS_futex, reinterpret_cast<u32*>(w), op, val, nullptr, nullptr, 0);
-}
+    // futex helper replaced by pn::futex_wait / pn::futex_wake from os_compat.hpp
 
 Cell* new_cell(ObjType t) {
     State& s = state();
@@ -113,16 +110,28 @@ void drop(Cell* c, u64 bits) {
     shm_delete(c);
 }
 
+std::string socket_name_of(i32 host_pid) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "pnt-%llx-%d", (unsigned long long)session_id(), host_pid);
+    return buf;
+}
+
 socklen_t address_of(i32 host_pid, sockaddr_un& a) {
-    a = {};
-    a.sun_family = AF_UNIX;
-    int n = std::snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "pnt-%llx-%d", (unsigned long long)session_id(), host_pid);
-    return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + static_cast<size_t>(n));
+    return unix_socket_addr(a, socket_name_of(host_pid));
 }
 
 void block_signals() {
     sigset_t all;
     sigfillset(&all);
+#if defined(__APPLE__)
+    /* Never block synchronous fault signals on macOS: host threads may access 4K-on-16K
+     * split guest pages (handled by a64jit_signal_handler). */
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGTRAP);
+#endif
     pthread_sigmask(SIG_BLOCK, &all, nullptr);
 }
 
@@ -149,7 +158,7 @@ void post(Job* job, u32 message, u64 pid) {
         job->ring[n % Job::kRing] = {message, pid};
         job->posted.store(n + 1);
     }
-    futex(&job->posted, FUTEX_WAKE, 0x7FFFFFFF);
+    futex_wake(&job->posted, 0x7FFFFFFFu);
 }
 
 void join(Cell* process, Job* job) {
@@ -202,7 +211,7 @@ void wake_holders(u64 slots) {
         int i = __builtin_ctzll(slots);
         slots &= slots - 1;
         s.slots[i].seq.fetch_add(1);
-        futex(&s.slots[i].seq, FUTEX_WAKE, 0x7FFFFFFF);
+        futex_wake(&s.slots[i].seq, 0x7FFFFFFFu);
     }
 }
 
@@ -210,7 +219,7 @@ void changed(Cell* c) { wake_holders(c->holders); }
 
 static void ring(Slot& s) {
     s.mail.fetch_add(1);
-    if (s.readers.load()) futex(&s.mail, FUTEX_WAKE, 0x7FFFFFFF);
+    if (s.readers.load()) futex_wake(&s.mail, 0x7FFFFFFFu);
 }
 
 void mail(Cell* c) {
@@ -232,7 +241,7 @@ void wait_mail(u32 seen, const std::chrono::steady_clock::time_point* deadline) 
         timeout = &left;
     }
     s.readers.fetch_add(1);
-    syscall(SYS_futex, reinterpret_cast<u32*>(&s.mail), FUTEX_WAIT, seen, timeout, nullptr, 0);
+    futex_wait(&s.mail, seen, timeout);
     s.readers.fetch_sub(1);
 }
 
@@ -555,6 +564,43 @@ std::vector<Cell*> processes() {
     return out;
 }
 
+void record_io(bool is_write, u64 bytes) {
+    if (g_detached) return;
+    Cell* c = process().cell;
+    if (!c) return;
+    if (is_write) {
+        c->io_write_ops.fetch_add(1, std::memory_order_relaxed);
+        c->io_write_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    } else {
+        c->io_read_ops.fetch_add(1, std::memory_order_relaxed);
+        c->io_read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+}
+
+bool process_io(i32 host_pid, u64& read_ops, u64& write_ops, u64& read_bytes, u64& write_bytes) {
+    if (g_detached || host_pid <= 0) return false;
+    if (host_pid == static_cast<i32>(getpid())) {
+        Cell* c = process().cell;
+        if (!c) return false;
+        read_ops = c->io_read_ops.load(std::memory_order_relaxed);
+        write_ops = c->io_write_ops.load(std::memory_order_relaxed);
+        read_bytes = c->io_read_bytes.load(std::memory_order_relaxed);
+        write_bytes = c->io_write_bytes.load(std::memory_order_relaxed);
+        return true;
+    }
+    Guard g;
+    for (Slot& s : state().slots) {
+        if (s.host_pid == host_pid && s.process) {
+            read_ops = s.process->io_read_ops.load(std::memory_order_relaxed);
+            write_ops = s.process->io_write_ops.load(std::memory_order_relaxed);
+            read_bytes = s.process->io_read_bytes.load(std::memory_order_relaxed);
+            write_bytes = s.process->io_write_bytes.load(std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+
 std::shared_ptr<Process> open_process(u64 pid, bool ended) {
     for (const StandIn& s : stand_ins) {
         if (s.pid != pid) continue;
@@ -585,6 +631,11 @@ void adopt_process(u64 pid, const std::shared_ptr<Process>& p) {
 }
 
 u64 process_of_thread(u64 tid) {
+#if defined(__APPLE__)
+    const u32 htid = static_cast<u32>(tid / 8);
+    const pid_t pid = host_pid_of_tid(htid);
+    return pid > 0 ? static_cast<u64>(pid) * 8 : 0;
+#else
     char path[48], buf[1024];
     std::snprintf(path, sizeof path, "/proc/%llu/status", (unsigned long long)(tid / 8));
     int fd = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -595,6 +646,7 @@ u64 process_of_thread(u64 tid) {
     buf[n] = 0;
     const char* t = std::strstr(buf, "Tgid:");
     return t ? std::strtoull(t + 5, nullptr, 10) * 8 : 0;
+#endif
 }
 
 // ---- objects on the way -------------------------------------------------------------------
@@ -808,6 +860,9 @@ std::string pack(const Message& m) {
     u32 n = static_cast<u32>(m.objects.size());
     raw(&n, 4);
     for (auto& h : m.objects) s += encode_handle(h);
+    u32 plen = static_cast<u32>(m.payload.size());
+    raw(&plen, 4);
+    if (plen) raw(m.payload.data(), plen);
     u32 len = static_cast<u32>(s.size() - 4);
     std::memcpy(s.data(), &len, 4);
     return s;
@@ -827,12 +882,31 @@ bool unpack(const std::string& s, Message& m) {
         if (!decode_handle(s, at, h)) return false;
         m.objects.push_back(std::move(h));
     }
+    if (at + 4 <= s.size()) {
+        u32 plen = 0;
+        std::memcpy(&plen, s.data() + at, 4);
+        at += 4;
+        if (at + plen > s.size()) return false;
+        m.payload.assign(s.data() + at, plen);
+    }
     return true;
 }
 
 bool send_message(int sock, const Message& m) {
     std::string s = pack(m);
-    return send_fds(sock, s.data(), s.size(), m.fds);
+    if (s.empty()) return false;
+    // Send FDs on the first chunk (at most 4 KiB to avoid single-sendmsg buffer caps),
+    // then stream any remaining bytes cleanly.
+    const size_t first = std::min<size_t>(s.size(), 4096);
+    if (!send_fds(sock, s.data(), first, m.fds)) return false;
+    size_t sent = first;
+    while (sent < s.size()) {
+        ssize_t k = send_nosig(sock, s.data() + sent, s.size() - sent);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        sent += static_cast<size_t>(k);
+    }
+    return true;
 }
 
 bool receive_message(int sock, Message& m) {
@@ -936,6 +1010,89 @@ void answer(Message& q, Message& a) {
             pthread_sigmask(SIG_SETMASK, &mine, nullptr);
             break;
         }
+        case RpcOp::ReadMem: {  // (addr, len) -> payload, a[0] = bytes read
+            const u64 addr = q.a[0];
+            const u64 want = std::min<u64>(q.a[1], 8u << 20);
+            if (!want) {
+                a.a[0] = 0;
+                a.status = st::SUCCESS;
+                break;
+            }
+            u64 avail = 0;
+            if (as.readable(addr, want)) {
+                avail = want;
+            } else {
+                // Find longest readable prefix at page granularity (Windows PARTIAL_COPY semantics).
+                u64 cur = addr;
+                while (avail < want) {
+                    u64 step = std::min<u64>(want - avail, kPage - (cur & (kPage - 1)));
+                    if (!as.readable(cur, step)) break;
+                    cur += step;
+                    avail += step;
+                }
+            }
+            if (!avail) {
+                a.a[0] = 0;
+                a.status = st::PARTIAL_COPY;
+                break;
+            }
+            a.payload.resize(static_cast<size_t>(avail));
+#if defined(POCKETNT_DARWIN_A64JIT)
+            if (!vm_copy_from_guest(a.payload.data(), addr, static_cast<size_t>(avail))) {
+                a.payload.clear();
+                a.a[0] = 0;
+                a.status = st::PARTIAL_COPY;
+                break;
+            }
+#else
+            std::memcpy(a.payload.data(), gp<const void>(addr), static_cast<size_t>(avail));
+#endif
+            a.a[0] = avail;
+            a.status = (avail == want) ? st::SUCCESS : st::PARTIAL_COPY;
+            break;
+        }
+        case RpcOp::WriteMem: {  // (addr, len) + payload -> a[0] = bytes written
+            const u64 addr = q.a[0];
+            const u64 want = std::min<u64>(q.a[1], static_cast<u64>(q.payload.size()));
+            if (!want) {
+                a.a[0] = 0;
+                a.status = st::SUCCESS;
+                break;
+            }
+            u64 avail = 0;
+            if (as.writable(addr, want)) {
+                avail = want;
+            } else {
+                u64 cur = addr;
+                while (avail < want) {
+                    u64 step = std::min<u64>(want - avail, kPage - (cur & (kPage - 1)));
+                    if (!as.writable(cur, step)) break;
+                    cur += step;
+                    avail += step;
+                }
+            }
+            if (!avail) {
+                a.a[0] = 0;
+                a.status = st::PARTIAL_COPY;
+                break;
+            }
+            about_to_write(addr, avail);
+#if defined(POCKETNT_DARWIN_A64JIT)
+            if (!vm_copy_to_guest(addr, q.payload.data(), static_cast<size_t>(avail))) {
+                a.a[0] = 0;
+                a.status = st::PARTIAL_COPY;
+                break;
+            }
+#else
+            std::memcpy(gp<void>(addr), q.payload.data(), static_cast<size_t>(avail));
+#endif
+#if defined(POCKETNT_DARWIN_A64JIT) || defined(POCKETNT_X64_GUEST)
+            vm_notify_invalidate(addr, avail);
+#endif
+            a.a[0] = avail;
+            a.status = (avail == want) ? st::SUCCESS : st::PARTIAL_COPY;
+            break;
+        }
         default: a.status = st::NOT_IMPLEMENTED; break;
     }
 }
@@ -949,15 +1106,14 @@ void close_all(std::vector<int>& fds) {
 void listen_loop(int listener) {
     block_signals();
     for (;;) {
-        int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        int fd = accept_cloexec(listener);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
             return;
         }
-        ucred who{};
-        socklen_t n = sizeof who;
+        uid_t uid = 0;
         Message q, a;
-        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) == 0 && who.uid == getuid() && receive_message(fd, q)) {
+        if (peer_uid(fd, uid) && uid == getuid() && receive_message(fd, q)) {
             answer(q, a);
             send_message(fd, a);
         }
@@ -976,14 +1132,14 @@ void bridge_loop(std::atomic<u32>* seq) {
             alpc_announce();
             wake_shared();
         }
-        while (seq->load() == seen) futex(seq, FUTEX_WAIT, seen);
+        while (seq->load() == seen) futex_wait(seq, seen);
     }
 }
 
 }  // namespace
 
 bool call(i32 host_pid, Message& in, Message& out) {
-    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
     sockaddr_un a;
     socklen_t n = address_of(host_pid, a);
@@ -1009,7 +1165,8 @@ void start() {
         c->wow = p.wow;
         c->protection = p.protection;
     }
-    int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int s = socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
+    unix_socket_unlink(socket_name_of(getpid()));
     sockaddr_un a;
     socklen_t n = address_of(getpid(), a);
     if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&a), n) != 0 || ::listen(s, 16) != 0)

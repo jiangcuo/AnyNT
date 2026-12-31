@@ -3,9 +3,7 @@
 // does, into an overlay of its window that the session host puts on top of the window's surface.
 #include "dcomp.hpp"
 
-#include <linux/memfd.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,6 +21,7 @@
 #include "../boot.hpp"
 #include "../image.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "blend.hpp"
@@ -180,6 +179,7 @@ struct Channel : pn::Object {
     static constexpr char kKind[] = "composition channel";
     Channel() : pn::Object(pn::ObjType::Other) { kind = kKind; }
     std::mutex mu;
+    std::mutex draw_mu;  // serializes Channel::draw(); never acquired inside mu or UserGuard
     u64 batch = 0, size = 0;
     u32 commits = 0;
     std::unordered_map<u32, Resource::Ref> resources;
@@ -189,6 +189,7 @@ struct Channel : pn::Object {
         return it == resources.end() ? nullptr : it->second;
     }
     std::vector<u32> sheet;  // a window's picture while it is drawn
+    std::unordered_map<u64, std::vector<u32>> prev_sheets;  // last published picture per window (off UserGuard)
     u32 run(u64 at, u64 end);
     bool draw();  // true: something in it moves
 };
@@ -318,6 +319,7 @@ struct Canvas {
     i32 w, h;
     u64 now;
     bool moves = false;
+    bool drawn = false;  // false while px is still all-zero (s over 0 == s)
 };
 
 u32 scaled(u32 p, u32 k) {  // k of 256
@@ -337,13 +339,22 @@ void picture(Canvas& cv, const Frame& f, const Box& from, const Box& to, const M
     if (plain) {
         i32 dx = i32(std::lround(from.l - to.l - m.x)), dy = i32(std::lround(from.t - to.t - m.y));
         x0 = std::max(x0, -dx), x1 = std::min(x1, f.width - dx), y0 = std::max(y0, -dy), y1 = std::min(y1, f.height - dy);
-        for (i32 y = y0; y < y1; ++y) {
-            const u32* s = f.row(y + dy) + dx;
-            u32* d = cv.px + size_t(y) * cv.w;
-            if (k == 256) over_row(d + x0, s + x0, x1 - x0, solid);
-            else
-                for (i32 x = x0; x < x1; ++x) d[x] = over_one(scaled(s[x] | solid, k), d[x]);
+        if (x0 >= x1 || y0 >= y1) return;
+        const bool first_copy = !cv.drawn && k == 256 && solid == 0;
+        if (first_copy && x0 == 0 && x1 == cv.w && dx == 0 && f.width == cv.w && !f.live) {
+            std::memcpy(cv.px + size_t(y0) * cv.w, f.row(y0 + dy), size_t(y1 - y0) * size_t(cv.w) * 4);
+        } else {
+            const size_t span_bytes = size_t(x1 - x0) * 4;
+            for (i32 y = y0; y < y1; ++y) {
+                const u32* s = f.row(y + dy) + dx;
+                u32* d = cv.px + size_t(y) * cv.w;
+                if (first_copy) std::memcpy(d + x0, s + x0, span_bytes);
+                else if (k == 256) over_row(d + x0, s + x0, x1 - x0, solid);
+                else
+                    for (i32 x = x0; x < x1; ++x) d[x] = over_one(scaled(s[x] | solid, k), d[x]);
+            }
         }
+        cv.drawn = true;
         return;
     }
     for (i32 y = y0; y < y1; ++y)
@@ -357,6 +368,7 @@ void picture(Canvas& cv, const Frame& f, const Box& from, const Box& to, const M
             u32& d = cv.px[size_t(y) * cv.w + x];
             d = over_one(k == 256 ? s : scaled(s, k), d);
         }
+    cv.drawn = true;
 }
 
 Matrix transform_of(const Resource& t, Canvas& cv) {
@@ -453,58 +465,146 @@ void visual(Canvas& cv, const Resource& v, const Matrix& parent, Box clip, float
         if (k) visual(cv, *k, m, clip, opacity, depth + 1);
 }
 
+struct ReleaseUserGuard {
+    u32 depth = user_unlock_all();
+    ReleaseUserGuard() = default;
+    ~ReleaseUserGuard() { user_relock(depth); }
+    ReleaseUserGuard(const ReleaseUserGuard&) = delete;
+};
+
 bool Channel::draw() {
-    UserGuard user;  // first, as in every service that comes here
-    std::lock_guard lk(mu);
+    // Win32k syscalls (e.g. NtDCompositionCommitChannel) enter holding UserGuard. Release it
+    // before acquiring draw_mu/mu so compositing never blocks Win32 UI/input and lock order stays
+    // strictly acyclic: draw_mu -> {mu, UserGuard} (mu and UserGuard never nested).
+    ReleaseUserGuard release_user;
+    std::lock_guard draw_lk(draw_mu);
+
+    // 1. Collect candidate target windows without holding UserGuard.
+    std::vector<u64> hwnds;
+    {
+        std::lock_guard lk(mu);
+        hwnds.reserve(roots.size());
+        for (const auto& [hwnd, root] : roots)
+            if (root) hwnds.push_back(hwnd);
+    }
+    if (hwnds.empty()) {
+        if (!sheet.empty()) std::vector<u32>().swap(sheet);
+        prev_sheets.clear();
+        return false;
+    }
+
+    // 2. Snapshot each target window's client size briefly under UserGuard (microseconds).
+    struct TargetInfo {
+        u64 hwnd = 0;
+        i32 cx = 0, cy = 0;
+        bool need_full = false;
+    };
+    std::vector<TargetInfo> targets;
+    targets.reserve(hwnds.size());
     size_t max_need = 0;
-    for (auto& [hwnd, root] : roots) {
-        if (!root) continue;
-        Window* w = window(hwnd);
-        if (!w) continue;
-        i32 cx = w->client().width(), cy = w->client().height();
-        if (cx <= 0 || cy <= 0 || cx > 8192 || cy > 8192) continue;
-        max_need = std::max(max_need, size_t(cx) * size_t(cy));
+    {
+        UserGuard user;
+        for (u64 hwnd : hwnds) {
+            Window* w = window(hwnd);
+            if (!w) continue;
+            i32 cx = w->client().width(), cy = w->client().height();
+            if (cx <= 0 || cy <= 0 || cx > 8192 || cy > 8192) continue;
+            bool need_full = (w->over_w != cx || w->over_h != cy || !w->over);
+            targets.push_back({hwnd, cx, cy, need_full});
+            max_need = std::max(max_need, size_t(cx) * size_t(cy));
+        }
+    }
+
+    // Drop cached previous frames for closed or removed windows.
+    for (auto it = prev_sheets.begin(); it != prev_sheets.end();) {
+        bool alive = std::any_of(targets.begin(), targets.end(), [&](const TargetInfo& t) { return t.hwnd == it->first; });
+        it = alive ? std::next(it) : prev_sheets.erase(it);
     }
     if (max_need == 0) {
         if (!sheet.empty()) std::vector<u32>().swap(sheet);
+        prev_sheets.clear();
         return false;
     }
     if (sheet.capacity() > max_need * 4 && sheet.capacity() > (256u << 10))
         std::vector<u32>(max_need, 0).swap(sheet);
+
+    struct Span {
+        i32 y, a, b;
+    };
+    std::vector<Span> spans;
     bool moves = false;
-    for (auto& [hwnd, root] : roots) {
-        if (!root) continue;
-        Window* w = window(hwnd);
-        if (!w) continue;
-        i32 cx = w->client().width(), cy = w->client().height();
-        if (cx <= 0 || cy <= 0 || cx > 8192 || cy > 8192) continue;
-        bool all = w->over_w != cx || w->over_h != cy || !w->over;
-        if (all) {
-            if (w->over) shm_free(reinterpret_cast<u64>(w->over));
-            w->over = gp<u32>(shm_alloc(u64(cx) * u64(cy) * 4));
-            w->over_w = cx;
-            w->over_h = cy;
+    for (const TargetInfo& t : targets) {
+        const size_t pixels = size_t(t.cx) * size_t(t.cy);
+
+        // 3. Composite the visual tree into `sheet` off UserGuard so Win32 input/messages are never blocked.
+        bool drew = false;
+        {
+            std::lock_guard lk(mu);
+            auto it = roots.find(t.hwnd);
+            if (it != roots.end() && it->second) {
+                sheet.assign(pixels, 0);
+                Canvas cv{sheet.data(), t.cx, t.cy, now_ns()};
+                visual(cv, *it->second, {}, {0, 0, float(t.cx), float(t.cy)}, 1, 0);
+                moves |= cv.moves;
+                drew = true;
+            }
         }
-        w->top()->overlays = true;
-        // Drawn aside first: only what is different from before goes to the screen.
-        sheet.assign(size_t(cx) * size_t(cy), 0);
-        Canvas cv{sheet.data(), cx, cy, now_ns()};
-        visual(cv, *root, {}, {0, 0, float(cx), float(cy)}, 1, 0);
-        moves |= cv.moves;
-        Rect r{cx, cy, 0, 0};
-        for (i32 y = 0; y < cy; ++y) {
-            const u32* now = sheet.data() + size_t(y) * cx;
-            u32* was = w->over + size_t(y) * cx;
-            i32 a = 0, b = cx;
-            if (!all) {
-                if (std::memcmp(now, was, size_t(cx) * 4) == 0) continue;
+        if (!drew) continue;
+
+        // 4. Diff against our private previous frame completely lock-free (neither UserGuard nor mu held).
+        auto& prev = prev_sheets[t.hwnd];
+        const bool full_diff = t.need_full || prev.size() != pixels;
+        Rect r{t.cx, t.cy, 0, 0};
+        spans.clear();
+        if (full_diff) {
+            r = {0, 0, t.cx, t.cy};
+        } else {
+            const size_t row_bytes = size_t(t.cx) * 4;
+            for (i32 y = 0; y < t.cy; ++y) {
+                const u32* now = sheet.data() + size_t(y) * t.cx;
+                const u32* was = prev.data() + size_t(y) * t.cx;
+                if (std::memcmp(now, was, row_bytes) == 0) continue;
+                i32 a = 0, b = t.cx;
                 while (now[a] == was[a]) ++a;
                 while (now[b - 1] == was[b - 1]) --b;
+                spans.push_back({y, a, b});
+                r = {std::min(r.left, a), std::min(r.top, y), std::max(r.right, b), y + 1};
             }
-            std::memcpy(was + a, now + a, size_t(b - a) * 4);
-            r = {std::min(r.left, a), std::min(r.top, y), std::max(r.right, b), y + 1};
+            if (spans.empty()) continue;  // Frame unchanged: zero UserGuard lock acquisition!
         }
-        if (r.bottom > r.top) damage({w->client().left + r.left, w->client().top + r.top, w->client().left + r.right, w->client().top + r.bottom});
+
+        // 5. Re-acquire UserGuard briefly only to publish the changed pixels and report damage.
+        bool published = false;
+        {
+            UserGuard user;
+            Window* w = window(t.hwnd);
+            if (w && w->client().width() == t.cx && w->client().height() == t.cy) {
+                const bool alloc_over = (w->over_w != t.cx || w->over_h != t.cy || !w->over);
+                if (alloc_over) {
+                    if (w->over) shm_free(reinterpret_cast<u64>(w->over));
+                    w->over = gp<u32>(shm_alloc(u64(t.cx) * u64(t.cy) * 4));
+                    w->over_w = t.cx;
+                    w->over_h = t.cy;
+                }
+                if (w->over) {
+                    w->top()->overlays = true;
+                    if (alloc_over || full_diff) {
+                        std::memcpy(w->over, sheet.data(), pixels * 4);
+                        r = {0, 0, t.cx, t.cy};
+                    } else {
+                        for (const Span& s : spans) {
+                            const size_t off = size_t(s.y) * size_t(t.cx) + size_t(s.a);
+                            std::memcpy(w->over + off, sheet.data() + off, size_t(s.b - s.a) * 4);
+                        }
+                    }
+                    if (r.bottom > r.top)
+                        damage({w->client().left + r.left, w->client().top + r.top,
+                                w->client().left + r.right, w->client().top + r.bottom});
+                    published = true;
+                }
+            }
+        }
+        if (published) sheet.swap(prev);  // O(1) swap: retains published frame with zero extra copy
     }
     return moves;
 }
@@ -644,9 +744,13 @@ NTSYS(NtDCompositionDestroyChannel) {
     auto ch = object_as<Channel>(c.arg(0));
     if (!ch) return st::INVALID_HANDLE;
     {
+        ReleaseUserGuard release_user;
+        std::lock_guard draw_lk(ch->draw_mu);
         std::lock_guard lk(ch->mu);
         ch->roots.clear();
         ch->resources.clear();
+        ch->prev_sheets.clear();
+        std::vector<u32>().swap(ch->sheet);
     }
     handles().close(c.arg(0));
     return st::SUCCESS;
@@ -656,6 +760,7 @@ NTSYS(NtDCompositionDestroyChannel) {
 NTSYS(NtDCompositionProcessChannelBatchBuffer) {
     auto ch = object_as<Channel>(c.arg(0));
     if (!ch) return st::INVALID_HANDLE;
+    ReleaseUserGuard release_user;
     std::lock_guard lk(ch->mu);
     u32 n = ch->run(ch->batch, ch->batch + std::min<u64>(c.arg32(1), ch->size));
     if (c.arg(2)) *gp<u32>(c.arg(2)) = n;
@@ -674,11 +779,12 @@ NTSYS(NtDCompositionCreateAndBindSharedSection) {
     sec->size = size;
     sec->prot = PAGE_READWRITE;
     sec->attrs = 0x8000000;  // SEC_COMMIT
-    sec->fd = static_cast<int>(syscall(SYS_memfd_create, "dcomp", MFD_CLOEXEC));
+    sec->fd = memfd_create_compat("dcomp", true);
     if (sec->fd < 0 || ftruncate(sec->fd, static_cast<off_t>(size)) != 0) return st::NO_MEMORY;
     void* view = mmap(nullptr, size, PROT_READ, MAP_SHARED, sec->fd, 0);
     if (view == MAP_FAILED) return st::NO_MEMORY;
     std::shared_ptr<const u8> keep(static_cast<const u8*>(view), [size](const u8* p) { munmap(const_cast<u8*>(p), size); });
+    ReleaseUserGuard release_user;
     std::lock_guard lk(ch->mu);
     auto r = ch->get(c.arg32(1));
     if (!r) return st::INVALID_PARAMETER;
@@ -692,6 +798,7 @@ NTSYS(NtDCompositionCreateAndBindSharedSection) {
 NTSYS(NtDCompositionCommitChannel) {
     auto ch = object_as<Channel>(c.arg(0));
     if (!ch) return st::INVALID_HANDLE;
+    ReleaseUserGuard release_user;
     {
         std::lock_guard lk(ch->mu);
         ++ch->commits;
@@ -708,6 +815,8 @@ NTSYS(NtDCompositionCommitChannel) {
 NTSYS(NtDCompositionGetBatchId) {
     auto ch = object_as<Channel>(c.arg(0));
     if (!ch) return st::INVALID_HANDLE;
+    ReleaseUserGuard release_user;
+    std::lock_guard lk(ch->mu);
     if (c.arg(2)) *gp<u32>(c.arg(2)) = ch->commits;
     return st::SUCCESS;
 }

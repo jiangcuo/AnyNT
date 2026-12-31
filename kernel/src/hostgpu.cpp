@@ -14,6 +14,7 @@
 #include "../../driver/common/protocol.hpp"
 #include "hostinfo.hpp"
 #include "log.hpp"
+#include "os_compat.hpp"
 #include "spawn.hpp"
 #include "win32k/session.hpp"
 
@@ -31,7 +32,7 @@ struct Known {
 bool ask(::gpu::DeviceInfo& info) {
     if (!gpu_available()) return false;
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return false;
+    if (socketpair_msg(sv) != 0) return false;
     int null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (null < 0) {
         ::close(sv[0]);
@@ -48,13 +49,17 @@ bool ask(::gpu::DeviceInfo& info) {
     }
     pollfd p{sv[0], POLLIN, 0};
     const int ready = poll(&p, 1, 5000);
-    ssize_t got = -1;
+    size_t got = 0;
     if (ready > 0) {
-        do got = recv(sv[0], &info, sizeof info, 0);
-        while (got < 0 && errno == EINTR);
+        while (got < sizeof info) {
+            ssize_t k = recv(sv[0], reinterpret_cast<char*>(&info) + got, sizeof info - got, 0);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            got += static_cast<size_t>(k);
+        }
     }
     ::close(sv[0]);
-    if (got != static_cast<ssize_t>(sizeof info) || info.magic != ::gpu::DeviceInfo::kMagic ||
+    if (got != sizeof info || info.magic != ::gpu::DeviceInfo::kMagic ||
         info.version != ::gpu::DeviceInfo::kVersion || !info.valid) {
         if (ready <= 0) PN_INFO("[gpu] pntgpu --info did not answer");
         return false;

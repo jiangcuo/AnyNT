@@ -186,7 +186,7 @@ static void sync_cti(Call& c, Queue& q) {
     if (!c.th) return;
     u64 cinfo = c.th->teb + ci::Teb;
     if (!q.cti) q.cti = heap_alloc(cti::Size);
-    *gp<u64>(cinfo + 0x60) = q.cti;
+    *gp<u64>(cinfo + 0x60) = session_user_va(q.cti);
     *gp<u64>(q.cti + cti::hwndFocus) = q.focus;
     *gp<u64>(q.cti + cti::hwndActive) = q.active;
     *gp<u32>(q.cti + cti::fsWakeBits) = queue_bits(q) | (q.timers.empty() ? 0 : QS_TIMER);
@@ -281,15 +281,16 @@ static u64 call_window(Call& c, Window* w, u32 msg, u64 wp, u64 lp) {
 u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u64 lp) {
     u64 pfn = client_pfn(c, PFN_DispatchMessage, ansi);
     const Narrow narrow(msg, wp, lp);
+    const u64 upwnd = session_user_va(w->pwnd);
     struct {
         u64 pwnd;
         u32 msg, pad;
         u64 wParam, lParam, xParam, xpfnProc;
-    } in{w->pwnd, msg, 0, wp, lp, proc, pfn};
+    } in{upwnd, msg, 0, wp, lp, proc, pfn};
     u64 cinfo = c.th->teb + ci::Teb;
     u64 saved_h = *gp<u64>(cinfo + ci::CallbackWnd), saved_p = *gp<u64>(cinfo + ci::CallbackWnd + 8);
     *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
-    *gp<u64>(cinfo + ci::CallbackWnd + 8) = w->pwnd;
+    *gp<u64>(cinfo + ci::CallbackWnd + 8) = upwnd;
     std::vector<u8> out;
     NTSTATUS s = user_callback(c, CB_fnDWORD, &in, sizeof(in), &out);
     *gp<u64>(cinfo + ci::CallbackWnd) = saved_h;

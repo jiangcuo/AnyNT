@@ -5,8 +5,10 @@
 
 #include "roots.hpp"
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
 #include <asm/hwcap.h>
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 #include <fcntl.h>
 #if defined(__GLIBC__)
@@ -1100,7 +1102,7 @@ u64 processor_id(u32 cpu) {
     return id ? id : 0x410FD034;  // a Cortex-A53
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
 // Linux before 4.11 does not let a program read the processor's identification registers: it would end with an illegal
 // instruction. This is what they hold as far as it says otherwise; the rest are features such a processor hardly has.
 u64 id_register(std::string_view reg, u32 cpu) {
@@ -1145,7 +1147,7 @@ void build_hardware(RegNode& machine) {
     if (!sys.board_version.empty()) set_sz(bios, u"BaseBoardVersion", widen(sys.board_version));
 
     RegNode& cp = ensure(system, u"CentralProcessor", true);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
     const bool readable = processor_features() & HWCAP_CPUID;
 #endif
     for (u32 i = 0; i < g_config.cpus; ++i) {
@@ -1154,7 +1156,7 @@ void build_hardware(RegNode& machine) {
         set_sz(c, u"Identifier", widen(cpu.identifier));
         set_sz(c, u"VendorIdentifier", widen(cpu.vendor));
         set_dword(c, u"~MHz", i < cpu.max_mhz.size() && cpu.max_mhz[i] ? cpu.max_mhz[i] : 2000);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
         // The processor's identification registers, as "CP" and the register's encoding. Linux answers for them, from 4.11 on.
         // Before that, those of a program (S3_3) can be read, and for the others stands what Linux says that the processor has.
         // Volatile, or the compiler reads them ahead of the question whether they can be read.
@@ -1201,6 +1203,56 @@ void build_hardware(RegNode& machine) {
         PN_ID(u"CP 403E", "S3_0_C0_C7_6")
         PN_ID(u"CP 403F", "S3_0_C0_C7_7")
 #undef PN_ID
+#elif defined(__aarch64__) && defined(__APPLE__)
+        // Populate all ARM64 ID registers (CP 4000..403F, CP 5801, CP 5807) from macOS sysctl
+        // without trapping EL1 mrs instructions in user mode. Prism (xtajit64.dll) queries CP 4031
+        // and other ID registers during initialization.
+        auto sysctl_flag = [](const char* name) -> bool {
+            int val = 0;
+            size_t len = sizeof(val);
+            return sysctlbyname(name, &val, &len, nullptr, 0) == 0 && val != 0;
+        };
+        u64 dczid = 0x4ull;
+        __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+        const u64 pfr0 = 0x00000011ull
+            | (sysctl_flag("hw.optional.arm.FEAT_FP16") ? ((1ull << 16) | (1ull << 20)) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_DIT") ? (1ull << 48) : 0);
+        const u64 isar0 =
+              (sysctl_flag("hw.optional.arm.FEAT_PMULL") ? (2ull << 4) : (sysctl_flag("hw.optional.arm.FEAT_AES") ? (1ull << 4) : 0))
+            | (sysctl_flag("hw.optional.arm.FEAT_SHA1") ? (1ull << 8) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_SHA512") ? (2ull << 12) : (sysctl_flag("hw.optional.arm.FEAT_SHA256") ? (1ull << 12) : 0))
+            | (sysctl_flag("hw.optional.arm.FEAT_CRC32") ? (1ull << 16) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_LSE") ? (2ull << 20) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_RDM") ? (1ull << 28) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_SHA3") ? (1ull << 32) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_DotProd") ? (1ull << 44) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_FHM") ? (1ull << 48) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_FlagM2") ? (2ull << 52) : (sysctl_flag("hw.optional.arm.FEAT_FlagM") ? (1ull << 52) : 0));
+        const u64 isar1 =
+              (sysctl_flag("hw.optional.arm.FEAT_DPB2") ? 2ull : (sysctl_flag("hw.optional.arm.FEAT_DPB") ? 1ull : 0))
+            | (sysctl_flag("hw.optional.arm.FEAT_JSCVT") ? (1ull << 12) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_FCMA") ? (1ull << 16) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_LRCPC2") ? (2ull << 20) : (sysctl_flag("hw.optional.arm.FEAT_LRCPC") ? (1ull << 20) : 0))
+            | (sysctl_flag("hw.optional.arm.FEAT_FRINTTS") ? (1ull << 32) : 0)
+            | (sysctl_flag("hw.optional.arm.FEAT_SB") ? (1ull << 36) : 0);
+        const u64 mmfr2 = sysctl_flag("hw.optional.arm.FEAT_LSE2") ? (1ull << 32) : 0;
+        set_qword(c, u"CP 4000", 0x610F0330ull);      // MIDR_EL1
+        set_qword(c, u"CP 4005", 0x80000000ull | i);  // MPIDR_EL1
+        set_qword(c, u"CP 4006", 0ull);               // REVIDR_EL1
+        set_qword(c, u"CP 5801", 0x8444C004ull);      // CTR_EL0
+        set_qword(c, u"CP 5807", dczid);              // DCZID_EL0
+        set_qword(c, u"CP 4020", pfr0);               // ID_AA64PFR0_EL1
+        for (u32 r = 0x4021; r <= 0x403F; ++r) {
+            char name[16];
+            std::snprintf(name, sizeof name, "CP %04X", r);
+            u64 val = 0;
+            if (r == 0x4028) val = 6ull;              // ID_AA64DFR0_EL1
+            else if (r == 0x4030) val = isar0;        // ID_AA64ISAR0_EL1
+            else if (r == 0x4031) val = isar1;        // ID_AA64ISAR1_EL1
+            else if (r == 0x4038) val = 0xFF000000ull;// ID_AA64MMFR0_EL1
+            else if (r == 0x403A) val = mmfr2;        // ID_AA64MMFR2_EL1
+            set_qword(c, widen(name), val);
+        }
 #else
         set_dword(c, u"FeatureSet", 0xFFFFFFFFu);
 #endif
@@ -1300,6 +1352,38 @@ static void fix_groups(RegNode& n) {
         }
 }
 
+static bool is_service_node(const RegNode& n) {
+    return n.parent && n.parent->parent && upcase(n.parent->name) == u"SERVICES" &&
+           upcase(n.parent->parent->name).compare(0, 10, u"CONTROLSET") == 0;
+}
+
+static const std::unordered_set<std::u16string>& automatic_services() {
+    static const std::unordered_set<std::u16string> automatic = {u"RPCSS", u"RPCEPTMAPPER", u"DCOMLAUNCH", u"POWER",
+                                                                 u"DNSCACHE", u"NSI", u"LSM", u"KEYISO"};
+    return automatic;
+}
+
+static const std::unordered_set<std::u16string>& disabled_services() {
+    // services.exe starts the first ones by itself, whatever the registry says about when. They look
+    // after packaged apps, devices and network adapters. The search index needs the first one.
+    // Delivery Optimization, Windows Update Medic, and BITS cannot run here: they stall delayed-autostart
+    // services and BITS causes perflib's bitsperf.dll (loaded by PDH callers like CPU-Z) to hang waiting
+    // on COM activation in rpcss.
+    static const std::unordered_set<std::u16string> disabled = {u"SYSTEMEVENTSBROKER", u"DEVICEINSTALL", u"NETSETUPSVC",
+                                                                u"WSEARCH", u"DOSVC", u"WAASMEDICSVC", u"BITS"};
+    return disabled;
+}
+
+static u32 clamped_service_start(const RegNode& n, u32 value) {
+    if (!n.hive) return value;  // third-party service created at runtime
+    std::u16string name = upcase(n.name);
+    if (auto it = chosen_services().find(name); it != chosen_services().end() && !automatic_services().count(name))
+        return it->second;
+    if (disabled_services().count(name)) return 4;  // SERVICE_DISABLED
+    if (value <= 2 && !automatic_services().count(name)) return 3;  // SERVICE_DEMAND_START
+    return value;
+}
+
 static void fix_service(RegNode& n) {
     if (auto to = regrouped().find(upcase(n.name)); to != regrouped().end())
         for (auto& v : n.values) {
@@ -1318,8 +1402,6 @@ static void fix_service(RegNode& n) {
         set_dword(n, u"DelayedAutostart", 1);
         std::erase_if(n.values, [](auto& v) { return upcase(v.name) == u"GROUP"; });  // one in a group cannot be delayed
     }
-    static const std::unordered_set<std::u16string> automatic = {u"RPCSS", u"RPCEPTMAPPER", u"DCOMLAUNCH", u"POWER",
-                                                                 u"DNSCACHE", u"NSI", u"LSM", u"KEYISO"};
     RegValue *start = nullptr, *account = nullptr;
     u32 type = 0;
     for (auto& v : n.values) {
@@ -1351,23 +1433,12 @@ static void fix_service(RegNode& n) {
     mark_deleted_hive_kid(n, u"TRIGGERINFO");
     u32 value;
     std::memcpy(&value, start->data.data(), 4);
-    // services.exe starts the first ones by itself, whatever the registry says about when. They look
-    // after packaged apps, devices and network adapters. The search index needs the first one.
-    static const std::unordered_set<std::u16string> disabled = {u"SYSTEMEVENTSBROKER", u"DEVICEINSTALL", u"NETSETUPSVC",
-                                                                u"WSEARCH"};
     std::u16string name = upcase(n.name);
-    if (disabled.count(name) || (value <= 2 && !automatic.count(name))) {
-        value = disabled.count(name) ? 4 : 3;  // SERVICE_DISABLED, SERVICE_DEMAND_START
-        std::memcpy(start->data.data(), &value, 4);
-    }
+    value = clamped_service_start(n, value);
     // KeyIso runs in-process inside lsass.exe; without its stripped RPC TriggerInfo, CNG/OPC
     // signature verification clients (ncryptprov.dll) hit EPT_S_NOT_REGISTERED unless it auto-starts.
-    if (name == u"KEYISO" && value == 3) {
-        value = 2;  // SERVICE_AUTO_START
-        std::memcpy(start->data.data(), &value, 4);
-    }
-    if (auto it = chosen_services().find(name); it != chosen_services().end() && !automatic.count(name))
-        std::memcpy(start->data.data(), &it->second, 4);
+    if (name == u"KEYISO" && value == 3) value = 2;  // SERVICE_AUTO_START
+    std::memcpy(start->data.data(), &value, 4);
     if (account && (type & 0x30)) {
         const std::u16string system = u"LocalSystem";
         auto* p = reinterpret_cast<const u8*>(system.c_str());
@@ -1409,8 +1480,7 @@ static void load_hive_meta(RegNode& n) {
             n.values.push_back(std::move(v));
         }
     }
-    if (n.parent && n.parent->parent && upcase(n.parent->name) == u"SERVICES" &&
-        upcase(n.parent->parent->name).compare(0, 10, u"CONTROLSET") == 0)
+    if (is_service_node(n))
         fix_service(n);
     if (n.parent && upcase(n.name) == u"CONTROL" && upcase(n.parent->name).compare(0, 10, u"CONTROLSET") == 0) {
         set_dword(n, u"AutostartDelay", 1);  // seconds, for services with DelayedAutostart
@@ -1730,12 +1800,18 @@ NTSTATUS reg_set_value(RegNode& n, const std::u16string& name, u32 type, const u
     }
     v->type = type;
     v->data.assign(data, data + size);
+    if (is_service_node(n) && type == reg::REG_DWORD && upcase(name) == u"START" && v->data.size() == 4) {
+        u32 value;
+        std::memcpy(&value, v->data.data(), 4);
+        value = clamped_service_start(n, value);
+        std::memcpy(v->data.data(), &value, 4);
+    }
     n.last_write = system_time_100ns();
     if (!n.link.empty() && upcase(name) == u"SYMBOLICLINKVALUE" && type == reg::REG_LINK) {
         n.link.assign(reinterpret_cast<const char16_t*>(data), size / 2);
         while (!n.link.empty() && n.link.back() == 0) n.link.pop_back();
     }
-    journal(kSetValue, n, name, type, data, size);
+    journal(kSetValue, n, name, type, v->data.data(), v->data.size());
     return st::SUCCESS;
 }
 

@@ -10,6 +10,7 @@
 #include "../boot.hpp"
 #include "../fs.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "draw.hpp"
@@ -560,14 +561,25 @@ NTSYS(NtGdiRemoveFontResourceW) {
 NTSYS(NtGdiAddFontMemResourceEx) {
     const u64 from = c.arg(0), size = c.arg32(1);
     if (!size || !AddressSpace::get().readable(from, size)) return 0;
-    const int fd = static_cast<int>(syscall(SYS_memfd_create, "font", MFD_CLOEXEC));
+    const int fd = memfd_create_compat("font", true);
     if (fd < 0) return 0;
-    int n = pwrite(fd, gp<void>(from), size, 0) == static_cast<ssize_t>(size) ? add_fonts("/proc/self/fd/" + std::to_string(fd)) : 0;
+#if defined(__APPLE__)
+    const std::string fdpath = "/dev/fd/" + std::to_string(fd);
+#else
+    const std::string fdpath = "/proc/self/fd/" + std::to_string(fd);
+#endif
+    int n = pwrite(fd, gp<void>(from), size, 0) == static_cast<ssize_t>(size) ? add_fonts(fdpath) : 0;
     if (c.arg(4)) *gp<u32>(c.arg(4)) = static_cast<u32>(n);
     if (!n) return ::close(fd), 0;
     return static_cast<u64>(fd) + 0x10000;
 }
-NTSYS(NtGdiRemoveFontMemResourceEx) { return remove_fonts("/proc/self/fd/" + std::to_string(static_cast<i64>(c.arg(0)) - 0x10000)); }
+NTSYS(NtGdiRemoveFontMemResourceEx) {
+#if defined(__APPLE__)
+    return remove_fonts("/dev/fd/" + std::to_string(static_cast<i64>(c.arg(0)) - 0x10000));
+#else
+    return remove_fonts("/proc/self/fd/" + std::to_string(static_cast<i64>(c.arg(0)) - 0x10000));
+#endif
+}
 
 // What GetFontResourceInfoW asks: (names, characters, files, bytes there are, bytes there would be*, buffer, what).
 NTSYS(NtGdiGetFontResourceInfoInternalW) {

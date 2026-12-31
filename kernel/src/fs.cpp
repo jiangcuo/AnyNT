@@ -1,10 +1,13 @@
 #include "fs.hpp"
 #include "image.hpp"
+#include "os_compat.hpp"
 
 #include <dirent.h>
 #include <sys/stat.h>
+#if defined(__linux__)
 #include <sys/inotify.h>
 #include <sys/statfs.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -109,9 +112,39 @@ static std::string join_path(const std::string& dir, const std::string& name) {
 
 // inotify hears nothing of remote changes behind FUSE or NFS.
 static bool on_disk(const char* path) {
+#if defined(__linux__)
     struct statfs fs;
     return statfs(path, &fs) == 0 && fs.f_type != 0x65735546 /*FUSE*/ && fs.f_type != 0x6969 /*NFS*/;
+#else
+    (void)path;
+    return false;
+#endif
 }
+
+#if defined(__APPLE__)
+// Per-device cache of macOS volume case-sensitivity (APFS is case-insensitive by default).
+// Value encodes: (dev << 2) | state, where state 1 = case-insensitive, 2 = case-sensitive.
+constexpr size_t kCaseDevSlots = 16;
+static std::atomic<u64> g_case_dev_cache[kCaseDevSlots]{};
+
+static bool is_dev_case_insensitive(const char* path, dev_t dev) {
+    const u64 key = static_cast<u64>(dev) << 2;
+    for (size_t i = 0; i < kCaseDevSlots; ++i) {
+        const u64 v = g_case_dev_cache[i].load(std::memory_order_relaxed);
+        if (v == 0) break;
+        if ((v & ~3ull) == key) return (v & 3ull) == 1ull;
+    }
+    const long cs = ::pathconf(path && *path ? path : "/", _PC_CASE_SENSITIVE);
+    const u64 state = (cs == 0) ? 1ull : 2ull;
+    const u64 entry = key | state;
+    for (size_t i = 0; i < kCaseDevSlots; ++i) {
+        u64 expected = 0;
+        if (g_case_dev_cache[i].compare_exchange_strong(expected, entry, std::memory_order_relaxed)) break;
+        if ((expected & ~3ull) == key) return (expected & 3ull) == 1ull;
+    }
+    return state == 1ull;
+}
+#endif
 
 // The names in a directory, for as long as its modification time stands. Most lookups are for
 // files that are not there, and System32 has thousands that are.
@@ -144,11 +177,13 @@ struct Listing {
     bool valid_for(const struct stat& sb) const {
         if (dev != sb.st_dev || ino != sb.st_ino) return false;
         if (watch >= 0) return true;
-        return settled && changed.tv_sec == sb.st_mtim.tv_sec && changed.tv_nsec == sb.st_mtim.tv_nsec;
+        const timespec mt = stat_mtime(sb);
+        return settled && changed.tv_sec == mt.tv_sec && changed.tv_nsec == mt.tv_nsec;
     }
 };
 static std::shared_mutex g_listings_mu;
 static std::unordered_map<std::string, Listing> g_listings;
+static std::atomic<bool> g_has_listings{false};
 static std::unordered_map<int, std::string> g_watched;  // the directory of each watch
 static std::unordered_map<std::string, std::string> g_dir_alias;  // folded parent host path -> canonical host dir
 static std::atomic<size_t> g_watched_count{0};
@@ -160,7 +195,9 @@ constexpr size_t kMaxDirAliases = 2048;
 
 static void unwatch(Listing& l) {
     if (l.watch < 0) return;
+#if defined(__linux__)
     inotify_rm_watch(g_watcher, l.watch);
+#endif
     g_watched.erase(l.watch);
     g_watched_count.store(g_watched.size(), std::memory_order_relaxed);
     l.watch = -1;
@@ -190,6 +227,7 @@ static void evict_dir_locked(const std::string& dir) {
 // Brings the listings of watched directories up to date. The host's kernel queues what happened as it happens.
 // Caller must hold unique_lock on g_listings_mu.
 static void hear_changes_locked() {
+#if defined(__linux__)
     if (g_watched.empty()) return;
     alignas(inotify_event) char buf[16384];
     for (ssize_t n; (n = ::read(g_watcher, buf, sizeof buf)) > 0;) {
@@ -214,6 +252,7 @@ static void hear_changes_locked() {
             }
         }
     }
+#endif
 }
 
 static void maybe_hear_changes() {
@@ -253,6 +292,7 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
     // Cache miss or stale mtime: optionally attach inotify watch BEFORE reading so concurrent
     // mutations during readdir() are queued, then perform opendir/readdir completely unlocked.
     int new_watch = -1;
+#if defined(__linux__)
     if (want_watch && on_disk(path)) {
         std::unique_lock lk(g_listings_mu);
         if (g_watcher < 0) g_watcher = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
@@ -260,16 +300,23 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
             new_watch = inotify_add_watch(g_watcher, path, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR);
         }
     }
+#else
+    (void)want_watch;
+    (void)g_watcher;
+    (void)on_disk(path);
+#endif
     Listing fresh;
     fresh.dev = sb.st_dev;
     fresh.ino = sb.st_ino;
-    fresh.changed = sb.st_mtim;
-    fresh.settled = is_settled_mtime(sb.st_mtim);
+    fresh.changed = stat_mtime(sb);
+    fresh.settled = is_settled_mtime(fresh.changed);
     if (!fresh.read(path)) {
+#if defined(__linux__)
         if (new_watch >= 0) {
             std::unique_lock lk(g_listings_mu);
             inotify_rm_watch(g_watcher, new_watch);
         }
+#endif
         return false;
     }
     bool hit = false;
@@ -289,6 +336,7 @@ static bool find_entry(const std::string& dir, const struct stat& sb, const std:
         }
     }
     Listing& l = g_listings[dir];
+    g_has_listings.store(true, std::memory_order_release);
     if (l.watch >= 0 && (l.dev != sb.st_dev || l.ino != sb.st_ino)) unwatch(l);
     const bool keep_pinned = l.pinned;
     if (new_watch >= 0) {
@@ -321,16 +369,18 @@ void fs_prewarm_system_dirs() {
         if (!fresh.read(dir.c_str())) continue;
         fresh.dev = sb.st_dev;
         fresh.ino = sb.st_ino;
-        fresh.changed = sb.st_mtim;
-        fresh.settled = is_settled_mtime(sb.st_mtim);
+        fresh.changed = stat_mtime(sb);
+        fresh.settled = is_settled_mtime(fresh.changed);
         fresh.pinned = true;
         std::unique_lock lk(g_listings_mu);
         g_listings[dir] = std::move(fresh);
+        g_has_listings.store(true, std::memory_order_release);
         record_dir_alias_locked(dir, dir);
     }
 }
 
 void fs_notify_create(const std::string& host_path) {
+    if (!g_has_listings.load(std::memory_order_acquire)) return;
     const size_t slash = host_path.rfind('/');
     if (slash == std::string::npos || slash + 1 >= host_path.size()) return;
     const std::string dir = slash == 0 ? "" : host_path.substr(0, slash);
@@ -341,6 +391,7 @@ void fs_notify_create(const std::string& host_path) {
 }
 
 void fs_notify_remove(const std::string& host_path, bool is_dir) {
+    if (!g_has_listings.load(std::memory_order_acquire)) return;
     const size_t slash = host_path.rfind('/');
     if (slash == std::string::npos || slash + 1 >= host_path.size()) return;
     const std::string dir = slash == 0 ? "" : host_path.substr(0, slash);
@@ -355,6 +406,18 @@ void fs_notify_remove(const std::string& host_path, bool is_dir) {
 
 bool fs_find_in_dir(const std::string& dir, const std::string& name, std::string& out_real) {
     const std::string key_dir = dir == "/" ? "" : dir;
+    struct stat sb{};
+#if defined(__APPLE__)
+    if (lstat(join_path(key_dir, name).c_str(), &sb) == 0) {
+        out_real = name;
+        return true;
+    }
+    struct stat parent{};
+    const char* pdir = key_dir.empty() ? "/" : key_dir.c_str();
+    if (stat(pdir, &parent) != 0) return false;
+    if (is_dev_case_insensitive(pdir, parent.st_dev)) return false;
+    return find_entry(key_dir, parent, name, out_real);
+#else
     std::string hint;
     bool cached = false, twins = false;
     maybe_hear_changes();
@@ -366,7 +429,6 @@ bool fs_find_in_dir(const std::string& dir, const std::string& name, std::string
             if (auto nit = it->second.names.find(fold_ascii(name)); nit != it->second.names.end()) hint = nit->second;
         }
     }
-    struct stat sb{};
     if (!hint.empty()) {
         const std::string& cand = (twins && hint != name) ? name : hint;
         if (lstat(join_path(key_dir, cand).c_str(), &sb) == 0) {
@@ -383,6 +445,7 @@ bool fs_find_in_dir(const std::string& dir, const std::string& name, std::string
     struct stat parent{};
     if (stat(key_dir.empty() ? "/" : key_dir.c_str(), &parent) != 0) return false;
     return find_entry(key_dir, parent, name, out_real);
+#endif
 }
 
 int fs_dir_has_entry_cached(const std::string& dir, const struct stat& sb, const char* name) {
@@ -405,8 +468,176 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
     return false;
 }
 
+#if defined(__APPLE__)
+// Per-drive cache of volume case-insensitivity (0=unknown, 1=CI, 2=CS).
+static std::atomic<u8> g_vol_ci_cache[26]{};
+
+static bool is_volume_case_insensitive(const Volume& vol) {
+    if (vol.letter < u'A' || vol.letter > u'Z') return false;
+    const size_t idx = static_cast<size_t>(vol.letter - u'A');
+    const u8 cached = g_vol_ci_cache[idx].load(std::memory_order_relaxed);
+    if (cached != 0) return cached == 1;
+    struct stat sb{};
+    const char* vdir = vol.host.empty() ? "/" : vol.host.c_str();
+    const bool ci = (stat(vdir, &sb) == 0) && is_dev_case_insensitive(vdir, sb.st_dev);
+    g_vol_ci_cache[idx].store(ci ? 1 : 2, std::memory_order_relaxed);
+    return ci;
+}
+
+bool fs_fast_ascii_host_path(const std::u16string& nt_in, std::string& out_host, bool* out_ci_non_root) {
+    size_t pos = std::u16string::npos;
+    if (nt_in.size() >= 8 && nt_in[0] == u'\\' && nt_in[1] == u'?' && nt_in[2] == u'?' &&
+        nt_in[3] == u'\\' && nt_in[5] == u':' && (nt_in[6] == u'\\' || nt_in[6] == u'/')) {
+        pos = 4;
+    } else if (nt_in.size() >= 4 && nt_in[1] == u':' && (nt_in[2] == u'\\' || nt_in[2] == u'/')) {
+        pos = 0;
+    } else {
+        return false;
+    }
+    char16_t drv = nt_in[pos];
+    if (drv >= u'a' && drv <= u'z') drv -= 32;
+    if (drv < u'A' || drv > u'Z') return false;
+    const Volume* vol = nullptr;
+    for (auto& v : g_volumes) {
+        if (v.letter == drv) {
+            vol = &v;
+            break;
+        }
+    }
+    if (!vol) return false;
+    // Skip C:\...\*.dll so System32/SysWOW64 DLL redirects always run.
+    if (drv == u'C' && nt_in.size() >= 4 &&
+        nt_in[nt_in.size() - 4] == u'.' &&
+        (nt_in[nt_in.size() - 3] | 0x20) == u'd' &&
+        (nt_in[nt_in.size() - 2] | 0x20) == u'l' &&
+        (nt_in[nt_in.size() - 1] | 0x20) == u'l') {
+        return false;
+    }
+    const size_t rel_start = pos + 2;
+    out_host.clear();
+    out_host.reserve(vol->host.size() + (nt_in.size() - rel_start) + 1);
+    if (vol->host != "/") out_host.append(vol->host);
+    size_t k = rel_start;
+    bool has_component = false;
+    while (k < nt_in.size()) {
+        while (k < nt_in.size() && (nt_in[k] == u'\\' || nt_in[k] == u'/')) ++k;
+        if (k >= nt_in.size()) break;
+        const size_t seg_start = k;
+        while (k < nt_in.size() && nt_in[k] != u'\\' && nt_in[k] != u'/') {
+            if (nt_in[k] >= 0x80) return false;
+            ++k;
+        }
+        const size_t seg_len = k - seg_start;
+        if ((seg_len == 1 && nt_in[seg_start] == u'.') ||
+            (seg_len == 2 && nt_in[seg_start] == u'.' && nt_in[seg_start + 1] == u'.')) {
+            return false;
+        }
+        out_host.push_back('/');
+        for (size_t m = seg_start; m < k; ++m) out_host.push_back(static_cast<char>(nt_in[m]));
+        has_component = true;
+    }
+    if (!has_component) return false;
+    if (out_ci_non_root) *out_ci_non_root = (vol->letter != u'Z') && is_volume_case_insensitive(*vol);
+    return true;
+}
+#endif
+
 NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct stat* info) {
     out = {};
+#if defined(__APPLE__)
+    // Zero-vector ASCII fast-path on macOS APFS for normal "\??\X:\..." or "X:\..." paths
+    // (eliminates ~12 std::u16string/std::vector/narrow heap allocations per stat/open).
+    {
+        size_t pos = 0;
+        if (nt_in.size() >= 7 && nt_in[0] == u'\\' && nt_in[1] == u'?' && nt_in[2] == u'?' &&
+            nt_in[3] == u'\\' && nt_in[5] == u':' && (nt_in[6] == u'\\' || nt_in[6] == u'/')) {
+            pos = 4;
+        } else if (nt_in.size() >= 3 && nt_in[1] == u':' && (nt_in[2] == u'\\' || nt_in[2] == u'/')) {
+            pos = 0;
+        } else {
+            pos = std::u16string::npos;
+        }
+        if (pos != std::u16string::npos) {
+            char16_t drv = nt_in[pos];
+            if (drv >= u'a' && drv <= u'z') drv -= 32;
+            const Volume* vol = nullptr;
+            if (drv >= u'A' && drv <= u'Z') {
+                for (auto& v : g_volumes)
+                    if (v.letter == drv) { vol = &v; break; }
+            }
+            // Fall through for C:\...\*.dll so System32/SysWOW64 DLL redirects always run.
+            const bool maybe_c_dll = (drv == u'C' && nt_in.size() >= 4 &&
+                                      nt_in[nt_in.size() - 4] == u'.' &&
+                                      (nt_in[nt_in.size() - 3] | 0x20) == u'd' &&
+                                      (nt_in[nt_in.size() - 2] | 0x20) == u'l' &&
+                                      (nt_in[nt_in.size() - 1] | 0x20) == u'l');
+            if (vol && !maybe_c_dll) {
+                bool fast_ok = true;
+                size_t rel_start = pos + 2;
+                std::string host;
+                host.reserve(vol->host.size() + (nt_in.size() - rel_start) + 1);
+                if (vol->host != "/") host.append(vol->host);
+                size_t k = rel_start;
+                while (k < nt_in.size()) {
+                    while (k < nt_in.size() && (nt_in[k] == u'\\' || nt_in[k] == u'/')) ++k;
+                    if (k >= nt_in.size()) break;
+                    size_t seg_start = k;
+                    while (k < nt_in.size() && nt_in[k] != u'\\' && nt_in[k] != u'/') {
+                        if (nt_in[k] >= 0x80) { fast_ok = false; break; }
+                        ++k;
+                    }
+                    if (!fast_ok) break;
+                    size_t seg_len = k - seg_start;
+                    if ((seg_len == 1 && nt_in[seg_start] == u'.') ||
+                        (seg_len == 2 && nt_in[seg_start] == u'.' && nt_in[seg_start + 1] == u'.')) {
+                        fast_ok = false;
+                        break;
+                    }
+                    host.push_back('/');
+                    for (size_t m = seg_start; m < k; ++m) host.push_back(static_cast<char>(nt_in[m]));
+                }
+                if (fast_ok) {
+                    if (host.empty()) host = "/";
+                    struct stat local{};
+                    struct stat& sb = info ? *info : local;
+                    if (lstat(host.c_str(), &sb) == 0) {
+                        out.parent_exists = true;
+                        if (S_ISLNK(sb.st_mode)) {
+                            Link link;
+                            out.link = read_link(host, link);
+                            out.exists = stat(host.c_str(), &sb) == 0;
+                        } else {
+                            out.exists = true;
+                        }
+                        out.host = std::move(host);
+                        return st::SUCCESS;
+                    }
+                    // Miss fast-path on case-insensitive APFS: 1 parent stat instead of full fallback
+                    const size_t sl = host.rfind('/');
+                    if (sl != std::string::npos) {
+                        std::string pdir = (sl == 0) ? "/" : host.substr(0, sl);
+                        struct stat parent{};
+                        if (stat(pdir.c_str(), &parent) == 0 && S_ISDIR(parent.st_mode)) {
+                            if (is_dev_case_insensitive(pdir.c_str(), parent.st_dev)) {
+                                out.host = std::move(host);
+                                out.parent_exists = true;
+                                return st::SUCCESS;
+                            }
+                        } else {
+                            struct stat vol_sb{};
+                            const char* vdir = vol->host.empty() ? "/" : vol->host.c_str();
+                            if (stat(vdir, &vol_sb) == 0 && is_dev_case_insensitive(vdir, vol_sb.st_dev)) {
+                                out.host = std::move(host);
+                                out.parent_exists = false;
+                                return st::OBJECT_PATH_NOT_FOUND;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
     std::u16string p = nt_in;
     for (auto& c : p)
         if (c == u'/') c = u'\\';
@@ -517,43 +748,73 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     if (comps.empty()) {
         found = lstat(cur.c_str(), &sb) == 0;
     } else {
-        const size_t slash = cur.rfind('/');
-        const std::string raw_dir = cur.substr(0, slash);
-        const std::string leaf = cur.substr(slash + 1);
+#if defined(__APPLE__)
+        // Fast path on macOS case-insensitive APFS: 1 lstat for hits (zero raw_dir/leaf allocs!),
+        // 2 stats for ENOENT misses, avoiding g_listings locks and opendir()/readdir() scans.
+        if (lstat(cur.c_str(), &sb) == 0) {
+            found = true;
+        }
+#endif
+        const size_t slash = found ? std::string::npos : cur.rfind('/');
+        const std::string raw_dir = found ? std::string{} : cur.substr(0, slash);
+        const std::string leaf = found ? std::string{} : cur.substr(slash + 1);
+#if defined(__APPLE__)
+        if (!found) {
+            struct stat parent{};
+            const char* pdir = raw_dir.empty() ? "/" : raw_dir.c_str();
+            if (stat(pdir, &parent) == 0 && S_ISDIR(parent.st_mode)) {
+                if (is_dev_case_insensitive(pdir, parent.st_dev)) {
+                    out.host = std::move(cur);
+                    out.parent_exists = true;
+                    return st::SUCCESS;
+                }
+            } else {
+                struct stat vol_sb{};
+                const char* vdir = volume->host.empty() ? "/" : volume->host.c_str();
+                if (stat(vdir, &vol_sb) == 0 && is_dev_case_insensitive(vdir, vol_sb.st_dev)) {
+                    out.host = std::move(cur);
+                    out.parent_exists = false;
+                    return st::OBJECT_PATH_NOT_FOUND;
+                }
+            }
+        }
+#endif
         std::string canon_dir = raw_dir;
         std::string hint;
         bool dir_cached = false, dir_twins = false, used_alias = false;
-        maybe_hear_changes();
-        {
-            std::shared_lock lk(g_listings_mu);
-            auto lit = g_listings.find(raw_dir);
-            if (lit == g_listings.end()) {
-                if (auto ait = g_dir_alias.find(fold_ascii(raw_dir)); ait != g_dir_alias.end()) {
-                    canon_dir = ait->second;
-                    used_alias = true;
-                    lit = g_listings.find(canon_dir);
+        if (!found) {
+            maybe_hear_changes();
+            {
+                std::shared_lock lk(g_listings_mu);
+                auto lit = g_listings.find(raw_dir);
+                if (lit == g_listings.end()) {
+                    if (auto ait = g_dir_alias.find(fold_ascii(raw_dir)); ait != g_dir_alias.end()) {
+                        canon_dir = ait->second;
+                        used_alias = true;
+                        lit = g_listings.find(canon_dir);
+                    }
+                }
+                if (lit != g_listings.end()) {
+                    dir_cached = true;
+                    dir_twins = lit->second.twins;
+                    if (auto nit = lit->second.names.find(fold_ascii(leaf)); nit != lit->second.names.end())
+                        hint = nit->second;
                 }
             }
-            if (lit != g_listings.end()) {
-                dir_cached = true;
-                dir_twins = lit->second.twins;
-                if (auto nit = lit->second.names.find(fold_ascii(leaf)); nit != lit->second.names.end())
-                    hint = nit->second;
-            }
-        }
-        if (!hint.empty()) {
-            const std::string& cand = (dir_twins && hint != leaf) ? leaf : hint;
-            std::string probe = join_path(canon_dir, cand);
-            if (lstat(probe.c_str(), &sb) == 0) {
-                cur = std::move(probe);
-                found = true;
-            }
-        } else if (!dir_cached) {
-            // Directory not in cache yet: let the host resolve the whole path in one lstat.
-            std::string probe = used_alias ? join_path(canon_dir, leaf) : cur;
-            if (lstat(probe.c_str(), &sb) == 0) {
-                cur = std::move(probe);
-                found = true;
+            if (!hint.empty()) {
+                const std::string& cand = (dir_twins && hint != leaf) ? leaf : hint;
+                std::string probe = join_path(canon_dir, cand);
+                if (lstat(probe.c_str(), &sb) == 0) {
+                    cur = std::move(probe);
+                    found = true;
+                }
+            } else if (!dir_cached) {
+                // Directory not in cache yet: let the host resolve the whole path in one lstat.
+                std::string probe = used_alias ? join_path(canon_dir, leaf) : cur;
+                if (lstat(probe.c_str(), &sb) == 0) {
+                    cur = std::move(probe);
+                    found = true;
+                }
             }
         }
         if (!found) {

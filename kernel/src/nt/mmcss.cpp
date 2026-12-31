@@ -8,6 +8,7 @@
 
 #include "../file.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "mmcss.hpp"
 
@@ -20,11 +21,16 @@ u32 mmcss_open(File& f, bool thread, u64 ea, u32 ea_len) {
     u32 index = ea && ea_len >= 0x10 ? *gp<u32>(ea + 0xC) : 0;
     if (!index) index = next++;
     if (thread) {
-        const id_t tid = static_cast<id_t>(gettid());
+#if defined(__linux__)
+        const id_t tid = static_cast<id_t>(host_tid());
         const int before = getpriority(PRIO_PROCESS, tid);
         // Android's own level for audio; where it is not allowed the thread stays as it is.
         if (setpriority(PRIO_PROCESS, tid, -16) == 0)
             f.state = std::shared_ptr<void>(nullptr, [tid, before](void*) { setpriority(PRIO_PROCESS, tid, before); });
+#else
+        (void)f;
+        (void)host_tid();
+#endif
     }
     return index;
 }

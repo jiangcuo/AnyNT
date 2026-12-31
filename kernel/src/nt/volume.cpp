@@ -1,17 +1,23 @@
 #include "volume.hpp"
 
 #include <cstdio>
+#if defined(__linux__)
 #include <sys/random.h>
+#include <sys/inotify.h>
+#elif defined(__APPLE__)
+#include <cstdlib>
+#include <sys/event.h>
+#endif
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
-#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 
@@ -19,6 +25,7 @@
 #include "../fs.hpp"
 #include "../log.hpp"
 #include "../nls.hpp"
+#include "../os_compat.hpp"
 #include "afd.hpp"
 
 namespace pn {
@@ -30,6 +37,13 @@ constexpr off_t kMost = 16 << 20;      // then the journal begins anew, and who 
 constexpr NTSTATUS kJournalNotActive = 0xC00002B8, kJournalEntryDeleted = 0xC00002CF;
 
 std::string g_base, g_serial;  // ROOT.usn-, and the drive's letter
+// Negative cache: bit (letter - 'A') set when .usn-<letter> does not exist, avoiding
+// repeated ENOENT ::open() syscalls on every file create/close/rename when USN is inactive.
+std::atomic<u32> g_no_journal_mask{0};
+
+inline u32 drive_bit(char16_t letter) {
+    return (letter >= u'A' && letter <= u'Z') ? (1u << (letter - u'A')) : 0u;
+}
 
 std::string journal_path(const Volume& v) { return g_base + static_cast<char>(v.letter); }
 
@@ -71,6 +85,7 @@ struct Journal {
 
 // Makes the journal, unless there is one.
 void begin(const Volume& v) {
+    if (const u32 bit = drive_bit(v.letter)) g_no_journal_mask.fetch_and(~bit, std::memory_order_release);
     if (Journal(v, O_RDONLY)) return;
     const std::string path = journal_path(v), fresh = path + "." + std::to_string(getpid());
     const int fd = ::open(fresh.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -207,6 +222,7 @@ NTSTATUS read_changes(const Volume& v, const Reading& r, u64 out, u32 len, u64& 
 void journal_init(const std::string& root) {
     g_base = root + ".usn-";
     g_serial = root + ".serial";
+    g_no_journal_mask.store(0, std::memory_order_relaxed);
 }
 
 const Volume* whole_volume(const File& f) {
@@ -218,8 +234,13 @@ const Volume* whole_volume(const File& f) {
 void journal(const std::string& host, u32 reason) {
     const Volume* v = volume_of(host);
     if (!v || v->optical || g_base.empty()) return;
+    const u32 bit = drive_bit(v->letter);
+    if (bit && (g_no_journal_mask.load(std::memory_order_acquire) & bit)) return;
     Journal j(*v, O_RDWR);
-    if (!j) return;
+    if (!j) {
+        if (bit) g_no_journal_mask.fetch_or(bit, std::memory_order_release);
+        return;
+    }
     const size_t slash = host.rfind('/');
     if (slash == std::string::npos || host.size() <= v->host.size()) return;
     struct stat sb, up;
@@ -267,6 +288,7 @@ NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
             return Journal(v, O_RDONLY) ? finish(c, 0) : st::ACCESS_DENIED;
         case 0x900F8:  // FSCTL_DELETE_USN_JOURNAL
             ::unlink(journal_path(v).c_str());
+            if (const u32 bit = drive_bit(v.letter)) g_no_journal_mask.fetch_or(bit, std::memory_order_release);
             return finish(c, 0);
         case 0x900F4: {  // FSCTL_QUERY_USN_JOURNAL. Windows' own drive always has one.
             begin(v);
@@ -293,6 +315,7 @@ NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
             if (!nt_success(s)) return s;
             if (bytes > 8 || !r.wait_for) return finish(c, bytes);
             // Wait until something changes: the journal is a file of the host, which says so.
+#if defined(__linux__)
             if (!f->sock) {
                 const int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
                 if (fd < 0 || inotify_add_watch(fd, journal_path(v).c_str(), IN_MODIFY | IN_DELETE_SELF | IN_ATTRIB) < 0) {
@@ -307,6 +330,44 @@ NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
                 rs = read_changes(v, r, out, len, info);
                 return !nt_success(rs) || info > 8;
             });
+#elif defined(__APPLE__)
+            if (!f->sock) {
+                const int kq = ::kqueue();
+                if (kq < 0) return finish(c, bytes);
+                set_fd_cloexec(kq);
+                attach_watch(*f, kq);
+            }
+            const int kq_fd = watch_fd(*f);
+            if (kq_fd < 0) return finish(c, bytes);
+            const int jfd = ::open(journal_path(v).c_str(), O_EVTONLY | O_CLOEXEC);
+            if (jfd < 0) return finish(c, bytes);
+            struct kevent kev {};
+            EV_SET(&kev, static_cast<uintptr_t>(jfd), EVFILT_VNODE, EV_ADD | EV_CLEAR,
+                   NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME, 0, nullptr);
+            if (::kevent(kq_fd, &kev, 1, nullptr, 0, nullptr) < 0) {
+                ::close(jfd);
+                return finish(c, bytes);
+            }
+            auto jfd_guard = std::shared_ptr<int>(new int(jfd), [](int* p) {
+                if (p && *p >= 0) ::close(*p);
+                delete p;
+            });
+            return submit_io(c, f, POLLIN, [w = std::weak_ptr<File>(f), &v, r, out, len, jfd_guard](NTSTATUS& rs, u64& info, NTSTATUS end) {
+                if (end) return rs = end, true;
+                if (auto file = w.lock()) {
+                    const int wfd = watch_fd(*file);
+                    if (wfd >= 0) {
+                        struct kevent evs[16];
+                        timespec zero{};
+                        while (::kevent(wfd, nullptr, 0, evs, 16, &zero) > 0) {}
+                    }
+                }
+                rs = read_changes(v, r, out, len, info);
+                return !nt_success(rs) || info > 8;
+            });
+#else
+            return finish(c, bytes);
+#endif
         }
         case 0x90064: {  // FSCTL_GET_NTFS_VOLUME_DATA
             struct statvfs sv {};
@@ -336,7 +397,12 @@ std::string disk_serial() {
         ssize_t n = pread(fd, s, 16, 0);
         if (n != 16) {
             u64 r = 0;
+#if defined(__APPLE__)
+            arc4random_buf(&r, sizeof r);
+            std::snprintf(s, sizeof s, "%016llX", static_cast<unsigned long long>(r));
+#else
             if (getrandom(&r, sizeof r, 0) == sizeof r) std::snprintf(s, sizeof s, "%016llX", static_cast<unsigned long long>(r));
+#endif
             n = pwrite(fd, s, 16, 0);
         }
         ::close(fd);

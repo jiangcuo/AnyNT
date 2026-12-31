@@ -2,6 +2,7 @@
 #pragma once
 #include <unistd.h>
 
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -54,12 +55,13 @@ struct File : Object {
     // Overlapped requests (under wait_mutex()): the completion port their packets go to, and whether
     // the last one is finished, which is what a wait on the file itself waits for.
     std::shared_ptr<Object> port;
+    std::atomic<bool> has_port{false};
     u64 port_key = 0;
     u8 port_flags = 0;  // 1: FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, 2: FILE_SKIP_SET_EVENT_ON_HANDLE
-    bool io_done = true;
+    std::atomic<bool> io_done{true};
     std::shared_ptr<Object> wait_on;     // a console input handle: the event of its console host
     bool waitable() const override { return wait_on || directory || dev == Device::Afd || dev == Device::Pipe; }
-    bool signaled(Thread*) const override { return wait_on ? wait_on->signaled(nullptr) : io_done; }
+    bool signaled(Thread*) const override { return wait_on ? wait_on->signaled(nullptr) : io_done.load(std::memory_order_acquire); }
     bool shared() const override { return wait_on != nullptr; }
 
     std::mutex mu;
@@ -74,6 +76,17 @@ struct File : Object {
     // Directory enumeration state.
     bool listed = false;
     std::vector<std::string> entries;
+#if defined(__APPLE__)
+    struct BulkDirEntry {
+        std::string name;
+        u64 size = 0, ino = 0;
+        timespec mtime{}, ctime{}, atime{};
+        u32 mode = 0, flags = 0;
+        u8 objtype = 0;  // VREG=1, VDIR=2, VLNK=5
+    };
+    std::vector<BulkDirEntry> bulk_entries;
+    bool use_bulk = false;
+#endif
     size_t next_entry = 0;
     std::u16string mask;
 
@@ -96,7 +109,7 @@ std::shared_ptr<File> make_fd_file(int fd, bool owns, Device dev);
 
 // Share modes and sections of files, across processes (nt/lock.cpp). share_open() asks whether a file may
 // be opened like this next to those who have it open, and if so takes note of it on fd.
-NTSTATUS share_open(int fd, u32 access, u32 share);
+NTSTATUS share_open(int fd, u32 access, u32 share, bool fresh = false);
 void section_open(int fd, bool image);   // fd is a section's own open file
 void section_closed(int fd);
 void release_files();                    // the process ends: before anyone hears of it

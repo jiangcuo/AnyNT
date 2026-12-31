@@ -77,7 +77,7 @@ struct CreateStruct32 {
     u32 lpszName, lpszClass, dwExStyle;
 };
 struct AnsiCreate32 {
-    HeapBlock text[2], room{8 + sizeof(CreateStruct32)};
+    WowBlock text[2], room{8 + sizeof(CreateStruct32)};
     explicit AnsiCreate32(u64 lp) {
         auto* cs = gp<CreateStruct32>(room.p + 8);
         *cs = *gp<CreateStruct32>(*gp<u32>(lp));
@@ -95,7 +95,7 @@ struct AnsiCreate32 {
 };
 
 class Narrow {
-    HeapBlock room{64}, text[2];
+    WowBlock room{64}, text[2];
     enum { None, Create, Message } kind = None;
     u64 wide = 0;
 
@@ -170,7 +170,7 @@ u64 call_one(Call& c, const WindowHook& h, const HookCall& a) {
         u64 third, fourth, extra, pfn;
     } in{};
     if (type == WH_CALLWNDPROC || type == WH_CALLWNDPROCRET)
-        in = {a.pwnd, a.code, 0, a.wp, a.lp, h.proc, client_pfn(c, type == WH_CALLWNDPROC ? PFN_HookCwp : PFN_HookCwpRet, h.ansi)};
+        in = {session_user_va(a.pwnd), a.code, 0, a.wp, a.lp, h.proc, client_pfn(c, type == WH_CALLWNDPROC ? PFN_HookCwp : PFN_HookCwpRet, h.ansi)};
     else
         in = {(a.code & 0xFFFF) | u32(type) << 16, static_cast<u32>(a.wp), 0, a.lp, h.proc, 0, client_pfn(c, PFN_DispatchHook, h.ansi)};
     std::unique_ptr<AnsiCreate> ansi;

@@ -81,6 +81,8 @@ struct Cell {
     Port* port = nullptr;
     // jobs, and processes that are in one
     Job* job = nullptr;
+    // per-process I/O accounting (mirrors Linux /proc/<pid>/io on macOS)
+    std::atomic<u64> io_read_ops{0}, io_write_ops{0}, io_read_bytes{0}, io_write_bytes{0};
 };
 
 // The lock. Take wait_mutex() first if both are needed. Recursive.
@@ -169,6 +171,8 @@ inline constexpr StandIn stand_ins[] = {{4, 0, 0, u"System"},      {0x20, 4, 0, 
 void adopt_process(u64 pid, const std::shared_ptr<Process>& p);
 std::vector<Cell*> processes();  // Guard held
 u64 process_of_thread(u64 tid);
+void record_io(bool is_write, u64 bytes);
+bool process_io(i32 host_pid, u64& read_ops, u64& write_ops, u64& read_bytes, u64& write_bytes);
 
 // ---- objects on the way between processes ----
 
@@ -184,6 +188,7 @@ struct Message {
     u64 a[6] = {};
     std::vector<SpecHandle> objects;
     std::vector<int> fds;
+    std::string payload;
 };
 // One call to another process's kernel. False if it is gone.
 bool call(i32 host_pid, Message& in, Message& out);

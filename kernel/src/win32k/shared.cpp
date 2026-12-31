@@ -1,10 +1,12 @@
 // Data that win32k shares with user32: SHAREDINFO and what it points at.
 #include <cstring>
+#include <mutex>
 
 #include "../boot.hpp"
 #include "../log.hpp"
 #include "../nls.hpp"
 #include "../syscall.hpp"
+#include "../vm.hpp"
 #include "gdi.hpp"
 #include "window.hpp"
 
@@ -67,9 +69,143 @@ u64 server_info() { return shared().server_info; }
 u64 desktop_info(bool composited) { return composited ? shared().desk : shared().desk_plain; }
 u64 heap_base() { return g_session_base; }
 
+namespace {
+std::atomic<u64> g_wow_session_base{0};
+std::mutex g_wow_session_mu;
+
+void ensure_wow_session_alias() {
+    if (!g_wow || g_session_base < 0x100000000ull || g_wow_session_base.load(std::memory_order_acquire)) return;
+    std::lock_guard lk(g_wow_session_mu);
+    if (g_wow_session_base.load(std::memory_order_relaxed)) return;
+    static constexpr u64 kCandidates[] = {0xC0000000ull, 0xB0000000ull, 0xA0000000ull, 0x90000000ull};
+    for (u64 cand : kCandidates) {
+        u64 base = cand;
+        if (nt_success(AddressSpace::get().map_view(base, kSessionSize, MEM_MAPPED, PAGE_READWRITE, kSessionFd, 0, true, nullptr))) {
+            g_wow_session_base.store(base, std::memory_order_release);
+            PN_INFO("[win32k] WOW64 low-VA session alias at 0x%llx (delta=0x%llx)",
+                    (unsigned long long)base, (unsigned long long)(base - g_session_base));
+            return;
+        }
+    }
+    fatal("win32k: cannot map WOW64 low-VA session alias");
+}
+}  // namespace
+
+u64 session_delta() {
+    if (!g_wow || g_session_base < 0x100000000ull) return 0;
+    ensure_wow_session_alias();
+    return g_wow_session_base.load(std::memory_order_acquire) - g_session_base;
+}
+
+u64 session_user_va(u64 p) {
+    if (!p || !in_session(p)) return p;
+    return p + session_delta();
+}
+
+u64 session_kernel_va(u64 p) {
+    if (!p || !g_wow || g_session_base < 0x100000000ull) return p;
+    const u64 wb = g_wow_session_base.load(std::memory_order_acquire);
+    if (wb && p >= wb && p < wb + kSessionSize) return p - (wb - g_session_base);
+    return p;
+}
+
 // The desktop heap is the session's memory as a whole: user32 can read all of it in place.
 u64 heap_alloc(u64 size) { return shm_alloc(size); }
 void heap_free(u64 p) { shm_free(p); }
+
+namespace {
+struct WowSlab {
+    static constexpr u64 kClasses[4] = {64, 256, 1024, 4096};
+    static constexpr u32 kMagic = 0x574F5733u;
+    struct Hdr {
+        u32 magic;
+        u32 cls;
+        u64 size;
+    };
+    static_assert(sizeof(Hdr) == 16);
+    std::mutex mu;
+    std::vector<u64> free_list[4];
+
+    u64 alloc(u64 size) {
+        if (!size) size = 1;
+        const u64 need = align_up(size, 16);
+        u32 cls = 0xFFFFFFFFu;
+        for (u32 i = 0; i < 4; ++i) {
+            if (need + sizeof(Hdr) <= kClasses[i]) {
+                cls = i;
+                break;
+            }
+        }
+        if (cls == 0xFFFFFFFFu) {
+            u64 base = 0, total = align_up(need + sizeof(Hdr), kPage);
+            VmPlacement low;
+            low.zero_bits = 0x7FFFFFFF;
+            if (!nt_success(AddressSpace::get().allocate(base, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, low)))
+                fatal("win32k: wow_alloc out of low memory (%llu)", (unsigned long long)total);
+            auto* h = gp<Hdr>(base);
+            h->magic = kMagic;
+            h->cls = cls;
+            h->size = total;
+            return base + sizeof(Hdr);
+        }
+        std::lock_guard lk(mu);
+        if (free_list[cls].empty()) {
+            u64 base = 0, chunk = 64 * 1024;
+            VmPlacement low;
+            low.zero_bits = 0x7FFFFFFF;
+            if (!nt_success(AddressSpace::get().allocate(base, chunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, low)))
+                fatal("win32k: wow_alloc slab out of low memory");
+            const u64 stride = kClasses[cls];
+            for (u64 off = 0; off + stride <= chunk; off += stride) {
+                auto* h = gp<Hdr>(base + off);
+                h->magic = kMagic;
+                h->cls = cls;
+                h->size = stride;
+                free_list[cls].push_back(base + off + sizeof(Hdr));
+            }
+        }
+        const u64 p = free_list[cls].back();
+        free_list[cls].pop_back();
+        std::memset(gp<void>(p), 0, size);
+        return p;
+    }
+
+    void free(u64 p) {
+        if (!p || p < sizeof(Hdr)) return;
+        auto* h = gp<Hdr>(p - sizeof(Hdr));
+        if (h->magic != kMagic) return;
+        const u32 cls = h->cls;
+        if (cls == 0xFFFFFFFFu) {
+            u64 base = p - sizeof(Hdr), z = 0;
+            AddressSpace::get().free(base, z, MEM_RELEASE);
+            return;
+        }
+        if (cls < 4) {
+            std::lock_guard lk(mu);
+            free_list[cls].push_back(p);
+        }
+    }
+};
+
+WowSlab& wow_slab() {
+    static WowSlab s;
+    return s;
+}
+}  // namespace
+
+u64 wow_alloc(u64 size) {
+    if (g_wow && g_session_base >= 0x100000000ull) return wow_slab().alloc(size);
+    return heap_alloc(size);
+}
+
+void wow_free(u64 p) {
+    if (!p) return;
+    if (g_wow && g_session_base >= 0x100000000ull && !in_session(p)) {
+        wow_slab().free(p);
+        return;
+    }
+    heap_free(p);
+}
 
 u64 handle_alloc(u8 type, u64 obj, u32 owner_tid) {
     UserGuard g;
@@ -118,7 +254,9 @@ u64 handle_object(u64 h, u8 type) {
 NTSYS(NtUserMapDesktopObject) {
     UserGuard g;
     const u64 e = entry_of(shared(), c.arg(0));
-    return e && *gp<u8>(e + he::bType) != TYPE_FREE && !(*gp<u8>(e + he::bFlags) & 1) ? *gp<u64>(e + he::phead) : 0;
+    return e && *gp<u8>(e + he::bType) != TYPE_FREE && !(*gp<u8>(e + he::bFlags) & 1)
+               ? session_user_va(*gp<u64>(e + he::phead))
+               : 0;
 }
 
 void handle_free(u64 h) {
@@ -196,11 +334,12 @@ NTSTATUS user_connect(u64 info, u32 size) {
     *gp<u32>(info + 0) = 0x00050000;
     *gp<u32>(info + 4) = 0x00050000;
     u64 sh = info + 8;
-    *gp<u64>(sh + si::psi) = s.server_info;
-    *gp<u64>(sh + si::aheList) = s.handles;
+    const u64 delta = session_delta();
+    *gp<u64>(sh + si::psi) = s.server_info + delta;
+    *gp<u64>(sh + si::aheList) = s.handles + delta;
     *gp<u32>(sh + si::HeEntrySize) = he::Size;
-    *gp<u64>(sh + si::pDispInfo) = s.disp_info;
-    *gp<u64>(sh + si::ulSharedDelta) = 0;
+    *gp<u64>(sh + si::pDispInfo) = s.disp_info + delta;
+    *gp<u64>(sh + si::ulSharedDelta) = delta;
     fill_default_message_maps(sh);
     PN_INFO("[win32k] process connected to the user server");
     return st::SUCCESS;

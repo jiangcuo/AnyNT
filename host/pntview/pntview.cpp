@@ -38,6 +38,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -77,6 +78,7 @@ struct Config {
     int max_wait_ms = 10000;
     int min_dirty = 1;
     bool linear_scale = true;
+    bool hidpi = false;
     bool verbose = false;
 };
 
@@ -87,6 +89,38 @@ u64 now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
+
+#if defined(__APPLE__)
+std::string macos_unix_socket_path(const std::string& name) {
+    std::string safe;
+    safe.reserve(name.size());
+    for (char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+            safe.push_back(c);
+        } else {
+            safe.push_back('_');
+        }
+    }
+    char prefix[40];
+    std::snprintf(prefix, sizeof prefix, "/tmp/anynt-%u-", static_cast<unsigned>(::getuid()));
+    std::string path = std::string(prefix) + safe + ".sock";
+    if (path.size() >= sizeof(sockaddr_un::sun_path)) {
+        u64 h = 0xCBF29CE484222325ull;
+        for (unsigned char ch : name) h = (h ^ ch) * 0x100000001B3ull;
+        char hbuf[32];
+        std::snprintf(hbuf, sizeof hbuf, "%016llx", static_cast<unsigned long long>(h));
+        path = std::string(prefix) + hbuf + ".sock";
+    }
+    return path;
+}
+
+void set_fd_cloexec(int fd) {
+    if (fd < 0) return;
+    int fl = ::fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+#endif
 
 std::string to_lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -135,6 +169,15 @@ bool write_bmp(const std::string& path, const u8* pixels, i32 w, i32 h, i32 stri
     ::close(fd);
     if (!ok) return false;
     return ::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+std::string normalize_clip(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        if (ch != '\r') out.push_back(ch);
+    }
+    return out;
 }
 
 std::string escape_clip(const std::string& s) {
@@ -269,7 +312,16 @@ public:
         const u64 deadline = cfg_.connect_timeout_ms > 0 ? now_ms() + static_cast<u64>(cfg_.connect_timeout_ms) : ~0ull;
         int fd = -1;
         while (!g_sig_quit.load(std::memory_order_acquire)) {
+#if defined(__APPLE__)
+            fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd >= 0) {
+                set_fd_cloexec(fd);
+                int one = 1;
+                ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+            }
+#else
             fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
             if (fd < 0) {
                 fprintf(stderr, "[pntview] socket() failed: %s\n", strerror(errno));
                 return false;
@@ -282,11 +334,23 @@ public:
                 std::memcpy(addr.sun_path, cfg_.session.data(), n);
                 addr.sun_path[n] = '\0';
                 len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
+#if defined(__APPLE__)
+                addr.sun_len = static_cast<unsigned char>(len);
+#endif
             } else {
+#if defined(__APPLE__)
+                const std::string path = macos_unix_socket_path(cfg_.session);
+                size_t n = std::min(path.size(), sizeof(addr.sun_path) - 1);
+                std::memcpy(addr.sun_path, path.data(), n);
+                addr.sun_path[n] = '\0';
+                len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
+                addr.sun_len = static_cast<unsigned char>(len);
+#else
                 size_t n = std::min(cfg_.session.size(), sizeof(addr.sun_path) - 2);
                 addr.sun_path[0] = '\0';
                 std::memcpy(addr.sun_path + 1, cfg_.session.data(), n);
                 len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+#endif
             }
             if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), len) == 0) break;
             int err = errno;
@@ -338,7 +402,11 @@ public:
         std::string s = line + "\n";
         size_t at = 0;
         while (at < s.size()) {
+#if defined(__APPLE__)
+            ssize_t n = ::send(sock_fd_, s.data() + at, s.size() - at, 0);
+#else
             ssize_t n = ::send(sock_fd_, s.data() + at, s.size() - at, MSG_NOSIGNAL);
+#endif
             if (n < 0) {
                 if (errno == EINTR) continue;
                 return false;
@@ -437,6 +505,34 @@ public:
         return dirty_count_ >= base_dirty + delta;
     }
 
+    bool wait_clipboard(const std::string& needle, int timeout_ms, std::string& got) {
+        u64 end = now_ms() + static_cast<u64>(std::max(timeout_ms, 100));
+        std::unique_lock lk(mu_);
+        auto match = [&]() {
+            return !host_clip_.empty() && (needle.empty() || host_clip_.find(needle) != std::string::npos);
+        };
+        while (!match() && !ended_ && !disconnected_ && !g_sig_quit.load()) {
+            u64 now = now_ms();
+            if (now >= end) break;
+            cv_.wait_for(lk, std::chrono::milliseconds(std::min<u64>(50, end - now)));
+        }
+        got = host_clip_;
+        return match();
+    }
+
+    bool wait_caret(int timeout_ms, Rect& out) {
+        u64 end = now_ms() + static_cast<u64>(std::max(timeout_ms, 100));
+        std::unique_lock lk(mu_);
+        auto match = [&]() { return caret_.w > 0 && caret_.h > 0; };
+        while (!match() && !ended_ && !disconnected_ && !g_sig_quit.load()) {
+            u64 now = now_ms();
+            if (now >= end) break;
+            cv_.wait_for(lk, std::chrono::milliseconds(std::min<u64>(50, end - now)));
+        }
+        out = caret_;
+        return match();
+    }
+
     void print_windows() {
         std::lock_guard lk(mu_);
         fprintf(stderr, "[pntview] shell=%d front=%llu dirty=%llu windows=%zu:\n",
@@ -502,10 +598,20 @@ public:
         return true;
     }
 
+    bool take_caret_locked(Rect& r) {
+        if (!caret_dirty_) return false;
+        caret_dirty_ = false;
+        r = caret_;
+        return true;
+    }
+
+    void clear_wake_pending() { wake_pending_.store(false, std::memory_order_release); }
+
 private:
     void wake_ui() {
         cv_.notify_all();
-        if (sdl_wake_event_ != static_cast<u32>(-1)) {
+        if (sdl_wake_event_ != static_cast<u32>(-1) &&
+            !wake_pending_.exchange(true, std::memory_order_acq_rel)) {
             SDL_Event ev{};
             ev.type = sdl_wake_event_;
             SDL_PushEvent(&ev);
@@ -620,6 +726,16 @@ private:
             wake_ui();
             break;
         }
+        case 'i': {
+            int x = 0, y = 0, w = 0, h = 0;
+            if (std::sscanf(a, "%d %d %d %d", &x, &y, &w, &h) == 4) {
+                std::lock_guard lk(mu_);
+                caret_ = Rect{x, y, std::max(0, w), std::max(0, h)};
+                caret_dirty_ = true;
+            }
+            wake_ui();
+            break;
+        }
         case 'p': {
             std::string text = unescape_clip(line.substr(2));
             {
@@ -711,7 +827,11 @@ private:
             msg.msg_control = ctl;
             msg.msg_controllen = sizeof ctl;
 
+#if defined(__APPLE__)
+            ssize_t n = ::recvmsg(sock_fd_, &msg, 0);
+#else
             ssize_t n = ::recvmsg(sock_fd_, &msg, MSG_CMSG_CLOEXEC);
+#endif
             if (n < 0) {
                 if (errno == EINTR) continue;
                 break;
@@ -722,7 +842,12 @@ private:
                 if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
                     size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
                     const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
-                    for (size_t i = 0; i < count; ++i) pending_fds_.push_back(fds[i]);
+                    for (size_t i = 0; i < count; ++i) {
+#if defined(__APPLE__)
+                        set_fd_cloexec(fds[i]);
+#endif
+                        pending_fds_.push_back(fds[i]);
+                    }
                 }
             }
 
@@ -749,6 +874,7 @@ private:
     std::thread reader_;
     std::mutex send_mu_;
     u32 sdl_wake_event_ = static_cast<u32>(-1);
+    std::atomic<bool> wake_pending_{false};
 
     std::mutex mu_;
     std::condition_variable cv_;
@@ -775,6 +901,8 @@ private:
     u64 front_hwnd_ = 0;
     std::string dynamic_title_;
     bool title_dirty_ = false;
+    Rect caret_{};
+    bool caret_dirty_ = false;
 };
 
 int run_script_commands(const std::string& script_path, SessionClient& client, bool verbose) {
@@ -875,6 +1003,23 @@ int run_script_commands(const std::string& script_path, SessionClient& client, b
             client.send_line(rest);
         } else if (op == "windows") {
             client.print_windows();
+        } else if (op == "wait-clip") {
+            std::string needle;
+            int ms = 5000;
+            iss >> needle >> ms;
+            std::string got;
+            bool ok = client.wait_clipboard(needle, ms, got);
+            fprintf(stderr, "[script] wait-clip(%s, %d): %s (got='%s')\n",
+                    needle.c_str(), ms, ok ? "OK" : "TIMEOUT", got.c_str());
+            if (!ok) rc = 1;
+        } else if (op == "wait-caret") {
+            int ms = 5000;
+            iss >> ms;
+            Rect cr{};
+            bool ok = client.wait_caret(ms, cr);
+            fprintf(stderr, "[script] wait-caret(%d): %s (rect=%d,%d %dx%d)\n",
+                    ms, ok ? "OK" : "TIMEOUT", cr.x, cr.y, cr.w, cr.h);
+            if (!ok) rc = 1;
         } else if (op == "quit") {
             break;
         }
@@ -901,12 +1046,61 @@ void usage(const char* prog) {
             "  --max-wait-ms <ms>         Max total wait ms in dump mode (default: 10000)\n"
             "  --min-dirty <n>            Minimum dirty rect updates before dump (default: 1)\n"
             "  --scale <linear|nearest>   Texture scaling filter (default: linear)\n"
+            "  --hidpi                    Send Retina physical pixel size to Windows (auto when POCKETNT_DPI>=144)\n"
             "  -v, --verbose              Verbose logging\n",
             prog);
 }
 
+#if defined(__APPLE__)
+bool is_mac_cmd_chord_key(SDL_Scancode sc) {
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
+        // Leave macOS system shortcuts (Cmd+Q quit, Cmd+H hide, Cmd+M minimize) to Cocoa.
+        return sc != SDL_SCANCODE_Q && sc != SDL_SCANCODE_H && sc != SDL_SCANCODE_M;
+    }
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0) return true;
+    switch (sc) {
+    case SDL_SCANCODE_MINUS:
+    case SDL_SCANCODE_EQUALS:
+    case SDL_SCANCODE_LEFTBRACKET:
+    case SDL_SCANCODE_RIGHTBRACKET:
+    case SDL_SCANCODE_BACKSLASH:
+    case SDL_SCANCODE_SLASH:
+    case SDL_SCANCODE_RETURN:
+    case SDL_SCANCODE_BACKSPACE:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
+
+bool is_ime_composing_key(SDL_Scancode sc, SDL_Keycode sym) {
+    if (sym >= 0x20 && sym <= 0x7E) return true;
+    switch (sc) {
+    case SDL_SCANCODE_RETURN:
+    case SDL_SCANCODE_KP_ENTER:
+    case SDL_SCANCODE_BACKSPACE:
+    case SDL_SCANCODE_ESCAPE:
+    case SDL_SCANCODE_TAB:
+    case SDL_SCANCODE_SPACE:
+    case SDL_SCANCODE_LEFT:
+    case SDL_SCANCODE_RIGHT:
+    case SDL_SCANCODE_UP:
+    case SDL_SCANCODE_DOWN:
+    case SDL_SCANCODE_HOME:
+    case SDL_SCANCODE_END:
+    case SDL_SCANCODE_PAGEUP:
+    case SDL_SCANCODE_PAGEDOWN:
+        return true;
+    default:
+        return false;
+    }
+}
+
 int run_sdl(const Config& cfg, SessionClient& client) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, cfg.linear_scale ? "1" : "0");
+    // Render native macOS/system Chinese & CJK IME candidate UI anchored at SDL_SetTextInputRect.
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "[pntview] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -915,9 +1109,10 @@ int run_sdl(const Config& cfg, SessionClient& client) {
     u32 wake_ev = SDL_RegisterEvents(1);
     if (wake_ev != static_cast<u32>(-1)) client.set_wake_event(wake_ev);
 
+    u32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI;
     SDL_Window* win = SDL_CreateWindow(
         cfg.title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        cfg.width, cfg.height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN);
+        cfg.width, cfg.height, win_flags);
     if (!win) {
         fprintf(stderr, "[pntview] SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -962,21 +1157,88 @@ int run_sdl(const Config& cfg, SessionClient& client) {
     SDL_Texture* tex = nullptr;
     i32 tex_w = 0, tex_h = 0;
     i32 win_w = cfg.width, win_h = cfg.height;
+    auto sync_desktop_size = [&]() {
+        int lw = cfg.width, lh = cfg.height;
+        SDL_GetWindowSize(win, &lw, &lh);
+        win_w = std::clamp<i32>(lw, 200, 4096);
+        win_h = std::clamp<i32>(lh, 200, 4096);
+        i32 send_w = win_w, send_h = win_h;
+        if (cfg.hidpi) {
+            int pw = 0, ph = 0;
+            if (SDL_GetRendererOutputSize(ren, &pw, &ph) == 0 && pw > 0 && ph > 0) {
+                send_w = std::clamp<i32>(pw, 200, 4096);
+                send_h = std::clamp<i32>(ph, 200, 4096);
+            }
+        }
+        client.send_size(send_w, send_h);
+    };
+    if (cfg.hidpi) sync_desktop_size();
+
     u32 buttons = 0;
     std::string last_clip;
     bool last_key_ascii = false;
     u64 last_key_ms = 0;
+    bool ime_composing = false;
+    bool window_focused = true;
+    u64 last_clip_poll_ms = 0;
+    std::set<SDL_Scancode> suppressed_scancodes;
+    std::set<u32> held_vks;
+#if defined(__APPLE__)
+    const bool mac_cmd_to_ctrl = [] {
+        const char* v = std::getenv("POCKETNT_MAC_CMD_AS_WIN");
+        return !(v && v[0] == '1');
+    }();
+    bool mac_cmd_down = false;
+    bool mac_cmd_synth_ctrl = false;
+#endif
+
+    auto send_vk = [&](u32 vk, bool down) {
+        if (!vk) return;
+        if (down) held_vks.insert(vk);
+        else held_vks.erase(vk);
+        client.send_line("k " + std::to_string(vk) + " " + (down ? "1" : "0"));
+    };
+
+    auto release_all_held = [&]() {
+        for (u32 vk : held_vks) {
+            client.send_line("k " + std::to_string(vk) + " 0");
+        }
+        held_vks.clear();
+        suppressed_scancodes.clear();
+        ime_composing = false;
+#if defined(__APPLE__)
+        mac_cmd_down = false;
+        mac_cmd_synth_ctrl = false;
+#endif
+        buttons = 0;
+    };
 
     auto sync_clipboard_to_host = [&]() {
         if (!SDL_HasClipboardText()) return;
         char* raw = SDL_GetClipboardText();
         if (!raw) return;
-        std::string text(raw);
+        std::string text = normalize_clip(std::string(raw));
         SDL_free(raw);
         if (!text.empty() && text != last_clip) {
             last_clip = text;
             client.send_line("p " + escape_clip(text));
         }
+    };
+
+    auto ime_event_follows = [&]() -> bool {
+        SDL_PumpEvents();
+        SDL_Event peek[8];
+        int n = SDL_PeepEvents(peek, 8, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
+        for (int i = 0; i < n; ++i) {
+            if (peek[i].type == SDL_TEXTEDITING) return true;
+            if (peek[i].type == SDL_TEXTINPUT) {
+                for (const char* p = peek[i].text.text; *p; ++p) {
+                    if (static_cast<unsigned char>(*p) >= 0x80) return true;
+                }
+            }
+            if (peek[i].type == SDL_KEYDOWN) break;
+        }
+        return false;
     };
 
     auto to_desktop = [&](int wx, int wy, i32& dx, i32& dy) {
@@ -991,6 +1253,22 @@ int run_sdl(const Config& cfg, SessionClient& client) {
         }
         dx = std::clamp(dx, 0, std::max(0, fw - 1));
         dy = std::clamp(dy, 0, std::max(0, fh - 1));
+    };
+
+    auto apply_caret = [&](const Rect& r) {
+        if (r.w <= 0 || r.h <= 0) return;
+        i32 fw = tex_w > 0 ? tex_w : win_w;
+        i32 fh = tex_h > 0 ? tex_h : win_h;
+        SDL_Rect sr{};
+        if (fw > 0 && fh > 0 && (win_w != fw || win_h != fh)) {
+            sr.x = static_cast<int>(static_cast<int64_t>(r.x) * win_w / fw);
+            sr.y = static_cast<int>(static_cast<int64_t>(r.y) * win_h / fh);
+            sr.w = std::max(1, static_cast<int>(static_cast<int64_t>(r.w) * win_w / fw));
+            sr.h = std::max(1, static_cast<int>(static_cast<int64_t>(r.h) * win_h / fh));
+        } else {
+            sr = SDL_Rect{r.x, r.y, r.w, r.h};
+        }
+        SDL_SetTextInputRect(&sr);
     };
 
     const u64 start_ms = now_ms();
@@ -1009,14 +1287,18 @@ int run_sdl(const Config& cfg, SessionClient& client) {
                     break;
                 case SDL_WINDOWEVENT:
                     if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_RESIZED) {
-                        win_w = std::clamp<i32>(e.window.data1, 200, 4096);
-                        win_h = std::clamp<i32>(e.window.data2, 200, 4096);
-                        client.send_size(win_w, win_h);
+                        sync_desktop_size();
                         need_present = true;
                     } else if (e.window.event == SDL_WINDOWEVENT_EXPOSED) {
                         need_present = true;
                     } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                        window_focused = true;
                         client.send_line("f");
+                        sync_clipboard_to_host();
+                    } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                        window_focused = false;
+                        release_all_held();
+                    } else if (e.window.event == SDL_WINDOWEVENT_ENTER) {
                         sync_clipboard_to_host();
                     }
                     break;
@@ -1049,31 +1331,100 @@ int run_sdl(const Config& cfg, SessionClient& client) {
                     if (e.wheel.x != 0) client.send_line("h " + std::to_string(e.wheel.x * sign * 120));
                     break;
                 }
+                case SDL_TEXTEDITING: {
+                    ime_composing = (e.edit.text[0] != '\0');
+                    if (cfg.verbose) {
+                        fprintf(stderr, "[pntview] ime editing: '%s' start=%d len=%d\n",
+                                e.edit.text, e.edit.start, e.edit.length);
+                    }
+                    break;
+                }
                 case SDL_KEYDOWN:
                 case SDL_KEYUP: {
                     bool down = (e.type == SDL_KEYDOWN);
-                    u32 vk = sdl_scancode_to_vk(e.key.keysym.scancode);
+                    SDL_Scancode sc = e.key.keysym.scancode;
+                    SDL_Keycode sym = e.key.keysym.sym;
+                    SDL_Keymod mod = SDL_GetModState();
+                    bool mod_cmd = (mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) != 0;
+
+                    if (!down && suppressed_scancodes.erase(sc) > 0) {
+                        break;
+                    }
+
+                    // Suppress raw key events absorbed by an active IME composition (e.g. macOS Chinese Pinyin)
+                    // or when Cocoa queued SDL_TEXTEDITING / non-ASCII SDL_TEXTINPUT in the same keyDown batch.
+                    if (down && !mod_cmd && is_ime_composing_key(sc, sym)) {
+                        if (ime_composing || ime_event_follows()) {
+                            suppressed_scancodes.insert(sc);
+                            last_key_ascii = false;
+                            break;
+                        }
+                    }
+
+#if defined(__APPLE__)
+                    if (mac_cmd_to_ctrl) {
+                        if (sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI) {
+                            if (down) {
+                                mac_cmd_down = true;
+                            } else {
+                                if (mac_cmd_synth_ctrl) {
+                                    send_vk(0xA2 /*VK_LCONTROL*/, false);
+                                    mac_cmd_synth_ctrl = false;
+                                }
+                                mac_cmd_down = false;
+                            }
+                            break;
+                        }
+                        if (mac_cmd_down && is_mac_cmd_chord_key(sc)) {
+                            u32 vk = sdl_scancode_to_vk(sc);
+                            if (vk) {
+                                if (down) {
+                                    if (sc == SDL_SCANCODE_V) sync_clipboard_to_host();
+                                    if (!mac_cmd_synth_ctrl && !held_vks.count(0xA2) && !held_vks.count(0xA3)) {
+                                        send_vk(0xA2 /*VK_LCONTROL*/, true);
+                                        mac_cmd_synth_ctrl = true;
+                                    }
+                                    last_key_ascii = false;
+                                }
+                                send_vk(vk, down);
+                            }
+                            break;
+                        }
+                    }
+#endif
+
+                    u32 vk = sdl_scancode_to_vk(sc);
                     if (vk) {
                         if (down) {
-                            SDL_Keymod mod = SDL_GetModState();
-                            bool cmd = (mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) != 0;
-                            SDL_Keycode sym = e.key.keysym.sym;
-                            last_key_ascii = (!cmd && sym >= 0x20 && sym <= 0x7E);
+                            if (sc == SDL_SCANCODE_V && (mod & KMOD_CTRL)) sync_clipboard_to_host();
+                            last_key_ascii = (!mod_cmd && sym >= 0x20 && sym <= 0x7E);
                             last_key_ms = now_ms();
                         }
-                        client.send_line("k " + std::to_string(vk) + " " + (down ? "1" : "0"));
+                        send_vk(vk, down);
                     }
                     break;
                 }
                 case SDL_TEXTINPUT: {
+                    ime_composing = false;
                     std::string text(e.text.text);
                     if (!text.empty()) {
                         bool single_ascii = (text.size() == 1 && static_cast<u8>(text[0]) >= 0x20 && static_cast<u8>(text[0]) <= 0x7E);
                         if (!(single_ascii && last_key_ascii && (now_ms() - last_key_ms) < 50)) {
-                            std::string clean;
-                            for (char ch : text)
-                                if (ch != '\n' && ch != '\r') clean.push_back(ch);
-                            if (!clean.empty()) client.send_line("t " + clean);
+                            std::string chunk;
+                            for (char ch : text) {
+                                if (ch == '\r') continue;
+                                if (ch == '\n') {
+                                    if (!chunk.empty()) {
+                                        client.send_line("t " + chunk);
+                                        chunk.clear();
+                                    }
+                                    send_vk(0x0D /*VK_RETURN*/, true);
+                                    send_vk(0x0D /*VK_RETURN*/, false);
+                                } else {
+                                    chunk.push_back(ch);
+                                }
+                            }
+                            if (!chunk.empty()) client.send_line("t " + chunk);
                         }
                         last_key_ascii = false;
                     }
@@ -1088,16 +1439,27 @@ int run_sdl(const Config& cfg, SessionClient& client) {
             } while (SDL_PollEvent(&e));
         }
 
+        if (window_focused) {
+            u64 now = now_ms();
+            if (now - last_clip_poll_ms >= 1000) {
+                last_clip_poll_ms = now;
+                sync_clipboard_to_host();
+            }
+        }
+
         u32 cursor_shape = 0;
         bool has_cursor = false;
         std::string new_clip;
         bool has_clip = false;
         std::string new_title;
         bool has_title = false;
+        Rect new_caret{};
+        bool has_caret = false;
         bool ended = false, disc = false, s_quit = false;
         bool has_frame = false;
         u64 dirty_count = 0, last_dirty = 0;
 
+        client.clear_wake_pending();
         {
             std::lock_guard lk(client.mutex());
             has_frame = client.has_frame_locked();
@@ -1122,9 +1484,41 @@ int run_sdl(const Config& cfg, SessionClient& client) {
             std::vector<Rect> dirty;
             client.take_dirty_locked(dirty);
             if (tex && client.fb_pixels_locked() && !dirty.empty()) {
+                // Coalesce overlapping/nearby dirty rects queued between VSyncs into minimal Metal uploads.
+                std::vector<Rect> merged;
+                merged.reserve(dirty.size());
+                for (const Rect& r : dirty) {
+                    i32 rx0 = std::clamp(r.x, 0, tex_w);
+                    i32 ry0 = std::clamp(r.y, 0, tex_h);
+                    i32 rx1 = std::clamp(r.x + r.w, 0, tex_w);
+                    i32 ry1 = std::clamp(r.y + r.h, 0, tex_h);
+                    if (rx1 <= rx0 || ry1 <= ry0) continue;
+                    Rect cur{rx0, ry0, rx1 - rx0, ry1 - ry0};
+                    bool combined = true;
+                    while (combined) {
+                        combined = false;
+                        for (size_t i = 0; i < merged.size(); ++i) {
+                            const Rect& m = merged[i];
+                            const i32 ux0 = std::min(cur.x, m.x);
+                            const i32 uy0 = std::min(cur.y, m.y);
+                            const i32 ux1 = std::max(cur.x + cur.w, m.x + m.w);
+                            const i32 uy1 = std::max(cur.y + cur.h, m.y + m.h);
+                            const int64_t uarea = int64_t(ux1 - ux0) * int64_t(uy1 - uy0);
+                            const int64_t sum = int64_t(cur.w) * cur.h + int64_t(m.w) * m.h;
+                            if (uarea <= sum + 32768) {
+                                cur = Rect{ux0, uy0, ux1 - ux0, uy1 - uy0};
+                                merged[i] = merged.back();
+                                merged.pop_back();
+                                combined = true;
+                                break;
+                            }
+                        }
+                    }
+                    merged.push_back(cur);
+                }
                 const u8* px = client.fb_pixels_locked();
                 const i32 stride = client.fb_stride_locked();
-                for (const Rect& r : dirty) {
+                for (const Rect& r : merged) {
                     SDL_Rect sr{r.x, r.y, r.w, r.h};
                     const u8* src = px + static_cast<size_t>(r.y) * static_cast<size_t>(stride) + static_cast<size_t>(r.x) * 4u;
                     SDL_UpdateTexture(tex, &sr, src, stride);
@@ -1135,19 +1529,27 @@ int run_sdl(const Config& cfg, SessionClient& client) {
             has_cursor = client.take_cursor_locked(cursor_shape);
             has_clip = client.take_clipboard_locked(new_clip);
             has_title = client.take_title_locked(new_title);
+            has_caret = client.take_caret_locked(new_caret);
         }
 
         if (has_cursor) apply_cursor(cursor_shape);
-        if (has_clip && new_clip != last_clip) {
-            last_clip = new_clip;
-            SDL_SetClipboardText(new_clip.c_str());
+        if (has_caret) apply_caret(new_caret);
+        if (has_clip) {
+            std::string norm = normalize_clip(new_clip);
+            if (norm != last_clip) {
+                last_clip = std::move(norm);
+                SDL_SetClipboardText(new_clip.c_str());
+            }
         }
         if (has_title) SDL_SetWindowTitle(win, new_title.c_str());
 
         if (need_present) {
-            SDL_SetRenderDrawColor(ren, 32, 32, 32, 255);
-            SDL_RenderClear(ren);
-            if (tex) SDL_RenderCopy(ren, tex, nullptr, nullptr);
+            if (tex) {
+                SDL_RenderCopy(ren, tex, nullptr, nullptr);
+            } else {
+                SDL_SetRenderDrawColor(ren, 32, 32, 32, 255);
+                SDL_RenderClear(ren);
+            }
             SDL_RenderPresent(ren);
             need_present = false;
         }
@@ -1243,12 +1645,22 @@ int main(int argc, char** argv) {
             cfg.min_dirty = std::max(1, std::atoi(need(a.c_str()).c_str()));
         } else if (a == "--scale") {
             cfg.linear_scale = (need(a.c_str()) != "nearest");
+        } else if (a == "--hidpi") {
+            cfg.hidpi = true;
         } else if (a == "-v" || a == "--verbose") {
             cfg.verbose = true;
         } else {
             fprintf(stderr, "unknown option: %s\n", a.c_str());
             usage(argv[0]);
             return 2;
+        }
+    }
+
+    if (!cfg.hidpi) {
+        if (const char* v = std::getenv("POCKETNT_HIDPI"); v && v[0] == '1') {
+            cfg.hidpi = true;
+        } else if (const char* dpi = std::getenv("POCKETNT_DPI"); dpi && std::atoi(dpi) >= 144) {
+            cfg.hidpi = true;
         }
     }
 

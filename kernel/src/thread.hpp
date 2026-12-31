@@ -7,7 +7,11 @@
 namespace pn { extern bool g_ec; }
 #include <setjmp.h>
 #include <signal.h>
+#if defined(POCKETNT_DARWIN_A64JIT)
+#include "arch/darwin_a64jit/a64jit.h"
+#else
 #include <ucontext.h>
+#endif
 
 #include <atomic>
 #include <deque>
@@ -48,6 +52,8 @@ struct Process : Object {
 
 #if defined(__loongarch64)
 using TrapContext = void;  // Box64 x64emu_t*
+#elif defined(POCKETNT_DARWIN_A64JIT)
+using TrapContext = a64jit_regs_t;  // anynt-a64jit ARM64->ARM64 rewriter state
 #else
 using TrapContext = ucontext_t;  // Native ARM64 seccomp or Native x86_64 SUD
 #endif
@@ -82,6 +88,9 @@ struct Thread : Object {
 #if defined(__loongarch64)
     void* emu = nullptr;                         // Box64 x64emu_t* owned by this thread
     int host_tid = 0;
+#elif defined(POCKETNT_DARWIN_A64JIT)
+    a64jit_thread_t* jit_thread = nullptr;       // anynt-a64jit thread context
+    u32 host_tid = 0;
 #endif
     std::unique_ptr<Context> set_context;       // to go on with instead
     int rings = 0;                              // how often it was asked to come out of x64 code (trap.cpp)
@@ -133,6 +142,17 @@ struct Call {
     void set_return(u64 val);
     u64 frame_pointer() const;
     u64 return_address() const;
+#elif defined(POCKETNT_DARWIN_A64JIT)
+    u64& x(int i) { return uc->x[i]; }
+    u64 sp() const { return uc->sp; }
+    u64 arg(int i) {
+        return i < 8 ? x(i) : *gp<u64>(uc->sp + static_cast<u64>(i - 8) * 8 + (g_ec ? 16 : 0));
+    }
+    u64 arg_safe(int i) { return i < 8 ? x(i) : arg(i); }
+    u32 arg32(int i) { return static_cast<u32>(arg(i)); }
+    // A BOOLEAN: only its low byte is defined, the rest of the register or stack slot is garbage.
+    bool flag(int i) { return static_cast<u8>(arg(i)) != 0; }
+    void set_return(u64 val) { x(0) = val; }
 #else
     u64& x(int i) { return reinterpret_cast<u64*>(uc->uc_mcontext.regs)[i]; }
     u64 sp() const { return uc->uc_mcontext.sp; }
@@ -199,6 +219,20 @@ bool deliver_apc(TrapContext* uc, u32 status_for_x0);
 void vm_notify_protect(u64 addr, u64 size, int host_prot);
 void vm_notify_unmap(u64 addr, u64 size);
 void vm_notify_invalidate(u64 addr, u64 size);
+#elif defined(POCKETNT_DARWIN_A64JIT)
+// Synchronize 4 KiB AddressSpace changes into anynt-a64jit shadow VM & MAP_JIT code cache.
+void vm_notify_register(u64 addr, u64 size, u32 win_prot);
+void vm_notify_protect(u64 addr, u64 size, u32 win_prot);
+void vm_notify_unmap(u64 addr, u64 size);
+void vm_notify_invalidate(u64 addr, u64 size);
+void vm_notify_set_kusd(void* rw);
+void vm_notify_set_wow32_base(u64 base);
+struct ImageCacheOrigin {
+    u64 device, inode, file_size;
+    i64 changed_s, changed_ns, modified_s, modified_ns;
+    u32 image_size;
+};
+void vm_notify_image_cache(const std::string& cache_path, u64 base, u64 size, const ImageCacheOrigin& origin);
 #endif
 
 struct NtdllEntry {

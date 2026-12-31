@@ -11,7 +11,9 @@
 // section is built here, the port is an object whose messages are handled
 // synchronously by the sending thread.
 #include <sys/mman.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <cstring>
@@ -20,6 +22,7 @@
 #include "../boot.hpp"
 #include "../image.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../win32k/win32k.hpp"
 #include "../thread.hpp"
@@ -88,7 +91,7 @@ SharedSection& shared() {
         sec->size = kSharedSize;
         sec->prot = PAGE_READWRITE;
         sec->attrs = 0x8000000;  // SEC_COMMIT
-        sec->fd = static_cast<int>(syscall(SYS_memfd_create, "csr-shared", MFD_CLOEXEC));
+        sec->fd = memfd_create_compat("csr-shared", true);
         if (sec->fd < 0 || ftruncate(sec->fd, kSharedSize) != 0) fatal("cannot create the CSR shared section");
         void* host = mmap(nullptr, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED, sec->fd, 0);
         if (host == MAP_FAILED) fatal("cannot map the CSR shared section");
@@ -198,7 +201,8 @@ NTSYS(NtConnectPort) {
         u64 size = *gp<u64>(view + 0x18);
         if (!size) size = sec->size;
         u64 base = 0;
-        s = AddressSpace::get().map_view(base, size, MEM_MAPPED, PAGE_READWRITE, sec->fd, 0, true, sec, 0);
+        s = AddressSpace::get().map_view(base, size, MEM_MAPPED, PAGE_READWRITE, sec->fd, 0, true, sec,
+                                         g_wow ? 0x7FFFFFFF : 0);
         if (!nt_success(s)) return s;
         *gp<u64>(view + 0x18) = size;
         *gp<u64>(view + 0x20) = base;

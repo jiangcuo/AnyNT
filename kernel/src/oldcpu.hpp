@@ -1,5 +1,9 @@
 #pragma once
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 
 #include <utility>
 #include <vector>

@@ -49,12 +49,29 @@ enum Fn {
 };
 static_assert(kFunctions11_1 == 155 && kFunctions == 168);
 
-// D3D11_1DDI_VIDEODEVICEFUNCS, by position: those that have to say something. A driver without them gets no device for a
-// program that asks for D3D11_CREATE_DEVICE_VIDEO_SUPPORT, as video players do.
+// D3D11_1DDI_VIDEODEVICEFUNCS / D3DWDDM2_0DDI_VIDEODEVICEFUNCS, by position.
 enum VideoFn {
     VideoDecoderProfileCount = 0, CheckVideoDecoderFormat = 2, VideoDecoderConfigCount = 3, VideoDecoderBufferTypeCount = 5,
-    CheckVideoProcessorFormat = 17, VideoProcessorCaps = 18, ContentProtectionCaps = 58, kVideoFunctions = 81,
-    QueryVideoCapabilities = 84, CheckVideoProcessorFormatConversion = 85, GetCryptoSessionPrivateDataSize = 93, kVideoFunctions2 = 94  // WDDM 2.0
+    CalcPrivateVideoProcessorEnumSize = 14, CreateVideoProcessorEnum = 15, DestroyVideoProcessorEnum = 16,
+    CheckVideoProcessorFormat = 17, VideoProcessorCaps = 18, VideoProcessorRateConversionCaps = 19,
+    VideoProcessorCustomRate = 20, VideoProcessorFilterRange = 21,
+    CalcPrivateVideoProcessorSize = 22, CreateVideoProcessor = 23, DestroyVideoProcessor = 24,
+    VideoProcessorSetOutputTargetRect = 25, VideoProcessorSetOutputBackgroundColor = 26, VideoProcessorSetOutputColorSpace = 27,
+    VideoProcessorSetOutputAlphaFillMode = 28, VideoProcessorSetOutputConstriction = 29, VideoProcessorSetOutputStereoMode = 30,
+    VideoProcessorSetOutputExtension = 31, VideoProcessorGetOutputExtension = 32,
+    VideoProcessorSetStreamFrameFormat = 33, VideoProcessorSetStreamColorSpace = 34, VideoProcessorSetStreamOutputRate = 35,
+    VideoProcessorSetStreamSourceRect = 36, VideoProcessorSetStreamDestRect = 37, VideoProcessorSetStreamAlpha = 38,
+    VideoProcessorSetStreamPalette = 39, VideoProcessorSetStreamPixelAspectRatio = 40, VideoProcessorSetStreamLumaKey = 41,
+    VideoProcessorSetStreamStereoFormat = 42, VideoProcessorSetStreamAutoProcessingMode = 43, VideoProcessorSetStreamFilter = 44,
+    VideoProcessorSetStreamExtension = 45, VideoProcessorGetStreamExtension = 46, VideoProcessorBlt = 47,
+    CalcPrivateVideoProcessorInputViewSize = 51, CreateVideoProcessorInputView = 52, DestroyVideoProcessorInputView = 53,
+    CalcPrivateVideoProcessorOutputViewSize = 54, CreateVideoProcessorOutputView = 55, DestroyVideoProcessorOutputView = 56,
+    VideoProcessorSetStreamRotation = 57, ContentProtectionCaps = 58, kVideoFunctions = 81,
+    QueryVideoCapabilities = 84, CheckVideoProcessorFormatConversion = 85,
+    VideoProcessorSetOutputColorSpace1 = 88, VideoProcessorSetOutputShaderUsage = 89,
+    VideoProcessorSetStreamColorSpace1 = 90, VideoProcessorSetStreamMirror = 91,
+    VideoProcessorGetBehaviorHints = 92,
+    GetCryptoSessionPrivateDataSize = 93, kVideoFunctions2 = 94  // WDDM 2.0
 };
 
 struct AdapterFuncs {  // D3D10_2DDI_ADAPTERFUNCS

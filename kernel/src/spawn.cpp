@@ -2,9 +2,7 @@
 
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -20,6 +18,7 @@
 #include "log.hpp"
 #include "nls.hpp"
 #include "oldlinux.hpp"
+#include "os_compat.hpp"
 #include "registry.hpp"
 #include "vm.hpp"
 #include "win32k/session.hpp"
@@ -205,7 +204,7 @@ bool send_fds(int sock, const void* data, size_t len, const std::vector<int>& fd
         std::memcpy(CMSG_DATA(c), fds.data(), sizeof(int) * fds.size());
     }
     ssize_t n;
-    do n = sendmsg(sock, &m, MSG_NOSIGNAL);
+    do n = sendmsg_nosig(sock, &m);
     while (n < 0 && errno == EINTR);
     return n == static_cast<ssize_t>(len);
 }
@@ -219,7 +218,7 @@ ssize_t recv_fds(int sock, void* data, size_t len, std::vector<int>& fds) {
     m.msg_control = ctl;
     m.msg_controllen = sizeof(ctl);
     ssize_t n;
-    do n = recvmsg(sock, &m, MSG_CMSG_CLOEXEC);
+    do n = recvmsg_cloexec(sock, &m);
     while (n < 0 && errno == EINTR);
     for (cmsghdr* c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
@@ -264,7 +263,7 @@ int g_ctl = -1;                        // in a child: the control socket to the 
     const char* force_exec = std::getenv("POCKETNT_SPAWN_EXEC");
     const bool want_exec = (force_exec && force_exec[0] == '1') || (log_fd() != 2 && !has_log);
     if (!want_exec) {
-        prctl(PR_SET_NAME, "anynt");
+        set_process_name("anynt");
         run_kernel_main(static_cast<int>(argv.size()) - 1, argv.data());
     }
     execv(g_self.c_str(), argv.data());
@@ -334,15 +333,40 @@ struct Request {
 // One for the whole session: phones let an app have few processes. It ends when nobody is left who could ask.
 [[noreturn]] void zygote_main(int sock) {
     const int32_t sid = getsid(0);
-    prctl(PR_SET_NAME, "zygote");
+    set_process_name("zygote");
     for (int sig : {SIGINT, SIGQUIT, SIGHUP, SIGTSTP}) signal(sig, SIG_IGN);  // for the Windows processes
     signal(SIGCHLD, SIG_IGN);  // children are reaped automatically
     bool prewarmed = registry_is_prewarmed();
     for (;;) {
-        std::string buf(64 << 10, '\0');
+        std::string buf;
         std::vector<int> fds;
-        ssize_t n = recv_fds(sock, buf.data(), buf.size(), fds);
+        ssize_t n = 0;
+#if defined(__APPLE__)
+        // SOCK_STREAM framing: 4-byte length prefix followed by payload (FDs ride on the first recvmsg).
+        u32 msg_len = 0;
+        size_t got_hdr = 0;
+        while (got_hdr < sizeof(msg_len)) {
+            ssize_t k = recv_fds(sock, reinterpret_cast<char*>(&msg_len) + got_hdr, sizeof(msg_len) - got_hdr, fds);
+            if (k <= 0) _exit(0);
+            got_hdr += static_cast<size_t>(k);
+        }
+        if (msg_len == 0 || msg_len > (64u << 10)) {
+            for (int fd : fds) ::close(fd);
+            _exit(0);
+        }
+        buf.resize(msg_len);
+        size_t got_body = 0;
+        while (got_body < msg_len) {
+            ssize_t k = recv_fds(sock, buf.data() + got_body, msg_len - got_body, fds);
+            if (k <= 0) _exit(0);
+            got_body += static_cast<size_t>(k);
+        }
+        n = static_cast<ssize_t>(msg_len);
+#else
+        buf.assign(64 << 10, '\0');
+        n = recv_fds(sock, buf.data(), buf.size(), fds);
         if (n <= 0) _exit(0);
+#endif
         Request r;
         if (static_cast<size_t>(n) < sizeof r || fds.size() < 2u) {
             for (int fd : fds) ::close(fd);
@@ -385,7 +409,7 @@ struct Request {
             exec_child(own, args);
         }
         int32_t reply = pid;
-        send(fds[0], &reply, sizeof reply, MSG_NOSIGNAL);
+        send_nosig(fds[0], &reply, sizeof reply);
         for (int fd : fds) ::close(fd);
     }
 }
@@ -405,7 +429,7 @@ bool read_full(int fd, void* p, size_t n) {
 bool write_full(int fd, const void* p, size_t n) {
     auto* b = static_cast<const char*>(p);
     while (n) {
-        ssize_t k = ::send(fd, b, n, MSG_NOSIGNAL);
+        ssize_t k = send_nosig(fd, b, n);
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) return false;
         b += k;
@@ -417,9 +441,7 @@ bool write_full(int fd, const void* p, size_t n) {
 }  // namespace
 
 static void find_self() {
-    char buf[4096];
-    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) g_self.assign(buf, static_cast<size_t>(n));
+    g_self = self_exe_path();
 }
 
 void zygote_prewarm_host_state(u32 acp_override) {
@@ -442,7 +464,7 @@ void zygote_prewarm_host_state(u32 acp_override) {
 int zygote_prepare() {
     find_self();
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+    if (socketpair_msg(sv) != 0) return -1;
     int size = 256 << 10;
     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
     dup2(sv[0], win32k::kZygoteFd);
@@ -495,17 +517,32 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
     std::string data(reinterpret_cast<char*>(&r), sizeof r);
     for (auto& a : g_child_args) data.append(a.c_str(), a.size() + 1);
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+    if (socketpair_msg(sv) != 0) return -1;
     std::vector<int> all{sv[1], win32k::kZygoteFd};
     if (r.alive) all.push_back(win32k::kLivenessFd);
     all.insert(all.end(), fds.begin(), fds.end());
+#if defined(__APPLE__)
+    u32 msg_len = static_cast<u32>(data.size());
+    std::string framed;
+    framed.reserve(sizeof(msg_len) + data.size());
+    framed.append(reinterpret_cast<const char*>(&msg_len), sizeof(msg_len));
+    framed.append(data);
+    const bool sent = send_fds(win32k::kZygoteFd, framed.data(), framed.size(), all);
+#else
     const bool sent = send_fds(win32k::kZygoteFd, data.data(), data.size(), all);
+#endif
     ::close(sv[1]);
     int32_t pid = -1;
     ssize_t n = 0;
     if (sent) {
-        do n = recv(sv[0], &pid, sizeof(pid), 0);
-        while (n < 0 && errno == EINTR);
+        size_t got = 0;
+        while (got < sizeof(pid)) {
+            ssize_t k = recv(sv[0], reinterpret_cast<char*>(&pid) + got, sizeof(pid) - got, 0);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            got += static_cast<size_t>(k);
+        }
+        n = static_cast<ssize_t>(got);
     }
     ::close(sv[0]);
     return n == sizeof(pid) ? pid : -1;

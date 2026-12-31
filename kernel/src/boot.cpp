@@ -7,9 +7,11 @@
 #include "spawn.hpp"
 
 #include <filesystem>
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -32,6 +34,7 @@
 #include "log.hpp"
 #include "nt/accounts.hpp"
 #include "nt/disc.hpp"
+#include "os_compat.hpp"
 #include "timezone.hpp"
 #include "nt/token.hpp"
 #include "syscall.hpp"
@@ -65,7 +68,7 @@ static u64 now_100ns(clockid_t clk) {
 }
 
 u64 system_time_100ns() { return now_100ns(CLOCK_REALTIME) + kEpochDelta; }
-u64 interrupt_time_100ns() { return now_100ns(CLOCK_BOOTTIME); }
+u64 interrupt_time_100ns() { return clock_boottime_100ns(); }
 
 static void put_ksystem_time(u8* at, u64 v) {
     // Readers retry until High1Time == High2Time.
@@ -94,7 +97,23 @@ static void update_timezone() {
 
 // One page for the whole session, so that only one thread has to keep the time in it.
 static void map_kusd() {
-    void* p = mmap(nullptr, kPage, PROT_READ | PROT_WRITE, MAP_SHARED, win32k::kTimeFd, 0);
+#if defined(__APPLE__)
+    constexpr size_t kKusdMapBytes = 16384;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // Fixed canonical host VA (between kSharedHigh 0x7F_0000_0000 and kWow32Base 0x80_0000_0000)
+    // so persisted per-image .jitcache KUSD fast-path loads need zero host-ASLR relocation.
+    constexpr uintptr_t kFixedKusdHostVa = 0x7F7FFE0000ULL;
+    void* p = mmap(reinterpret_cast<void*>(kFixedKusdHostVa), kKusdMapBytes,
+                   PROT_READ | PROT_WRITE, MAP_SHARED, win32k::kTimeFd, 0);
+    if (p == MAP_FAILED)
+        p = mmap(nullptr, kKusdMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED, win32k::kTimeFd, 0);
+#else
+    void* p = mmap(nullptr, kKusdMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED, win32k::kTimeFd, 0);
+#endif
+#else
+    constexpr size_t kKusdMapBytes = kPage;
+    void* p = mmap(nullptr, kKusdMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED, win32k::kTimeFd, 0);
+#endif
     if (p == MAP_FAILED) fatal("cannot map the time: %s", strerror(errno));
     g_kusd_rw = static_cast<u8*>(p);
 }
@@ -113,8 +132,13 @@ static std::unordered_map<std::string, std::vector<u8>> g_prewarmed_nls;
 
 // Every process writes the same here, but for the cookie.
 static void setup_kusd(bool is_child) {
-    const int fd = win32k::kTimeFd;
     map_kusd();
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // On macOS ARM64, [0, 4 GiB) is mandatory __PAGEZERO; 0x7FFE0000 reads are emulated in SIGBUS.
+    vm_notify_set_kusd(g_kusd_rw);
+    AddressSpace::get().register_virtual_readonly(kUserSharedData, kPage);
+#else
+    const int fd = win32k::kTimeFd;
     u64 at = kUserSharedData;
     auto map = [&] { return nt_success(AddressSpace::get().map_view(at, kPage, MEM_PRIVATE, PAGE_READONLY, fd, 0, true, nullptr)); };
     if (!map()) {
@@ -135,6 +159,7 @@ static void setup_kusd(bool is_child) {
         if (!kept || munmap(reinterpret_cast<void*>(at), kPage) != 0 || !map())
             fatal("cannot map KUSER_SHARED_DATA at 0x7FFE0000: %s", strerror(why));
     }
+#endif
 
     u8* k = g_kusd_rw;
     const bool already_init = k[kusd::ProductTypeIsValid] != 0;
@@ -171,6 +196,27 @@ static void setup_kusd(bool is_child) {
         *reinterpret_cast<u32*>(k + 0x3F4) = 0xA0;   // Features[0].Size
         *reinterpret_cast<u32*>(k + 0x3F8) = 0xA0;   // Features[1].Offset (SSE)
         *reinterpret_cast<u32*>(k + 0x3FC) = 0x100;  // Features[1].Size
+#elif defined(__APPLE__) && defined(__aarch64__)
+        auto sysctl_flag = [](const char* name) -> bool {
+            int v = 0;
+            size_t sz = sizeof(v);
+            return sysctlbyname(name, &v, &sz, nullptr, 0) == 0 && v != 0;
+        };
+        for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) feature(f, true);
+        feature(30, sysctl_flag("hw.optional.arm.FEAT_AES") && sysctl_flag("hw.optional.arm.FEAT_PMULL") &&
+                        sysctl_flag("hw.optional.arm.FEAT_SHA1") && sysctl_flag("hw.optional.arm.FEAT_SHA256"));
+        feature(31, sysctl_flag("hw.optional.armv8_crc32") || sysctl_flag("hw.optional.arm.FEAT_CRC32"));
+        feature(34, sysctl_flag("hw.optional.arm.FEAT_LSE"));
+        feature(43, sysctl_flag("hw.optional.arm.FEAT_DotProd"));
+        feature(44, sysctl_flag("hw.optional.arm.FEAT_JSCVT"));
+        feature(45, sysctl_flag("hw.optional.arm.FEAT_LRCPC"));
+        feature(62, sysctl_flag("hw.optional.arm.FEAT_LSE2"));
+        feature(64, sysctl_flag("hw.optional.arm.FEAT_SHA3"));
+        feature(65, sysctl_flag("hw.optional.arm.FEAT_SHA512"));
+        feature(66, sysctl_flag("hw.optional.arm.FEAT_I8MM"));
+        feature(67, sysctl_flag("hw.optional.arm.FEAT_FP16"));
+        feature(68, sysctl_flag("hw.optional.arm.FEAT_BF16"));
+        feature(69, sysctl_flag("hw.optional.arm.FEAT_EBF16"));
 #else
         // PF_* feature flags: those of every ARM64 processor, and those Linux says this one has. JavaScript engines
         // write FJCVTZS where flag 44 is set, and a processor before ARMv8.3 ends the program there.
@@ -224,7 +270,9 @@ static void setup_kusd(bool is_child) {
 
 static u64 alloc_guest(u64 size, u32 prot = PAGE_READWRITE) {
     u64 base = 0, sz = size;
-    if (!nt_success(AddressSpace::get().allocate(base, sz, MEM_RESERVE | MEM_COMMIT, prot))) fatal("out of memory");
+    VmPlacement where;
+    if (g_wow) where.zero_bits = 0x7FFFFFFF;
+    if (!nt_success(AddressSpace::get().allocate(base, sz, MEM_RESERVE | MEM_COMMIT, prot, where))) fatal("out of memory");
     return base;
 }
 
@@ -452,7 +500,9 @@ static void wow_process(u64 p, u64 pp) {
     // PS_SYSTEM_DLL_INIT_BLOCK
     const u64 block = g_ntdll.LdrSystemDllInitBlock;
     u64 b = align_down(block, kPage), n = 2 * kPage;
-    if (mprotect(gp<void>(b), n, PROT_READ | PROT_WRITE) != 0) fatal("ntdll cannot be told about 32-bit code");
+    u32 old_prot = 0;
+    if (!nt_success(AddressSpace::get().protect(b, n, PAGE_READWRITE, old_prot)))
+        fatal("ntdll cannot be told about 32-bit code");
     *gp<u64>(block + 0x8) = g_ntdll32 - *gp<u32>(g_ntdll32 + *gp<u32>(g_ntdll32 + 0x3C) + 24 + 0x1C);
     static constexpr const char* kShared[] = {"LdrInitializeThunk", "KiUserExceptionDispatcher", "KiUserApcDispatcher", "KiUserCallbackDispatcher",
                                               "RtlUserThreadStart", "RtlpQueryProcessDebugInformationRemote", nullptr, "LdrSystemDllInitBlock"};
@@ -473,7 +523,13 @@ NTSTATUS setup_thread_memory(Thread* th, u64 reserve, u64 commit) {
     if (!reserve) reserve = 1 << 20;
     reserve = align_up(reserve, kAllocationGranularity);
     u64 sb = 0, ss = reserve;
-    s = as.allocate(sb, ss, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    VmPlacement stack_where;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // Microsoft's wow64win.dll marshals 32-bit GUI callbacks directly on its 64-bit thread stack
+    // and truncates stack-local pointers to 32 bits (ubfx #0,#32), requiring 64-bit SP < 2 GiB.
+    if (g_wow) stack_where.zero_bits = 0x7FFFFFFF;
+#endif
+    s = as.allocate(sb, ss, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, stack_where);
     if (!nt_success(s)) return s;
     th->teb = t;
     th->stack_alloc = sb;
@@ -709,6 +765,9 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         else g_ec = false;
     }
     if (exe && x86_allowed()) g_wow = exe->img.x86();
+#if defined(POCKETNT_DARWIN_A64JIT)
+    if (g_wow) as.enable_wow32_window(win32k::kTimeFd);
+#endif
     // A program that cannot be moved has its place before anything else takes some of it.
     u64 eb = 0;
     if (exe && exe->img.runs() && !exe->img.reloc_rva && !nt_success(map_image(exe, eb))) eb = 0;
@@ -973,7 +1032,11 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
 
     // The initial thread.
     auto th = std::make_shared<Thread>();
-    th->tid = static_cast<u64>(gettid()) * 8 + 4;
+    const u32 htid = host_tid();
+    th->tid = static_cast<u64>(htid) * 8 + 4;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    th->host_tid = htid;
+#endif
     th->start = eb + exe->img.entry_rva, th->param = g_wow ? p + kWowPeb : p;
     if (g_wow) wow_process(p, pp);
     s = setup_thread_memory(th.get(), std::max<u64>(exe->img.stack_reserve, 1 << 20), exe->img.stack_commit);

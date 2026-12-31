@@ -70,7 +70,7 @@ NTSYS(NtUserLoadUserApiHook) {
     if (busy) return 0;
     busy = true;
     // A 32-bit one only sees what is low.
-    const u64 low = g_wow ? heap_alloc(sizeof in.text) : 0;
+    const u64 low = g_wow ? wow_alloc(sizeof in.text) : 0;
     if (low) std::memcpy(gp<void>(low), in.text, sizeof in.text);
     auto point = [&](UnicodeString& us, const char16_t* text) {
         us.Length = static_cast<u16>(std::char_traits<char16_t>::length(text) * 2);
@@ -81,7 +81,7 @@ NTSYS(NtUserLoadUserApiHook) {
     point(in.init, in.text + 260);
     std::vector<u8> out;
     user_callback(c, CB_ClientLoadLibrary, &in, sizeof in, &out);
-    if (low) heap_free(low);
+    if (low) wow_free(low);
     busy = false;
     u64 module = 0;
     if (out.size() >= 8) std::memcpy(&module, out.data(), 8);

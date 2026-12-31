@@ -3,9 +3,11 @@
 // starts when a stream first runs.
 #include "sound.hpp"
 
+#if defined(__linux__)
 #include <linux/futex.h>
-#include <sys/mman.h>
 #include <sys/syscall.h>
+#endif
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 
 #include "../../../driver/common/sound.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../win32k/session.hpp"
 #include "../win32k/window.hpp"
 
@@ -39,10 +42,6 @@ struct Open {
         s.pid = 0;
     }
 };
-
-long futex(std::atomic<u32>& w, int op, u32 val, const timespec* ts = nullptr) {
-    return syscall(SYS_futex, reinterpret_cast<u32*>(&w), op, val, ts, nullptr, 0);
-}
 
 void copy(Frame* ring, u64 at, Frame* frames, u32 n, bool into) {
     while (n) {
@@ -100,7 +99,7 @@ NTSTATUS sound_ioctl(File& f, u32 code, u64 in, u32 in_len, u64 out, u32 out_len
         case sound::kStart:
             s.running = 1;
             all->wake.fetch_add(1);
-            futex(all->wake, FUTEX_WAKE, 1);
+            futex_wake(&all->wake, 1);
             if (!all->alive && !all->wanted.exchange(1)) win32k::display().ev.notify_all();
             return st::SUCCESS;
         case sound::kStop:
@@ -132,7 +131,7 @@ NTSTATUS sound_ioctl(File& f, u32 code, u64 in, u32 in_len, u64 out, u32 out_len
             u32 seen = all->tick;
             if ((s.recording ? s.written : s.read) < r.value) {
                 timespec ts{0, 20'000'000};
-                futex(all->tick, FUTEX_WAIT, seen, &ts);
+                futex_wait(&all->tick, seen, &ts);
             }
             [[fallthrough]];
         }

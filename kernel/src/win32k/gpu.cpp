@@ -3,12 +3,9 @@
 #include "gpu.hpp"
 
 #include <fcntl.h>
-#include <linux/futex.h>
-#include <linux/memfd.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -16,7 +13,9 @@
 #include <mutex>
 #include <vector>
 
+#include "../image.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../spawn.hpp"
 #include "../vm.hpp"
 #include "dxgk.hpp"
@@ -40,7 +39,7 @@ bool wait_word(volatile u32* word, u32 seen, u32 ms) {
     until.tv_nsec += long(ms % 1000) * 1000000;
     if (until.tv_nsec >= 1000000000) until.tv_nsec -= 1000000000, ++until.tv_sec;
     while (*word == seen) {
-        long r = syscall(SYS_futex, word, FUTEX_WAIT_BITSET, seen, &until, nullptr, FUTEX_BITSET_MATCH_ANY);
+        long r = futex_wait_abs(word, seen, &until);
         if (r < 0 && errno == ETIMEDOUT) return *word != seen;
     }
     return true;
@@ -49,13 +48,19 @@ bool wait_word(volatile u32* word, u32 seen, u32 ms) {
 NTSTATUS connect(Escape& e) {
     std::lock_guard lk(g_mu);
     if (!g_header) {
-        int mem = static_cast<int>(syscall(SYS_memfd_create, "pntgpu", MFD_CLOEXEC));
-        if (mem < 0 || ftruncate(mem, kHeader + kRingSize) != 0) return st::NO_MEMORY;
+        int mem = memfd_create_compat("pntgpu", true);
+#if defined(__APPLE__)
+        const u64 ring_file_size = align_up(static_cast<u64>(kHeader) + kRingSize, 16384ull);
+#else
+        const u64 ring_file_size = static_cast<u64>(kHeader) + kRingSize;
+#endif
+        if (mem < 0 || ftruncate(mem, static_cast<off_t>(ring_file_size)) != 0) return st::NO_MEMORY;
         u64 base = 0;
-        NTSTATUS s = AddressSpace::get().map_view(base, kHeader + kRingSize, MEM_MAPPED, PAGE_READWRITE, mem, 0, true, nullptr);
+        const u64 zero_bits = g_wow ? 0x7FFFFFFFull : 0ull;
+        NTSTATUS s = AddressSpace::get().map_view(base, kHeader + kRingSize, MEM_MAPPED, PAGE_READWRITE, mem, 0, true, nullptr, zero_bits);
         if (!nt_success(s)) return s;
         int sv[2];
-        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
+        if (socketpair_msg(sv) != 0) return st::INSUFFICIENT_RESOURCES;
         int pid = spawn_gpu({sv[1], mem, log_fd()});
         ::close(sv[1]);
         ::close(mem);
@@ -66,7 +71,7 @@ NTSTATUS connect(Escape& e) {
         PN_INFO("[gpu] started, process %d", pid);
         g_sock = sv[0];
         g_ring_at = base;
-        g_header = reinterpret_cast<Header*>(base);
+        g_header = gp<Header>(base);
     }
     if (!wait_word(&g_header->ready, 0, 5000) || g_header->lost) {
         logf(g_header->lost ? "[gpu] the Vulkan process has ended: see above" : "[gpu] the Vulkan process does not answer");
@@ -79,12 +84,13 @@ NTSTATUS connect(Escape& e) {
 NTSTATUS add_arena(Escape& e) {
     std::lock_guard lk(g_mu);
     ArenaRequest q{e.a, 0, e.p};
-    if (g_sock < 0 || send(g_sock, &q, sizeof q, MSG_NOSIGNAL) != sizeof q) return st::UNSUCCESSFUL;
+    if (g_sock < 0 || send_nosig(g_sock, &q, sizeof q) != sizeof q) return st::UNSUCCESSFUL;
     u32 number = 0;
     std::vector<int> fds;
     if (recv_fds(g_sock, &number, sizeof number, fds) != sizeof number || !number || fds.size() != 1) return st::NO_MEMORY;
     u64 base = 0;
-    NTSTATUS s = AddressSpace::get().map_view(base, q.size, MEM_MAPPED, PAGE_READWRITE, fds[0], 0, true, nullptr);
+    const u64 zero_bits = g_wow ? 0x7FFFFFFFull : 0ull;
+    NTSTATUS s = AddressSpace::get().map_view(base, q.size, MEM_MAPPED, PAGE_READWRITE, fds[0], 0, true, nullptr, zero_bits);
     ::close(fds[0]);
     if (!nt_success(s)) return s;
     PN_INFO("[gpu] arena %u: %llu MB at %llx", number, static_cast<unsigned long long>(q.size >> 20), static_cast<unsigned long long>(base));
@@ -111,7 +117,7 @@ NTSTATUS gpu_escape(Escape& e) {
     case Escape::AddArena: return add_arena(e);
     case Escape::Known: e.b = dxgk::shared_known(e.a); return st::SUCCESS;
     case Escape::Wake:
-        syscall(SYS_futex, &g_header->sleeping, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+        futex_wake(&g_header->sleeping, 1);
         return st::SUCCESS;
     case Escape::Wait: {  // for submission a, up to b milliseconds
         __atomic_fetch_add(&g_header->waiting, 1, __ATOMIC_SEQ_CST);

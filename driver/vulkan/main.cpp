@@ -5,13 +5,21 @@
 //
 // Supports `pntvk --probe` to check Vulkan availability and print basic device info.
 #include <fcntl.h>
-#include <linux/futex.h>
-#include <linux/memfd.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <os/os_sync_wait_on_address.h>
+#include <string>
+#endif
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -33,8 +41,75 @@ using namespace pntvk;
 namespace {
 
 void wake_all(volatile u32* word) {
+#if defined(__APPLE__)
+    os_sync_wake_by_address_all(const_cast<u32*>(word), sizeof(u32), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+#else
     syscall(SYS_futex, word, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+#endif
 }
+
+#if defined(__APPLE__)
+void ensure_vulkan_icd_macos() {
+    const char* df = std::getenv("VK_DRIVER_FILES");
+    const char* icd = std::getenv("VK_ICD_FILENAMES");
+    if ((df && *df) || (icd && *icd)) return;
+
+    char exe_buf[PATH_MAX];
+    uint32_t exe_sz = sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
+        char real_exe[PATH_MAX];
+        const char* p = realpath(exe_buf, real_exe) ? real_exe : exe_buf;
+        std::string dir(p);
+        auto slash = dir.rfind('/');
+        if (slash != std::string::npos) {
+            dir.resize(slash);
+            static constexpr const char* kRelCandidates[] = {
+                "/../../Resources/vulkan/icd.d/MoltenVK_icd.json",
+                "/../Resources/vulkan/icd.d/MoltenVK_icd.json",
+                "/../../share/vulkan/icd.d/MoltenVK_icd.json",
+                "/../share/vulkan/icd.d/MoltenVK_icd.json",
+            };
+            for (const char* rel : kRelCandidates) {
+                std::string cand = dir + rel;
+                char resolved[PATH_MAX];
+                const char* use_path = realpath(cand.c_str(), resolved) ? resolved : cand.c_str();
+                if (access(use_path, R_OK) == 0) {
+                    setenv("VK_DRIVER_FILES", use_path, 0);
+                    return;
+                }
+            }
+        }
+    }
+
+    static constexpr const char* kCandidates[] = {
+        "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
+        "/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json",
+        "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json",
+        "/usr/local/share/vulkan/icd.d/MoltenVK_icd.json",
+        "/opt/homebrew/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json",
+    };
+    for (const char* path : kCandidates) {
+        if (access(path, R_OK) == 0) {
+            setenv("VK_DRIVER_FILES", path, 0);
+            return;
+        }
+    }
+}
+
+int create_memfd_compat(const char* tag) {
+    const char* tmpdir = std::getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+    std::string dir(tmpdir);
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    std::string tmpl = dir + "/anynt-" + (tag ? tag : "vk") + "-XXXXXX";
+    int fd = mkstemp(tmpl.data());
+    if (fd < 0) return -1;
+    unlink(tmpl.c_str());
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    return fd;
+}
+#endif
 
 struct PhysicalDeviceState {
     VkPhysicalDevice device = VK_NULL_HANDLE;
@@ -155,8 +230,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
     u32 next_mem_id = 1;
 
     bool init(bool probe) {
-        if (vkEnumerateInstanceVersion) {
-            if (vkEnumerateInstanceVersion(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
+#if defined(__APPLE__)
+        ensure_vulkan_icd_macos();
+#endif
+        auto* fn_inst_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+        if (fn_inst_ver) {
+            if (fn_inst_ver(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
         }
         u32 ext_count = 0;
         if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count) {
@@ -173,9 +253,21 @@ struct VulkanDaemon final : ControlHandler, Backend {
         app.pApplicationName = "PocketNT pntvk";
         app.apiVersion = api_version;
 
+        std::vector<const char*> enable_iexts;
         VkInstanceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ci.pApplicationInfo = &app;
+#if defined(VK_KHR_portability_enumeration)
+        for (const auto& ext : instance_exts) {
+            if (std::strcmp(ext.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+                enable_iexts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+                ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+                break;
+            }
+        }
+#endif
+        ci.enabledExtensionCount = static_cast<u32>(enable_iexts.size());
+        ci.ppEnabledExtensionNames = enable_iexts.empty() ? nullptr : enable_iexts.data();
         if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS) {
             if (probe) std::puts("no: vkCreateInstance failed");
             return false;
@@ -347,10 +439,25 @@ struct VulkanDaemon final : ControlHandler, Backend {
             qci.queueFamilyIndex = qfam;
             qci.queueCount = 1;
             qci.pQueuePriorities = &prio;
+            std::vector<const char*> dev_exts;
+            u32 dext_count = 0;
+            if (vkEnumerateDeviceExtensionProperties(pd->device, nullptr, &dext_count, nullptr) == VK_SUCCESS && dext_count) {
+                std::vector<VkExtensionProperties> dexts(dext_count);
+                if (vkEnumerateDeviceExtensionProperties(pd->device, nullptr, &dext_count, dexts.data()) == VK_SUCCESS) {
+                    for (const auto& ext : dexts) {
+                        if (std::strcmp(ext.extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_exts.push_back("VK_KHR_portability_subset");
+                            break;
+                        }
+                    }
+                }
+            }
             VkDeviceCreateInfo dci{};
             dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
             dci.queueCreateInfoCount = 1;
             dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = static_cast<u32>(dev_exts.size());
+            dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
             VkDevice dev = VK_NULL_HANDLE;
             if (vkCreateDevice(pd->device, &dci, nullptr, &dev) != VK_SUCCESS || dev == VK_NULL_HANDLE) return -1;
             auto st = std::make_shared<LogicalDeviceState>();
@@ -1255,7 +1362,11 @@ struct VulkanDaemon final : ControlHandler, Backend {
 
     bool on_map_memory(u32, u64 size, u32& out_id, int& out_fd) override {
         if (!size || size > kMaxMemoryMapBytes || (size & 0xFFFull) != 0) return false;
+#if defined(__APPLE__)
+        int fd = create_memfd_compat("pntvk-mem");
+#else
         int fd = static_cast<int>(syscall(SYS_memfd_create, "pntvk-mem", MFD_CLOEXEC));
+#endif
         if (fd < 0) return false;
         if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
             ::close(fd);
@@ -1283,6 +1394,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
 }  // namespace
 
 int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && std::strcmp(argv[1], "--probe") == 0) {
         VulkanDaemon daemon;
         return daemon.init(true) ? 0 : 1;
@@ -1293,6 +1405,15 @@ int main(int argc, char** argv) {
         auto first = daemon.physicals.get(daemon.physical_handles[0]);
         return first && run_triangle_test(first->device) ? 0 : 1;
     }
+#if defined(__APPLE__)
+    {
+        int one = 1;
+        setsockopt(kSocketFd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+        int buf_sz = 256 << 10;
+        setsockopt(kSocketFd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
+        setsockopt(kSocketFd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
+    }
+#endif
 
     const size_t map_size = static_cast<size_t>(kHeaderBytes) + kRingSize;
     void* map = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, kRingFd, 0);

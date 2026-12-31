@@ -5,6 +5,7 @@
 // state, protection, type) and applies it to the host mapping.
 #pragma once
 #include <array>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <atomic>
@@ -89,6 +90,14 @@ public:
 
     // Clears PAGE_GUARD from the page containing addr. Returns false when it had none.
     bool clear_guard(u64 addr);
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // Records a virtual read-only region (e.g. KUSER_SHARED_DATA at 0x7FFE0000 inside __PAGEZERO)
+    // without calling host mmap, so query() and readable() report it accurately.
+    void register_virtual_readonly(u64 base, u64 size);
+    // Reserves the 4 GiB WOW64 host window at kWow32Base (0x80_0000_0000) and maps KUSD RO inside it.
+    static constexpr u64 kWow32Base = 0x8000000000ull;
+    void enable_wow32_window(int kusd_fd);
+#endif
 
 private:
     struct Region {
@@ -152,5 +161,25 @@ StackGrowth grow_stack(u64 addr);
 
 int host_prot(u32 win_prot);
 bool valid_protection(u32 prot);
+
+#if defined(POCKETNT_DARWIN_A64JIT)
+// Split 4K-on-16K host page bounce helpers for Darwin kernel syscalls (read/pread/recv/write/send),
+// where XNU copyout/copyin checks the 16 KiB host PTE and returns EFAULT on split pages.
+bool vm_needs_bounce(u64 va, size_t len, bool for_write = true);
+bool vm_copy_to_guest(u64 dst_va, const void* src, size_t len);
+bool vm_copy_from_guest(void* dst, u64 src_va, size_t len);
+#else
+inline bool vm_needs_bounce(u64, size_t, bool = true) { return false; }
+inline bool vm_copy_to_guest(u64 dst_va, const void* src, size_t len) {
+    if (!AddressSpace::get().writable(dst_va, len)) return false;
+    if (len) std::memcpy(gp<void>(dst_va), src, len);
+    return true;
+}
+inline bool vm_copy_from_guest(void* dst, u64 src_va, size_t len) {
+    if (!AddressSpace::get().readable(src_va, len)) return false;
+    if (len) std::memcpy(dst, gp<const void>(src_va), len);
+    return true;
+}
+#endif
 
 }  // namespace pn

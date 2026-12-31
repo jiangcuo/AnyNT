@@ -24,6 +24,7 @@
 #include "thread.hpp"
 #include "spawn.hpp"
 #include "vm.hpp"
+#include "win32k/hevc_vt.hpp"
 #include "win32k/session.hpp"
 
 using namespace pn;
@@ -246,4 +247,9 @@ namespace pn {
 
 }  // namespace pn
 
-int main(int argc, char** argv) { return kernel_main_impl(argc, argv); }
+int main(int argc, char** argv) {
+#if defined(__APPLE__)
+    if (argc >= 2 && std::strcmp(argv[1], "--hevc-worker") == 0) return pn::win32k::hevc_worker_main(argc, argv);
+#endif
+    return kernel_main_impl(argc, argv);
+}

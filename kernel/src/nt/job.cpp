@@ -1,8 +1,10 @@
 // Job objects: processes grouped to be limited, counted and ended together. The kernel ends them
 // when asked or when the last handle goes, tells a completion port who comes and goes, and keeps
 // the other limits for whoever asks; memory and time are Android's to limit.
+#if defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <cstring>
@@ -12,6 +14,7 @@
 #include "../hostinfo.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
 #include "alpc.hpp"
@@ -54,7 +57,7 @@ void tell(ke::Job* job, std::shared_ptr<Object> port, u64 key, u32 seen) {
             }
         }
         timespec ts{1, 0};
-        syscall(SYS_futex, reinterpret_cast<u32*>(&job->posted), FUTEX_WAIT, now, &ts, nullptr, 0);
+        futex_wait(&job->posted, now, &ts);
     }
 }
 

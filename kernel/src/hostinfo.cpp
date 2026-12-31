@@ -1,8 +1,16 @@
 #include "hostinfo.hpp"
 #include "ke.hpp"
+#include "os_compat.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <mach/mach_time.h>
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -15,6 +23,7 @@
 #include <string>
 
 #include "boot.hpp"
+#include "hardware.hpp"
 
 namespace pn {
 
@@ -67,7 +76,7 @@ u64 ticks(u64 n) {
 // The numbers of a stat line from the state on, which is field 3.
 bool stat_fields(const char* s, size_t len, char& state, u64 (&f)[53]) {
     if (!len) return false;
-    const char* p = static_cast<const char*>(memrchr(s, ')', len));
+    const char* p = static_cast<const char*>(memrchr_compat(s, ')', len));
     if (!p || static_cast<size_t>(p - s) + 2 >= len) return false;
     state = p[2];
     const char* at = p + 3;
@@ -236,6 +245,10 @@ u32 current_from_time_in_state(u32 cpu) {
 }  // namespace
 
 u32 host_cpu_cur_mhz(u32 i) {
+#if defined(__APPLE__)
+    const auto& m = host_cpu().max_mhz;
+    return i < m.size() && m[i] ? m[i] : 3500;
+#else
     u32 mhz = khz_to_mhz(cpu_freq_attr(i, "scaling_cur_freq"));
     if (!mhz) mhz = khz_to_mhz(cpu_freq_attr(i, "cpuinfo_cur_freq"));
     if (!mhz) mhz = current_from_time_in_state(i);
@@ -257,9 +270,14 @@ u32 host_cpu_cur_mhz(u32 i) {
         if (seen - 1 == i && value > 0) return static_cast<u32>(value + 0.5);
     }
     return 0;
+#endif
 }
 
 u32 host_cpu_max_mhz(u32 i) {
+#if defined(__APPLE__)
+    const auto& m = host_cpu().max_mhz;
+    return i < m.size() && m[i] ? m[i] : 4000;
+#else
     u32 mhz = khz_to_mhz(cpu_freq_attr(i, "cpuinfo_max_freq"));
     if (!mhz) mhz = khz_to_mhz(cpu_freq_attr(i, "scaling_max_freq"));
     if (!mhz) {
@@ -284,10 +302,36 @@ u32 host_cpu_max_mhz(u32 i) {
         }
     }
     return mhz;
+#endif
 }
 
 std::vector<CpuTimes> cpu_times() {
     std::vector<CpuTimes> out(g_config.cpus);
+#if defined(__APPLE__)
+    natural_t ncpu = 0;
+    processor_info_array_t info = nullptr;
+    mach_msg_type_number_t info_cnt = 0;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &info_cnt) == KERN_SUCCESS && info) {
+        for (u32 i = 0; i < out.size() && i < ncpu; ++i) {
+            const integer_t* st = info + i * CPU_STATE_MAX;
+            out[i].user = ticks(static_cast<u64>(st[CPU_STATE_USER] + st[CPU_STATE_NICE]));
+            out[i].kernel = ticks(static_cast<u64>(st[CPU_STATE_SYSTEM]));
+            out[i].idle = ticks(static_cast<u64>(st[CPU_STATE_IDLE]));
+            out[i].mhz = host_cpu_cur_mhz(i);
+            out[i].max_mhz = host_cpu_max_mhz(i);
+        }
+        vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(info),
+                      static_cast<vm_size_t>(info_cnt) * sizeof(integer_t));
+        return out;
+    }
+    const u64 up = interrupt_time_100ns();
+    for (u32 i = 0; i < out.size(); ++i) {
+        out[i].idle = up;
+        out[i].mhz = host_cpu_cur_mhz(i);
+        out[i].max_mhz = host_cpu_max_mhz(i);
+    }
+    return out;
+#else
     std::string stat = slurp("/proc/stat");
     CpuTimes ours;
     bool asked = false;
@@ -327,9 +371,81 @@ std::vector<CpuTimes> cpu_times() {
         if (!t.mhz) t.mhz = t.max_mhz;
     }
     return out;
+#endif
 }
 
+#if defined(__APPLE__)
+static u64 mach_ticks_to_100ns(u64 ticks) {
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{1, 1};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    return static_cast<u64>((static_cast<unsigned __int128>(ticks) * tb.numer) /
+                            (static_cast<unsigned __int128>(tb.denom) * 100u));
+}
+#endif
+
 bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
+#if defined(__APPLE__)
+    if (pid <= 0) return false;
+    struct proc_taskallinfo tai{};
+    if (proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &tai, sizeof(tai)) != static_cast<int>(sizeof(tai))) {
+        return false;
+    }
+    const u64 created = (static_cast<u64>(tai.pbsd.pbi_start_tvsec) * 10000000ull) +
+                        (static_cast<u64>(tai.pbsd.pbi_start_tvusec) * 10ull) + 116444736000000000ull;
+    if (fields & HP_STAT) {
+        out.user = mach_ticks_to_100ns(tai.ptinfo.pti_total_user);
+        out.kernel = mach_ticks_to_100ns(tai.ptinfo.pti_total_system);
+        out.created = created;
+        out.virtual_size = tai.ptinfo.pti_virtual_size;
+        out.faults = static_cast<u32>(tai.ptinfo.pti_faults);
+    }
+    if (fields & HP_STATUS) {
+        out.working_set = tai.ptinfo.pti_resident_size;
+        out.private_size = tai.ptinfo.pti_resident_size;
+    }
+    if (fields & HP_IO) {
+        ke::process_io(pid, out.read_ops, out.write_ops, out.read_bytes, out.write_bytes);
+    }
+    if (fields & HP_FDS) {
+        out.handles = tai.pbsd.pbi_nfiles;
+    }
+    if (with_threads && (fields & HP_THREADS)) {
+        const size_t cap = std::max<size_t>(
+            tai.ptinfo.pti_threadnum > 0 ? static_cast<size_t>(tai.ptinfo.pti_threadnum) + 16 : 64, 64);
+        std::vector<uint64_t> tids(cap);
+        int nbytes = proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, tids.data(),
+                                  static_cast<int>(tids.size() * sizeof(uint64_t)));
+        if (nbytes > 0) {
+            const size_t count = static_cast<size_t>(nbytes) / sizeof(uint64_t);
+            out.threads.reserve(count);
+            const u64 pid_prefix = (static_cast<u64>(pid) & 0xFFFFFu) << 11;
+            for (size_t i = 0; i < count; ++i) {
+                struct proc_threadinfo ti{};
+                const u64 win_tid = (i < 2047 ? (pid_prefix | static_cast<u64>(i + 1))
+                                              : ((static_cast<u64>(pid) << 11) + static_cast<u64>(i + 1))) *
+                                        8ull +
+                                    4ull;
+                if (proc_pidinfo(pid, PROC_PIDTHREADINFO, tids[i], &ti, sizeof(ti)) ==
+                    static_cast<int>(sizeof(ti))) {
+                    out.threads.push_back({win_tid, mach_ticks_to_100ns(ti.pth_user_time),
+                                           mach_ticks_to_100ns(ti.pth_system_time),
+                                           created, ti.pth_run_state == TH_STATE_RUNNING});
+                } else {
+                    out.threads.push_back({win_tid, 0, 0, created, false});
+                }
+            }
+        }
+        if (out.threads.empty()) {
+            const u64 win_tid = (((static_cast<u64>(pid) & 0xFFFFFu) << 11) | 1ull) * 8ull + 4ull;
+            out.threads.push_back({win_tid, mach_ticks_to_100ns(tai.ptinfo.pti_total_user),
+                                   mach_ticks_to_100ns(tai.ptinfo.pti_total_system), created, true});
+        }
+    }
+    return true;
+#else
     char state;
     char path[64], buf[4096];
     bool any = false;
@@ -387,9 +503,16 @@ bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
         any = true;
     }
     return any;
+#endif
 }
 
 bool host_thread(int host_pid, u64 win_tid, HostThread& out) {
+#if defined(__APPLE__)
+    HostProcess hp{};
+    if (!host_process(host_pid, hp, false, HP_STAT)) return false;
+    out = {win_tid, hp.user, hp.kernel, hp.created, true};
+    return true;
+#else
     char path[64], buf[1024], state;
     const int tid = static_cast<int>(win_tid / 8);
     if (!tid) return false;
@@ -399,10 +522,15 @@ bool host_thread(int host_pid, u64 win_tid, HostThread& out) {
     if (n <= 0 || !stat_fields(buf, static_cast<size_t>(n), state, g)) return false;
     out = {win_tid, ticks(g[14]), ticks(g[15]), created_at(g[22]), state == 'R'};
     return true;
+#endif
 }
 
 std::vector<int> host_thread_ids(int host_pid) {
     std::vector<int> out;
+#if defined(__APPLE__)
+    if (host_pid > 0) out.push_back(host_pid);
+    return out;
+#else
     char path[64];
     std::snprintf(path, sizeof path, "/proc/%d/task", host_pid);
     if (DIR* d = opendir(path)) {
@@ -413,6 +541,7 @@ std::vector<int> host_thread_ids(int host_pid) {
         closedir(d);
     }
     return out;
+#endif
 }
 
 static u64 pages_bytes(int key) {
@@ -421,6 +550,34 @@ static u64 pages_bytes(int key) {
 }
 
 HostMemory host_memory() {
+#if defined(__APPLE__)
+    u64 total = 0;
+    size_t sz = sizeof(total);
+    sysctlbyname("hw.memsize", &total, &sz, nullptr, 0);
+    if (!total) total = pages_bytes(_SC_PHYS_PAGES);
+
+    u64 available = total / 2;
+    vm_size_t page_size = 16384;
+    host_page_size(mach_host_self(), &page_size);
+    vm_statistics64_data_t vmstat{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
+        u64 avail_pages = static_cast<u64>(vmstat.free_count) +
+                          static_cast<u64>(vmstat.inactive_count) +
+                          static_cast<u64>(vmstat.purgeable_count);
+        available = std::min(total, avail_pages * static_cast<u64>(page_size));
+    }
+
+    u64 swap = 0, used_swap = 0;
+    struct xsw_usage xsu{};
+    sz = sizeof(xsu);
+    if (sysctlbyname("vm.swapusage", &xsu, &sz, nullptr, 0) == 0) {
+        swap = xsu.xsu_total;
+        used_swap = xsu.xsu_used;
+    }
+    return {total, available, total - available + used_swap, total + swap};
+#else
     u64 total = pages_bytes(_SC_PHYS_PAGES), available = 0, swap = 0, unused = 0;
     bool have_available = false;
     if (FILE* f = std::fopen("/proc/meminfo", "re")) {
@@ -441,6 +598,7 @@ HostMemory host_memory() {
     available = std::min(total, available);
     // Approximate Windows commit by memory in use plus occupied swap, not Linux overcommit reservations.
     return {total, available, total - available + (swap - std::min(swap, unused)), total + swap};
+#endif
 }
 
 u64 available_memory() { return host_memory().available; }

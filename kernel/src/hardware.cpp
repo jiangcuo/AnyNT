@@ -1,8 +1,10 @@
 #include "hardware.hpp"
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 #include <fcntl.h>
 #include <sys/statvfs.h>
@@ -248,6 +250,78 @@ bool rank_values(const std::vector<u32>& values, std::vector<u8>& ranks) {
 HostCpuInfo build_cpu() {
     HostCpuInfo out;
     const u32 n = g_config.cpus ? g_config.cpus : 1;
+#if defined(__APPLE__)
+    auto sysctl_str = [](const char* name) -> std::string {
+        size_t sz = 0;
+        if (sysctlbyname(name, nullptr, &sz, nullptr, 0) != 0 || sz == 0) return {};
+        std::string s(sz, '\0');
+        if (sysctlbyname(name, s.data(), &sz, nullptr, 0) != 0) return {};
+        while (!s.empty() && s.back() == '\0') s.pop_back();
+        return s;
+    };
+    auto sysctl_u64 = [](const char* name) -> u64 {
+        u64 v = 0;
+        size_t sz = sizeof(v);
+        if (sysctlbyname(name, &v, &sz, nullptr, 0) == 0) return v;
+        u32 v32 = 0;
+        sz = sizeof(v32);
+        if (sysctlbyname(name, &v32, &sz, nullptr, 0) == 0) return v32;
+        return 0;
+    };
+    out.implementer = 0x61;  // Apple
+    out.part = 0x033;
+    out.variant = 0;
+    out.revision = 0;
+    out.vendor = "Apple";
+    out.identifier = "ARMv8 (64-bit) Family 8 Model 033 Revision 0";
+    out.name = sysctl_str("machdep.cpu.brand_string");
+    if (out.name.empty()) out.name = "Apple Silicon";
+    out.soc_manufacturer = "Apple";
+    out.soc_model = out.name;
+
+    const u32 perf0 = static_cast<u32>(sysctl_u64("hw.perflevel0.physicalcpu"));
+    const u32 perf1 = static_cast<u32>(sysctl_u64("hw.perflevel1.physicalcpu"));
+    out.max_mhz.resize(n);
+    for (u32 i = 0; i < n; ++i) {
+        const u8 eff = (perf0 && perf1 && i < perf0) ? 1 : 0;
+        out.max_mhz[i] = eff ? 4000 : 2800;
+        out.cores.push_back({1ull << i, eff, i});
+    }
+    const u64 all_mask = n >= 64 ? ~0ull : ((1ull << n) - 1);
+    const u16 line = static_cast<u16>(std::max<u64>(64, sysctl_u64("hw.cachelinesize")));
+    const u32 l1i = static_cast<u32>(sysctl_u64("hw.l1icachesize") ? sysctl_u64("hw.l1icachesize") : (128u << 10));
+    const u32 l1d = static_cast<u32>(sysctl_u64("hw.l1dcachesize") ? sysctl_u64("hw.l1dcachesize") : (64u << 10));
+    const u32 l2  = static_cast<u32>(sysctl_u64("hw.l2cachesize")  ? sysctl_u64("hw.l2cachesize")  : (4u << 20));
+    const u32 l1i0 = static_cast<u32>(sysctl_u64("hw.perflevel0.l1icachesize") ? sysctl_u64("hw.perflevel0.l1icachesize") : l1i);
+    const u32 l1d0 = static_cast<u32>(sysctl_u64("hw.perflevel0.l1dcachesize") ? sysctl_u64("hw.perflevel0.l1dcachesize") : l1d);
+    const u32 l2_0 = static_cast<u32>(sysctl_u64("hw.perflevel0.l2cachesize")  ? sysctl_u64("hw.perflevel0.l2cachesize")  : l2);
+    const u32 l2_0_cpus = static_cast<u32>(sysctl_u64("hw.perflevel0.cpusperl2"));
+    const u32 l1i1 = static_cast<u32>(sysctl_u64("hw.perflevel1.l1icachesize") ? sysctl_u64("hw.perflevel1.l1icachesize") : l1i);
+    const u32 l1d1 = static_cast<u32>(sysctl_u64("hw.perflevel1.l1dcachesize") ? sysctl_u64("hw.perflevel1.l1dcachesize") : l1d);
+    const u32 l2_1 = static_cast<u32>(sysctl_u64("hw.perflevel1.l2cachesize")  ? sysctl_u64("hw.perflevel1.l2cachesize")  : l2);
+    const u32 l2_1_cpus = static_cast<u32>(sysctl_u64("hw.perflevel1.cpusperl2"));
+    const bool hybrid = perf0 && perf1 && perf0 < n;
+    for (u32 i = 0; i < n; ++i) {
+        const bool is_p = hybrid && i < perf0;
+        out.caches.push_back({1ull << i, 1, 8, 2, line, is_p ? l1d0 : l1d1});
+        out.caches.push_back({1ull << i, 1, 8, 1, line, is_p ? l1i0 : l1i1});
+    }
+    if (hybrid) {
+        auto add_l2 = [&](u32 start, u32 end, u32 step, u32 size) {
+            if (!step) step = end - start;
+            for (u32 s = start; s < end; s += step) {
+                u64 mask = 0;
+                for (u32 i = s; i < std::min(end, s + step) && i < 64; ++i) mask |= 1ull << i;
+                if (mask) out.caches.push_back({mask, 2, 16, 0, line, size});
+            }
+        };
+        add_l2(0, std::min(perf0, n), l2_0_cpus, l2_0);
+        add_l2(perf0, n, l2_1_cpus, l2_1);
+    } else {
+        out.caches.push_back({all_mask, 2, 16, 0, line, l2});
+    }
+    return out;
+#else
     CpuInfoText info = parse_cpuinfo();
     out.implementer = info.first.implementer;
     out.part = info.first.part;
@@ -342,7 +416,7 @@ HostCpuInfo build_cpu() {
     }
 
     // Caches from sysfs, shared by their shared_cpu_list.
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
     u64 ctr = 0;
     __asm__("mrs %0, ctr_el0" : "=r"(ctr));
     const u32 default_line_i = 4u << (ctr & 15), default_line_d = 4u << ((ctr >> 16) & 15);
@@ -385,10 +459,37 @@ HostCpuInfo build_cpu() {
         out.caches.push_back({all_mask, 3, 16, 0, static_cast<u16>(default_line_d), 4 << 20});
     }
     return out;
+#endif
 }
 
 HostSystemInfo build_system() {
     HostSystemInfo out;
+#if defined(__APPLE__)
+    auto sysctl_str = [](const char* name) -> std::string {
+        size_t sz = 0;
+        if (sysctlbyname(name, nullptr, &sz, nullptr, 0) != 0 || sz == 0) return {};
+        std::string s(sz, '\0');
+        if (sysctlbyname(name, s.data(), &sz, nullptr, 0) != 0) return {};
+        while (!s.empty() && s.back() == '\0') s.pop_back();
+        return s;
+    };
+    out.manufacturer = "Apple Inc.";
+    out.model = sysctl_str("hw.model");
+    if (out.model.empty()) out.model = "Apple Silicon Mac";
+    out.board_manufacturer = out.manufacturer;
+    out.board_product = out.model;
+    std::string osver = sysctl_str("kern.osproductversion");
+    out.bios_vendor = out.manufacturer;
+    out.bios_version = osver.empty() ? "macOS" : ("macOS " + osver);
+    out.version = out.bios_version;
+    out.family = "Mac";
+    struct statvfs st{};
+    if (statvfs("/", &st) == 0) {
+        out.storage_total = u64(st.f_blocks) * st.f_frsize;
+        out.storage_available = u64(st.f_bavail) * st.f_frsize;
+    }
+    return out;
+#else
     auto prop_or = [](std::initializer_list<const char*> props, std::initializer_list<const char*> files, const char* fallback) {
         for (const char* p : props)
             if (std::string v = property(p); !v.empty()) return v;
@@ -441,6 +542,7 @@ HostSystemInfo build_system() {
         out.storage_available = u64(st.f_bavail) * st.f_frsize;
     }
     return out;
+#endif
 }
 
 }  // namespace

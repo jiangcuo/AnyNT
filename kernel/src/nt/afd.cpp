@@ -3,6 +3,9 @@
 // status block, the event, an APC, and a packet to the file's completion port.
 //
 // Lock order: net_mutex(), then wait_mutex().
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
 #include "afd.hpp"
 
 #include <arpa/inet.h>
@@ -15,23 +18,30 @@
 #include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
+#if defined(__linux__)
 #include <sys/eventfd.h>
+#elif defined(__APPLE__)
+#include <sys/event.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <functional>
 #include <list>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 #include "../boot.hpp"
 #include "../log.hpp"
 #include "../object.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
 #include "../vm.hpp"
@@ -50,12 +60,18 @@ constexpr NTSTATUS S_PENDING = 0x103, S_CANCELLED = 0xC0000120, S_NOT_READY = 0x
                    S_REFUSED = 0xC0000236, S_RESET = 0xC000020D, S_IO_TIMEOUT = 0xC00000B5, S_INVALID_CONNECTION = 0xC0000140,
                    S_SHUT_DOWN = 0xC00000B0;
 
+inline u64 next_endpoint_id() {
+    static std::atomic<u64> seq{1};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct Endpoint {
     ~Endpoint() {
         if (listed >= 0) unlist();
         for (auto& [seq, fd] : accepted) ::close(fd);
         if (fd >= 0) ::close(fd);
     }
+    u64 id = next_endpoint_id();
     int fd = -1;
     int family = AF_INET, type = SOCK_STREAM, proto = 0;  // the host's
     bool bound = false, listening = false, connected = false, nonblocking = false, connecting = false;
@@ -75,6 +91,7 @@ struct Endpoint {
     u32 mask = 0;
     u32 recorded = 0;   // happened and not yet enumerated
     u32 silenced = 0;   // recorded; again only after the call that re-enables it
+    bool select_dirty = false;
     NTSTATUS status[13] = {};
 
     bool stream() const { return type == SOCK_STREAM; }
@@ -142,15 +159,32 @@ struct Request {
     Clock::time_point deadline;
     // Tries once; true when the request is finished. `end`: it has to finish now, with this status.
     std::function<bool(NTSTATUS& s, u64& info, NTSTATUS end)> attempt;
+    bool sync_wait = false;
+    bool try_once = false;
     bool done = false;
     NTSTATUS result = 0;
 };
+
+#ifdef POLLRDHUP
+constexpr short kPollRdhup = POLLRDHUP;
+#else
+constexpr short kPollRdhup = 0;
+#endif
+#ifdef TCP_KEEPIDLE
+constexpr int kTcpKeepIdle = TCP_KEEPIDLE;
+#elif defined(TCP_KEEPALIVE)
+constexpr int kTcpKeepIdle = TCP_KEEPALIVE;
+#endif
 
 struct Net {
     std::recursive_mutex mu;  // recursive: what is done under it may let go of a file for good, see afd_closed()
     std::list<std::shared_ptr<Request>> requests;
     std::vector<std::weak_ptr<Endpoint>> selects;
     int wake = -1;
+#if defined(__APPLE__)
+    int wake_w = -1;
+    int kq = -1;
+#endif
     bool started = false;
 };
 
@@ -194,6 +228,9 @@ bool address_in(u64 p, sockaddr_storage& a, socklen_t& len) {
     else if (fam == kWinInet6) len = sizeof(sockaddr_in6);
     else return false;
     std::memcpy(&a, gp<void>(p), len);
+#if defined(__APPLE__)
+    a.ss_len = static_cast<u8>(len);
+#endif
     a.ss_family = fam == kWinInet6 ? AF_INET6 : AF_INET;
     return true;
 }
@@ -224,7 +261,12 @@ void from_name_server(sockaddr_storage& a, int sock_type) {
 u32 address_out(const sockaddr_storage& a, u64 p, u32 room) {
     u32 n = a.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
     sockaddr_storage b = a;
+#if defined(__APPLE__)
+    const u16 fam = a.ss_family == AF_INET6 ? kWinInet6 : 2;
+    std::memcpy(&b, &fam, 2);
+#else
     b.ss_family = a.ss_family == AF_INET6 ? kWinInet6 : 2;
+#endif
     if (a.ss_family != AF_INET6) std::memset(reinterpret_cast<char*>(&b) + 8, 0, 8);
     if (p) std::memcpy(gp<void>(p), &b, std::min(n, room));
     return std::min(n, room);
@@ -261,9 +303,9 @@ void finish(Request& r, NTSTATUS s, u64 info) {  // net_mutex may be held, wait_
     r.done = true;
     r.result = s;
     if (r.apc) return wake_waiters();
-    // The event and the port have woken theirs. Not everyone: a service's threads all wait, and its sockets are busy.
+    // The event and the port have woken theirs. Only wake wait_cv() when a synchronous submit() is waiting on r.done.
     if (f && !skip_event) wake_object(*f);
-    wait_cv().notify_all();
+    if (r.sync_wait) wait_cv().notify_all();
 }
 
 // ---- state of a socket as events ------------------------------------------------------------
@@ -282,7 +324,7 @@ u32 current_events(Endpoint& ep, u32 want, NTSTATUS& status) {
     }
     if (ep.stream() && !ep.listening && !ep.connected) return 0;
     if (ep.connected && ep.stream()) got |= want & EV_CONNECT;
-    pollfd p{ep.fd, POLLIN | POLLOUT | POLLPRI | POLLRDHUP, 0};
+    pollfd p{ep.fd, static_cast<short>(POLLIN | POLLOUT | POLLPRI | kPollRdhup), 0};
     if (::poll(&p, 1, 0) < 0) return got;
     if (ep.listening) {
         if ((p.revents & POLLIN) || !ep.accepted.empty()) got |= want & EV_ACCEPT;
@@ -290,7 +332,7 @@ u32 current_events(Endpoint& ep, u32 want, NTSTATUS& status) {
     }
     if ((p.revents & POLLOUT) && !(p.revents & POLLERR)) got |= want & EV_SEND;
     if (p.revents & POLLPRI) got |= want & EV_OOB;
-    if (p.revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) {
+    if (p.revents & (POLLIN | POLLHUP | POLLERR | kPollRdhup)) {
         char b;
         ssize_t n = ep.stream() ? ::recv(ep.fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) : 1;
         if (n > 0 && (p.revents & POLLIN)) got |= want & EV_RECEIVE;
@@ -307,7 +349,7 @@ short poll_bits(const Endpoint& ep, u32 events) {
     if (ep.closed || ep.fd < 0) return 0;
     if (ep.stream() && !ep.listening && !ep.connected) return 0;  // Linux calls an idle socket hung up
     short b = 0;
-    if (events & (EV_RECEIVE | EV_DISCONNECT | EV_ABORT | EV_ACCEPT)) b |= POLLIN | POLLRDHUP;
+    if (events & (EV_RECEIVE | EV_DISCONNECT | EV_ABORT | EV_ACCEPT)) b |= static_cast<short>(POLLIN | kPollRdhup);
     if (events & EV_SEND) b |= POLLOUT;
     if (events & EV_OOB) b |= POLLPRI;
     return b;
@@ -315,6 +357,7 @@ short poll_bits(const Endpoint& ep, u32 events) {
 
 int event_bit(u32 e) { return __builtin_ctz(e); }
 
+#if !defined(__APPLE__)
 // Records what happened for WSAEventSelect. net().mu held.
 bool update_select(Endpoint& ep) {
     if (!ep.mask || !ep.event || ep.closed) return false;
@@ -330,15 +373,369 @@ bool update_select(Endpoint& ep) {
     ep.event->set(true);
     return true;
 }
+#endif
 
 void rearm(Endpoint& ep, u32 events);
 
 // ---- the network thread --------------------------------------------------------------------
 
 void wake_net() {
+#if defined(__APPLE__)
+    char b = 1;
+    if (net().wake_w >= 0) (void)!::write(net().wake_w, &b, 1);
+#else
     if (net().wake >= 0) eventfd_write(net().wake, 1);
+#endif
 }
 
+#if defined(__APPLE__)
+struct KqReady {
+    bool has_read = false;
+    bool has_write = false;
+    bool has_oob = false;
+    bool read_eof = false;
+    bool write_eof = false;
+    int64_t read_bytes = 0;
+    u32 fflags = 0;
+};
+
+// Fast event classification from a live kevent result (avoids extra poll(0) and recv(MSG_PEEK) syscalls).
+u32 kq_events_of(Endpoint& ep, u32 want, const KqReady& ri, NTSTATUS& status) {
+    status = st::SUCCESS;
+    if (ep.closed) return EV_LOCAL_CLOSE;
+    if (ep.connect_status) {
+        if (want & EV_CONNECT_FAIL) {
+            status = ep.connect_status;
+            return EV_CONNECT_FAIL;
+        }
+        return 0;
+    }
+    if (ep.stream() && !ep.listening && !ep.connected) return 0;
+    u32 got = 0;
+    if (ep.connected && ep.stream()) got |= want & EV_CONNECT;
+    if (ep.listening) {
+        if ((ri.has_read && ri.read_bytes > 0) || !ep.accepted.empty()) got |= want & EV_ACCEPT;
+        return got;
+    }
+    if (ri.has_write && !(ri.write_eof && ri.fflags)) got |= want & EV_SEND;
+    if (ri.has_oob) got |= want & EV_OOB;
+    if (ri.has_read) {
+        if (ri.read_bytes > 0) {
+            got |= want & EV_RECEIVE;
+        } else if (ri.read_eof) {
+            if (ri.fflags) {
+                status = net_status(static_cast<int>(ri.fflags));
+                got |= want & EV_ABORT;
+            } else if (ep.stream()) {
+                got |= want & EV_DISCONNECT;
+            }
+        }
+    }
+    if (ri.write_eof && ri.fflags && !(got & EV_ABORT)) {
+        status = net_status(static_cast<int>(ri.fflags));
+        got |= want & EV_ABORT;
+    }
+    return got;
+}
+
+bool update_select_kq(Endpoint& ep, const KqReady* ri) {
+    if (!ep.mask || !ep.event || ep.closed) return false;
+    u32 open = ep.mask & ~ep.silenced;
+    if (!open) return false;
+    NTSTATUS s = st::SUCCESS;
+    u32 now = (ri ? kq_events_of(ep, open, *ri, s) : current_events(ep, open, s)) & open;
+    if (!now) return false;
+    for (u32 e = now; e; e &= e - 1) ep.status[event_bit(e)] = (e & -e) & (EV_ABORT | EV_CONNECT_FAIL) ? s : st::SUCCESS;
+    ep.recorded |= now;
+    ep.silenced |= now;
+    std::lock_guard lk(wait_mutex());
+    ep.event->set(true);
+    return true;
+}
+
+u8 kq_bits_of(short ev) {
+    u8 b = 0;
+    if (ev & (POLLIN | kPollRdhup)) b |= 1;
+    if (ev & POLLOUT) b |= 2;
+    if (ev & POLLPRI) b |= 4;
+    return b;
+}
+
+bool kq_matches(short ev, const KqReady& ri) {
+    if ((ev & (POLLIN | kPollRdhup)) && (ri.has_read || ri.read_eof || ri.write_eof)) return true;
+    if ((ev & POLLOUT) && (ri.has_write || ri.write_eof || ri.read_eof)) return true;
+    if ((ev & POLLPRI) && ri.has_oob) return true;
+    return false;
+}
+
+void* net_main(void*) {
+    Net& n = net();
+    struct KqTrack {
+        u64 ep_id = 0;
+        u8 mask = 0;     // bit 0: READ, bit 1: WRITE, bit 2: EXCEPT
+        u8 cleared = 0;  // filters temporarily armed with EV_CLEAR after unconsumed ready event
+    };
+    std::unordered_map<int, KqTrack> tracked;
+    std::unordered_map<int, KqTrack> desired;
+    std::unordered_map<u64, KqReady> ready_map;
+    std::vector<struct kevent> changes;
+    constexpr int kMaxEvents = 128;
+    struct kevent events[kMaxEvents];
+    int idle_spins = 0;
+
+    auto push_change = [&](int fd, int16_t filter, uint16_t flags, uint32_t fflags, u64 ep_id) {
+        struct kevent ev{};
+        EV_SET(&ev, static_cast<uintptr_t>(fd), filter, flags, fflags, 0, reinterpret_cast<void*>(ep_id));
+        changes.push_back(ev);
+    };
+
+    for (;;) {
+        desired.clear();
+        changes.clear();
+        bool timed = false;
+        bool has_immediate = false;
+        Clock::time_point next;
+        {
+            std::lock_guard lk(n.mu);
+            auto want_fd = [&](int fd, u64 ep_id, u8 bits) {
+                if (fd < 0 || !bits) return;
+                auto& d = desired[fd];
+                if (d.ep_id != ep_id) {
+                    d.ep_id = ep_id;
+                    d.mask = bits;
+                } else {
+                    d.mask |= bits;
+                }
+            };
+            for (auto& r : n.requests) {
+                if (r->ep) {
+                    if (r->ep->closed) {
+                        has_immediate = true;
+                    } else if (r->events && r->ep->fd >= 0) {
+                        want_fd(r->ep->fd, r->ep->id, kq_bits_of(r->events));
+                    }
+                    if (r->try_once) has_immediate = true;
+                }
+                for (auto& [ep, ev] : r->others) {
+                    if (ep->closed || ep->select_dirty) {
+                        has_immediate = true;
+                    } else if (short b = poll_bits(*ep, static_cast<u16>(ev))) {
+                        want_fd(ep->fd, ep->id, kq_bits_of(b));
+                    }
+                }
+                if (r->timed && (!timed || r->deadline < next)) next = r->deadline, timed = true;
+            }
+            std::erase_if(n.selects, [](auto& w) { auto e = w.lock(); return !e || !e->mask || e->closed; });
+            for (auto& w : n.selects) {
+                if (auto e = w.lock()) {
+                    if (e->select_dirty) has_immediate = true;
+                    if (short b = poll_bits(*e, e->mask & ~e->silenced)) want_fd(e->fd, e->id, kq_bits_of(b));
+                }
+            }
+        }
+
+        // Diff tracked vs desired into incremental EV_DELETE / EV_ADD changes.
+        for (auto it = tracked.begin(); it != tracked.end();) {
+            const int fd = it->first;
+            const KqTrack& old = it->second;
+            auto dit = desired.find(fd);
+            if (dit == desired.end() || dit->second.ep_id != old.ep_id) {
+                if (old.mask & 1) push_change(fd, EVFILT_READ, EV_DELETE, 0, 0);
+                if (old.mask & 2) push_change(fd, EVFILT_WRITE, EV_DELETE, 0, 0);
+                if (old.mask & 4) push_change(fd, EVFILT_EXCEPT, EV_DELETE, 0, 0);
+                it = tracked.erase(it);
+            } else {
+                const u8 del = old.mask & ~dit->second.mask;
+                if (del & 1) push_change(fd, EVFILT_READ, EV_DELETE, 0, 0);
+                if (del & 2) push_change(fd, EVFILT_WRITE, EV_DELETE, 0, 0);
+                if (del & 4) push_change(fd, EVFILT_EXCEPT, EV_DELETE, 0, 0);
+                it->second.mask &= dit->second.mask;
+                it->second.cleared &= dit->second.mask;
+                ++it;
+            }
+        }
+        for (const auto& [fd, want] : desired) {
+            auto& tr = tracked[fd];
+            const u8 have = (tr.ep_id == want.ep_id) ? tr.mask : 0;
+            const u8 add = want.mask & ~have;
+            if (add & 1) push_change(fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, want.ep_id);
+            if (add & 2) push_change(fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, want.ep_id);
+            if (add & 4) push_change(fd, EVFILT_EXCEPT, EV_ADD | EV_ENABLE, NOTE_OOB, want.ep_id);
+            tr.ep_id = want.ep_id;
+            tr.mask = want.mask;
+        }
+
+        // Flush oversized changelists with EV_RECEIPT so no ready socket events are consumed or dropped.
+        size_t change_off = 0;
+        while (changes.size() - change_off > 64) {
+            struct kevent batch[64];
+            for (int i = 0; i < 64; ++i) {
+                batch[i] = changes[change_off + i];
+                batch[i].flags |= EV_RECEIPT;
+            }
+            struct kevent receipts[64];
+            (void)::kevent(n.kq, batch, 64, receipts, 64, nullptr);
+            change_off += 64;
+        }
+
+        timespec ts{};
+        const timespec* tsp = nullptr;
+        if (has_immediate) {
+            ts = {0, 0};
+            tsp = &ts;
+        } else if (timed) {
+            auto left_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next - Clock::now()).count();
+            left_ns = std::clamp<int64_t>(left_ns, 0, 3600'000'000'000ll);
+            ts.tv_sec = static_cast<time_t>(left_ns / 1000'000'000ll);
+            ts.tv_nsec = static_cast<long>(left_ns % 1000'000'000ll);
+            tsp = &ts;
+        }
+
+        int nev = ::kevent(n.kq, changes.data() + change_off, static_cast<int>(changes.size() - change_off),
+                           events, kMaxEvents, tsp);
+        bool woken = false;
+        int sock_events = 0;
+        ready_map.clear();
+        for (int i = 0; i < nev; ++i) {
+            const struct kevent& ev = events[i];
+            if (ev.flags & EV_ERROR) continue;
+            if (ev.udata == nullptr && static_cast<int>(ev.ident) == n.wake) {
+                woken = true;
+                char drain[64];
+                while (::read(n.wake, drain, sizeof drain) > 0) {}
+                continue;
+            }
+            ++sock_events;
+            const u64 ep_id = reinterpret_cast<u64>(ev.udata);
+            KqReady& ri = ready_map[ep_id];
+            if (ev.filter == EVFILT_READ) {
+                ri.has_read = true;
+                ri.read_bytes = ev.data;
+                if (ev.flags & EV_EOF) ri.read_eof = true;
+                if (ev.fflags) ri.fflags = ev.fflags;
+            } else if (ev.filter == EVFILT_WRITE) {
+                ri.has_write = true;
+                if (ev.flags & EV_EOF) ri.write_eof = true;
+                if (ev.fflags) ri.fflags = ev.fflags;
+            } else if (ev.filter == EVFILT_EXCEPT) {
+                ri.has_oob = true;
+            }
+        }
+
+        // If woken by a new submit/rearm/close, restore any temporarily EV_CLEAR-disarmed filters to level-triggered.
+        if (woken) {
+            for (auto& [fd, tr] : tracked) {
+                if (!tr.cleared) continue;
+                struct kevent rchg[3];
+                int rn = 0;
+                if (tr.cleared & 1) EV_SET(&rchg[rn++], static_cast<uintptr_t>(fd), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, reinterpret_cast<void*>(tr.ep_id));
+                if (tr.cleared & 2) EV_SET(&rchg[rn++], static_cast<uintptr_t>(fd), EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, reinterpret_cast<void*>(tr.ep_id));
+                if (tr.cleared & 4) EV_SET(&rchg[rn++], static_cast<uintptr_t>(fd), EVFILT_EXCEPT, EV_ADD | EV_ENABLE, NOTE_OOB, 0, reinterpret_cast<void*>(tr.ep_id));
+                tr.cleared = 0;
+                if (rn > 0) {
+                    timespec zero{0, 0};
+                    struct kevent dummy[4];
+                    (void)::kevent(n.kq, rchg, rn, dummy, 4, &zero);
+                }
+            }
+        }
+
+        bool progress = false;
+        std::vector<std::shared_ptr<Request>> gone;  // released outside the lock
+        {
+            std::lock_guard lk(n.mu);
+            auto now = Clock::now();
+            std::vector<std::pair<Endpoint*, short>> blocked;  // requests of one direction keep their order
+            std::vector<std::pair<Endpoint*, short>> unblocked;
+            for (auto it = n.requests.begin(); it != n.requests.end();) {
+                auto& r = *it;
+                NTSTATUS s = st::SUCCESS;
+                u64 info = 0;
+                NTSTATUS end = r->ep && r->ep->closed ? S_CANCELLED : r->timed && now >= r->deadline ? st::TIMEOUT : 0;
+                std::pair<Endpoint*, short> key{r->ep.get(), r->events};
+                bool wait = !end && r->ep && r->events && std::find(blocked.begin(), blocked.end(), key) != blocked.end();
+                bool eligible = end != 0 || r->try_once;
+                if (!eligible && r->ep && r->events) {
+                    if (std::find(unblocked.begin(), unblocked.end(), key) != unblocked.end()) {
+                        eligible = true;
+                    } else if (auto rit = ready_map.find(r->ep->id); rit != ready_map.end() && kq_matches(r->events, rit->second)) {
+                        eligible = true;
+                    }
+                }
+                if (!eligible && !r->others.empty()) {
+                    for (auto& [ep, ev] : r->others) {
+                        if (ep->closed || ep->select_dirty || ready_map.find(ep->id) != ready_map.end()) {
+                            eligible = true;
+                            break;
+                        }
+                    }
+                }
+                if (!wait && eligible) {
+                    r->try_once = false;
+                    if (r->attempt(s, info, end)) {
+                        finish(*r, s, info);
+                        gone.push_back(r);
+                        if (r->ep && r->events) unblocked.push_back(key);
+                        it = n.requests.erase(it);
+                        progress = true;
+                        continue;
+                    }
+                }
+                if (r->ep && r->events) blocked.push_back(key);
+                ++it;
+            }
+            for (auto& w : n.selects) {
+                if (auto e = w.lock()) {
+                    auto rit = ready_map.find(e->id);
+                    const bool dirty = e->select_dirty;
+                    if (dirty || rit != ready_map.end()) {
+                        e->select_dirty = false;
+                        // When select_dirty is set (e.g. just armed/connected), run full current_events if no kevent data.
+                        progress |= update_select_kq(*e, (!dirty && rit != ready_map.end()) ? &rit->second : nullptr);
+                    }
+                }
+            }
+            // Clear select_dirty on any AFD_POLL endpoints not present in n.selects so we don't spin has_immediate.
+            for (auto& r : n.requests)
+                for (auto& [ep, ev] : r->others)
+                    ep->select_dirty = false;
+        }
+
+        // If kevent returned socket readiness that no request/select consumed (e.g. unasked-for EV_EOF),
+        // switch ONLY those unconsumed (fd, filter) entries to EV_CLEAR so all other sockets keep waking with 0ms latency.
+        if (sock_events > 0 && !woken && !progress) {
+            std::vector<struct kevent> disarm;
+            for (int i = 0; i < nev; ++i) {
+                const struct kevent& ev = events[i];
+                if ((ev.flags & EV_ERROR) || (ev.udata == nullptr && static_cast<int>(ev.ident) == n.wake)) continue;
+                const int fd = static_cast<int>(ev.ident);
+                auto tit = tracked.find(fd);
+                if (tit == tracked.end()) continue;
+                const u8 bit = ev.filter == EVFILT_READ ? 1 : ev.filter == EVFILT_WRITE ? 2 : ev.filter == EVFILT_EXCEPT ? 4 : 0;
+                if (!bit || (tit->second.cleared & bit)) continue;
+                tit->second.cleared |= bit;
+                struct kevent d{};
+                EV_SET(&d, ev.ident, ev.filter, EV_ADD | EV_ENABLE | EV_CLEAR, ev.filter == EVFILT_EXCEPT ? NOTE_OOB : 0, 0, ev.udata);
+                disarm.push_back(d);
+            }
+            if (!disarm.empty()) {
+                timespec zero{0, 0};
+                struct kevent dummy[64];
+                (void)::kevent(n.kq, disarm.data(), static_cast<int>(std::min<size_t>(disarm.size(), 64)), dummy, 64, &zero);
+            }
+            if (++idle_spins > 2) {
+                // Interruptible 1ms guard on n.wake only (never blocks new submit/wake_net).
+                pollfd wfd{n.wake, POLLIN, 0};
+                (void)::poll(&wfd, 1, 1);
+                idle_spins = 0;
+            }
+        } else {
+            idle_spins = 0;
+        }
+    }
+    return nullptr;
+}
+#else
 void* net_main(void*) {
     Net& n = net();
     std::vector<pollfd> fds;
@@ -396,17 +793,34 @@ void* net_main(void*) {
             for (auto& w : n.selects)
                 if (auto e = w.lock()) progress |= update_select(*e);
         }
-        // Something the host calls ready and nobody could use: do not spin on it.
-        if (ready > 0 && !woken && !progress) ::usleep(5000);
+        // Something the host calls ready and nobody could use: wakeable 1ms pause on n.wake instead of uninterruptible sleep.
+        if (ready > 0 && !woken && !progress) {
+            pollfd wfd{n.wake, POLLIN, 0};
+            (void)::poll(&wfd, 1, 1);
+        }
     }
     return nullptr;
 }
+#endif
 
 void start_net() {  // net().mu held
     Net& n = net();
     if (!n.started) {
         n.started = true;
+#if defined(__APPLE__)
+        n.kq = ::kqueue();
+        if (n.kq < 0) fatal("cannot create kqueue for network thread");
+        set_fd_cloexec(n.kq);
+        int p[2];
+        if (pipe_cloexec(p, true) == 0) {
+            n.wake = p[0], n.wake_w = p[1];
+            struct kevent ev{};
+            EV_SET(&ev, static_cast<uintptr_t>(n.wake), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+            (void)::kevent(n.kq, &ev, 1, nullptr, 0, nullptr);
+        }
+#else
         n.wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+#endif
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -420,6 +834,7 @@ void start_net() {  // net().mu held
 void rearm(Endpoint& ep, u32 events) {
     if (!(ep.silenced & events)) return;
     ep.silenced &= ~events;
+    ep.select_dirty = true;
     if (ep.mask) wake_net();
 }
 
@@ -476,6 +891,8 @@ NTSTATUS submit(const Io& io, const std::shared_ptr<Request>& r, bool may_wait) 
         }
         if (!may_wait) return S_NOT_READY;
         if (!io.f->synchronous()) r->iosb.pend();
+        else r->sync_wait = true;
+        if (behind) r->try_once = true;
         n.requests.push_back(r);
         start_net();
     }
@@ -498,14 +915,22 @@ NTSTATUS done(const Io& io, NTSTATUS s, u64 info = 0) {
 
 struct Buffers {
     std::vector<iovec> v;
+    std::vector<u64> va;  // original guest VAs (matching v[], distinct from host iov_base when g_wow32_base != 0)
     size_t total = 0;
+    void add(u64 guest_addr, size_t len) {
+        v.push_back({gp<void>(guest_addr), len});
+        va.push_back(guest_addr);
+        total += len;
+    }
     void skip(size_t n) {
         size_t i = 0;
         while (i < v.size() && n >= v[i].iov_len) n -= v[i++].iov_len;
         v.erase(v.begin(), v.begin() + static_cast<long>(i));
+        va.erase(va.begin(), va.begin() + static_cast<long>(i));
         if (n && !v.empty()) {
             v[0].iov_base = static_cast<char*>(v[0].iov_base) + n;
             v[0].iov_len -= n;
+            va[0] += n;
         }
     }
 };
@@ -523,8 +948,7 @@ Buffers buffers_of(u64 array, u32 count) {  // WSABUF {ULONG len; CHAR* buf}
     for (u32 i = 0; i < count && i < IOV_MAX; ++i) {
         const Fields one{array + (g_wow ? 8ull : 16ull) * i};
         const u32 len = one.dword(0, 0);
-        b.v.push_back({gp<void>(one.word(8, 4)), len});
-        b.total += len;
+        b.add(one.word(8, 4), len);
     }
     return b;
 }
@@ -558,8 +982,29 @@ NTSTATUS receive(const Io& io, Receive rx, bool may_wait) {
         }
         sockaddr_storage from{};
         msghdr m{};
+#if defined(POCKETNT_DARWIN_A64JIT)
+        bool bounce = false;
+        for (size_t i = 0; i < rx.b.v.size(); ++i) {
+            if (rx.b.v[i].iov_len && vm_needs_bounce(rx.b.va[i], rx.b.v[i].iov_len, true)) {
+                bounce = true;
+                break;
+            }
+        }
+        std::vector<u8> tmp;
+        iovec bounce_iv{};
+        if (bounce) {
+            tmp.resize(rx.b.total);
+            bounce_iv = {tmp.data(), tmp.size()};
+            m.msg_iov = &bounce_iv;
+            m.msg_iovlen = 1;
+        } else {
+            m.msg_iov = rx.b.v.data();
+            m.msg_iovlen = rx.b.v.size();
+        }
+#else
         m.msg_iov = rx.b.v.data();
         m.msg_iovlen = rx.b.v.size();
+#endif
         m.msg_name = &from;
         m.msg_namelen = sizeof from;
         alignas(cmsghdr) char control[256];
@@ -570,6 +1015,21 @@ NTSTATUS receive(const Io& io, Receive rx, bool may_wait) {
             s = net_status(errno);
             return true;
         }
+#if defined(POCKETNT_DARWIN_A64JIT)
+        if (bounce && n > 0) {
+            size_t rem = static_cast<size_t>(n), off = 0;
+            for (size_t i = 0; i < rx.b.v.size(); ++i) {
+                if (!rem) break;
+                size_t chunk = std::min(rem, rx.b.v[i].iov_len);
+                if (chunk && !vm_copy_to_guest(rx.b.va[i], tmp.data() + off, chunk)) {
+                    s = st::ACCESS_VIOLATION;
+                    return true;
+                }
+                off += chunk;
+                rem -= chunk;
+            }
+        }
+#endif
         info = static_cast<u64>(n);
         if (m.msg_flags & MSG_TRUNC) s = S_BUFFER_OVERFLOW;
         if (rx.address && m.msg_namelen) {
@@ -638,10 +1098,41 @@ NTSTATUS transmit(const Io& io, Buffers b, u32 flags, u64 to, bool may_wait) {
         }
         for (;;) {
             msghdr m{};
+#if defined(POCKETNT_DARWIN_A64JIT)
+            bool bounce = false;
+            for (size_t i = 0; i < b.v.size(); ++i) {
+                if (b.v[i].iov_len && vm_needs_bounce(b.va[i], b.v[i].iov_len, false)) {
+                    bounce = true;
+                    break;
+                }
+            }
+            std::vector<u8> tmp;
+            iovec bounce_iv{};
+            if (bounce) {
+                tmp.resize(left);
+                size_t off = 0;
+                for (size_t i = 0; i < b.v.size(); ++i) {
+                    size_t chunk = std::min(b.v[i].iov_len, tmp.size() - off);
+                    if (chunk && !vm_copy_from_guest(tmp.data() + off, b.va[i], chunk)) {
+                        s = st::ACCESS_VIOLATION;
+                        info = sent;
+                        return true;
+                    }
+                    off += chunk;
+                }
+                bounce_iv = {tmp.data(), tmp.size()};
+                m.msg_iov = &bounce_iv;
+                m.msg_iovlen = 1;
+            } else {
+                m.msg_iov = b.v.data();
+                m.msg_iovlen = b.v.size();
+            }
+#else
             m.msg_iov = b.v.data();
             m.msg_iovlen = b.v.size();
+#endif
             if (len) m.msg_name = &a, m.msg_namelen = len;
-            ssize_t n = ::sendmsg(ep->fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL | (flags & 0x20 ? MSG_OOB : 0));
+            ssize_t n = sendmsg_nosig(ep->fd, &m, MSG_DONTWAIT | (flags & 0x20 ? MSG_OOB : 0));
             if (len) PN_TRACE("    fd %d sends to %s: %zd", ep->fd, address_text(a).c_str(), n);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) {
@@ -702,6 +1193,7 @@ NTSTATUS connect_to(const Io& io, const std::shared_ptr<Endpoint>& ep, u64 addre
         }
         ep->connecting = false;
         ep->silenced &= ~(EV_CONNECT | EV_CONNECT_FAIL);
+        ep->select_dirty = true;
         s = net_status(e);
         if (e) {
             PN_INFO("[net] connect to %s: %s", address_text(a).c_str(), strerror(e));
@@ -712,9 +1204,38 @@ NTSTATUS connect_to(const Io& io, const std::shared_ptr<Endpoint>& ep, u64 addre
         ep->list();
         if (first.total) {  // ConnectEx's data
             msghdr m{};
+#if defined(POCKETNT_DARWIN_A64JIT)
+            bool bounce = false;
+            for (size_t i = 0; i < first.v.size(); ++i) {
+                if (first.v[i].iov_len && vm_needs_bounce(first.va[i], first.v[i].iov_len, false)) {
+                    bounce = true;
+                    break;
+                }
+            }
+            std::vector<u8> tmp;
+            iovec bounce_iv{};
+            if (bounce) {
+                tmp.resize(first.total);
+                size_t off = 0;
+                for (size_t i = 0; i < first.v.size(); ++i) {
+                    if (first.v[i].iov_len && !vm_copy_from_guest(tmp.data() + off, first.va[i], first.v[i].iov_len)) {
+                        s = st::ACCESS_VIOLATION;
+                        return true;
+                    }
+                    off += first.v[i].iov_len;
+                }
+                bounce_iv = {tmp.data(), tmp.size()};
+                m.msg_iov = &bounce_iv;
+                m.msg_iovlen = 1;
+            } else {
+                m.msg_iov = first.v.data();
+                m.msg_iovlen = first.v.size();
+            }
+#else
             m.msg_iov = first.v.data();
             m.msg_iovlen = first.v.size();
-            ssize_t n = ::sendmsg(ep->fd, &m, MSG_NOSIGNAL);
+#endif
+            ssize_t n = sendmsg_nosig(ep->fd, &m, 0);
             info = n > 0 ? static_cast<u64>(n) : 0;
         }
         return true;
@@ -726,7 +1247,7 @@ NTSTATUS connect_to(const Io& io, const std::shared_ptr<Endpoint>& ep, u64 addre
 
 int accept_one(Endpoint& ep, sockaddr_storage& from) {
     socklen_t len = sizeof from;
-    return ::accept4(ep.fd, reinterpret_cast<sockaddr*>(&from), &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    return accept_cloexec(ep.fd, reinterpret_cast<sockaddr*>(&from), &len, true);
 }
 
 void give_connection(File& f, int fd) {  // the socket that was opened for it becomes the connection
@@ -734,11 +1255,18 @@ void give_connection(File& f, int fd) {  // the socket that was opened for it be
     if (e.fd < 0) {
         e.fd = fd;
     } else {
+#if defined(__APPLE__)
+        ::dup2(fd, e.fd);
+        set_fd_cloexec(e.fd);
+#else
         dup3(fd, e.fd, O_CLOEXEC);
+#endif
         ::close(fd);
     }
+    e.id = next_endpoint_id();
     f.fd = e.fd;
     e.connected = e.bound = true;
+    e.select_dirty = true;
     e.list();
 }
 
@@ -757,15 +1285,22 @@ const Option kOptions[] = {
     {0xFFFF, 0x1006, SOL_SOCKET, SO_RCVTIMEO},   {0xFFFF, 0x1007, SOL_SOCKET, SO_ERROR},
     {0xFFFF, 0x1008, SOL_SOCKET, SO_TYPE},
     {0, 3, IPPROTO_IP, IP_TOS},                  {0, 4, IPPROTO_IP, IP_TTL},
+    {0, 9, IPPROTO_IP, IP_MULTICAST_IF},
     {0, 10, IPPROTO_IP, IP_MULTICAST_TTL},       {0, 11, IPPROTO_IP, IP_MULTICAST_LOOP},
     {0, 12, IPPROTO_IP, IP_ADD_MEMBERSHIP},      {0, 13, IPPROTO_IP, IP_DROP_MEMBERSHIP},
+#ifdef IP_DONTFRAG
+    {0, 14, IPPROTO_IP, IP_DONTFRAG},
+#endif
     {0, 19, IPPROTO_IP, IP_PKTINFO},
-    {6, 1, IPPROTO_TCP, TCP_NODELAY},            {6, 3, IPPROTO_TCP, TCP_KEEPIDLE},
+    {6, 1, IPPROTO_TCP, TCP_NODELAY},            {6, 3, IPPROTO_TCP, kTcpKeepIdle},
     {6, 4, IPPROTO_TCP, TCP_MAXSEG},             {6, 16, IPPROTO_TCP, TCP_KEEPCNT},
     {6, 17, IPPROTO_TCP, TCP_KEEPINTVL},
     {41, 4, IPPROTO_IPV6, IPV6_UNICAST_HOPS},    {41, 9, IPPROTO_IPV6, IPV6_MULTICAST_IF},
     {41, 10, IPPROTO_IPV6, IPV6_MULTICAST_HOPS}, {41, 11, IPPROTO_IPV6, IPV6_MULTICAST_LOOP},
     {41, 12, IPPROTO_IPV6, IPV6_JOIN_GROUP},     {41, 13, IPPROTO_IPV6, IPV6_LEAVE_GROUP},
+#ifdef IPV6_DONTFRAG
+    {41, 14, IPPROTO_IPV6, IPV6_DONTFRAG},
+#endif
     {41, 19, IPPROTO_IPV6, IPV6_RECVPKTINFO},    {41, 27, IPPROTO_IPV6, IPV6_V6ONLY},
     {41, 39, IPPROTO_IPV6, IPV6_TCLASS},
 };
@@ -820,7 +1355,7 @@ int preference(sockaddr_storage a, socklen_t len) {
     } else if (!reinterpret_cast<sockaddr_in&>(a).sin_port) {
         reinterpret_cast<sockaddr_in&>(a).sin_port = htons(9);
     }
-    const int s = ::socket(a.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    const int s = socket_cloexec(a.ss_family, SOCK_DGRAM, 0);
     if (s < 0) return rank;
     const bool route = ::connect(s, reinterpret_cast<sockaddr*>(&a), len) == 0;  // sends nothing
     ::close(s);
@@ -835,7 +1370,12 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
     const Option* o = option_of(level, code);
     if (kind == 1) {  // setsockopt
         if (!o) {
-            PN_INFO("[net] setsockopt %x:%x ignored", level, code);
+            if ((level == 0xFFFF && (code == 0x3002 || code == 0x3005 || code == 0x3006 || code == 0x3007)) ||
+                (level == 0 && code == 71)) {
+                PN_TRACE("[net] setsockopt %x:%x ignored", level, code);
+            } else {
+                PN_INFO("[net] setsockopt %x:%x ignored", level, code);
+            }
             return done(io, st::SUCCESS);
         }
         if (o->host_level == SOL_SOCKET && (o->host_name == SO_RCVTIMEO || o->host_name == SO_SNDTIMEO)) {
@@ -854,7 +1394,11 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
         int v = data && data_len >= 4 ? *gp<int>(data) : data && data_len ? *gp<u8>(data) : 0;
         const void* p = data && data_len > 4 ? gp<void>(data) : &v;
         socklen_t n = data && data_len > 4 ? static_cast<socklen_t>(data_len) : sizeof v;
-        if (setsockopt(ep.fd, o->host_level, o->host_name, p, n) != 0) return net_status(errno);
+        if (setsockopt(ep.fd, o->host_level, o->host_name, p, n) != 0) {
+            // Windows allows IP_MULTICAST_IF with an interface index (0.0.0.N); ignore if host rejects it.
+            if (o->host_level == IPPROTO_IP && o->host_name == IP_MULTICAST_IF) return done(io, st::SUCCESS);
+            return net_status(errno);
+        }
 #ifdef SO_REUSEPORT
         // Winsock SO_REUSEADDR allows overlapping active binds (e.g. nginx -s reload and multi-worker);
         // Linux requires SO_REUSEPORT before bind() to allow concurrent LISTEN sockets on the same address.
@@ -892,8 +1436,10 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
         int v = 0;
         socklen_t n = sizeof v;
         if (getsockopt(ep.fd, o->host_level, o->host_name, &v, &n) != 0) return net_status(errno);
+#if defined(__linux__)
         if (o->host_level == SOL_SOCKET && (o->host_name == SO_SNDBUF || o->host_name == SO_RCVBUF))
             v /= 2;  // Linux reports twice what was set
+#endif
         if (o->host_level == SOL_SOCKET && o->host_name == SO_ERROR)
             v = wsa_error(v);
         u32 w = std::min<u32>(out_len, 4);
@@ -906,7 +1452,7 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
             int on = *gp<u32>(data) != 0;
             int idle = std::max<int>(1, *gp<u32>(data + 4) / 1000), every = std::max<int>(1, *gp<u32>(data + 8) / 1000);
             setsockopt(ep.fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
-            setsockopt(ep.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+            setsockopt(ep.fd, IPPROTO_TCP, kTcpKeepIdle, &idle, sizeof idle);
             setsockopt(ep.fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof every);
             return done(io, st::SUCCESS);
         }
@@ -914,7 +1460,7 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
             sockaddr_storage a;
             socklen_t len;
             if (data_len < 16 || !address_in(data, a, len)) return st::INVALID_PARAMETER;
-            int s = ::socket(a.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            int s = socket_cloexec(a.ss_family, SOCK_DGRAM, 0);
             if (!reinterpret_cast<sockaddr_in&>(a).sin_port) reinterpret_cast<sockaddr_in&>(a).sin_port = htons(9);
             int rc = ::connect(s, reinterpret_cast<sockaddr*>(&a), len), e = errno;
             len = sizeof a;
@@ -954,7 +1500,11 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
             return done(io, st::SUCCESS);
         default: break;
     }
-    PN_INFO("[net] ioctl kind %u level %x code %x not supported", kind, level, code);
+    if (code == 0x98000022 || code == 0x9800012c) {
+        PN_TRACE("[net] ioctl kind %u level %x code %x not supported", kind, level, code);
+    } else {
+        PN_INFO("[net] ioctl kind %u level %x code %x not supported", kind, level, code);
+    }
     return st::INVALID_DEVICE_REQUEST;
 }
 
@@ -1031,7 +1581,7 @@ NTSTATUS afd_open(const std::u16string& name, u64 ea, u32 ea_len, std::shared_pt
         }
         // Raw sockets need rights nobody has here; for pings the host has a kind that does not.
         bool icmp = proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6;
-        ep->fd = ::socket(ep->family, (ep->type == SOCK_RAW && icmp ? SOCK_DGRAM : ep->type) | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+        ep->fd = socket_cloexec(ep->family, ep->type == SOCK_RAW && icmp ? SOCK_DGRAM : ep->type, proto, true);
         if (ep->fd < 0) {
             PN_INFO("[net] socket(%d, %d, %d): %s", fam, type, proto, strerror(errno));
             return net_status(errno);
@@ -1087,8 +1637,7 @@ NTSTATUS afd_read_write(Call& c, const std::shared_ptr<File>& f, bool write) {
     if (!f->sock || f->fd < 0) return st::INVALID_DEVICE_REQUEST;
     Io io{c, f, c.arg(1), c.arg(2), c.arg(3), c.arg(4)};
     Buffers b;
-    b.v.push_back({gp<void>(c.arg(5)), c.arg32(6)});
-    b.total = c.arg32(6);
+    b.add(c.arg(5), c.arg32(6));
     if (write) return transmit(io, b, 0, 0, true);
     Receive rx;
     rx.b = b;
@@ -1149,7 +1698,7 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
         case 49: {  // AFD_SUPER_CONNECT {BOOLEAN SanActive; SOCKADDR}: ConnectEx, with data to send
             if (in_len < 4 + 16) return st::INVALID_PARAMETER;
             Buffers b;
-            if (out && out_len) b.v.push_back({gp<void>(out), out_len}), b.total = out_len;
+            if (out && out_len) b.add(out, out_len);
             auto family_at = [&](u64 o) { return in_len >= o + 16 && (*gp<u16>(in + o) == 2 || *gp<u16>(in + o) == kWinInet6); };
             // Or a TRANSPORT_ADDRESS {ULONG count = 1; USHORT length; the address}, for a socket bound to any address.
             u64 at = in + (family_at(2) ? 2 : !family_at(4) && *gp<u32>(in + 4) == 1 && family_at(10) ? 10 : 4);
@@ -1160,6 +1709,7 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             if (::listen(ep->fd, static_cast<int>(std::min<u32>(*gp<u32>(in + 4), 4096))) != 0) return net_status(errno);
             std::lock_guard lk(net().mu);
             ep->listening = true;
+            ep->select_dirty = true;
             ep->list();
             if (ep->mask) wake_net();
             return done(io, st::SUCCESS);
@@ -1242,8 +1792,27 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
                     pollfd p{t->fd, POLLIN, 0};
                     if (::poll(&p, 1, 2000) > 0) {
                         about_to_write(out, data);
+#if defined(POCKETNT_DARWIN_A64JIT)
+                        if (vm_needs_bounce(out, data, true)) {
+                            std::vector<u8> tmp(data);
+                            ssize_t n = ::recv(t->fd, tmp.data(), data, MSG_DONTWAIT);
+                            if (n > 0) {
+                                if (!vm_copy_to_guest(out, tmp.data(), static_cast<size_t>(n))) {
+                                    s = st::ACCESS_VIOLATION;
+                                    return true;
+                                }
+                                info = static_cast<u64>(n);
+                            } else {
+                                info = 0;
+                            }
+                        } else {
+                            ssize_t n = ::recv(t->fd, gp<void>(out), data, MSG_DONTWAIT);
+                            info = n > 0 ? static_cast<u64>(n) : 0;
+                        }
+#else
                         ssize_t n = ::recv(t->fd, gp<void>(out), data, MSG_DONTWAIT);
                         info = n > 0 ? static_cast<u64>(n) : 0;
+#endif
                     }
                 }
                 return true;
@@ -1346,7 +1915,11 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             else if (type == 3 || type == 5) v = ep->stream() ? 0xFFFFFFFF : 65507;
             else if (type == 6 || type == 7) {
                 getsockopt(ep->fd, SOL_SOCKET, type == 6 ? SO_RCVBUF : SO_SNDBUF, &n, &nl);
+#if defined(__linux__)
                 v = static_cast<u32>(n / 2);
+#else
+                v = static_cast<u32>(n);
+#endif
             } else if (type == 8) {
                 v = ep->connected ? 0 : 0xFFFFFFFF;  // seconds connected
             }
@@ -1373,6 +1946,7 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             ep->event = ev;
             ep->mask = ev ? p.dword(8, 4) : 0;
             ep->recorded = ep->silenced = 0;
+            ep->select_dirty = ep->mask != 0;
             if (ep->mask) {
                 net().selects.push_back(ep);
                 start_net();
@@ -1474,6 +2048,8 @@ void attach_watch(File& f, int fd) {
     ep->connected = true;
     f.sock = ep;
 }
+
+int watch_fd(const File& f) { return f.sock ? f.sock->fd : -1; }
 
 void drain_watch(File& f) {
     char buf[4096];

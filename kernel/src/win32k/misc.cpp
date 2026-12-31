@@ -816,7 +816,9 @@ NTSYS(NtUserChangeDisplaySettings) {
     PN_INFO("[screen] %dx%d with %u bits%s", m.w, m.h, m.bits, flags & kTest ? ", only to try" : "");
     if (flags & (kTest | kNoReset)) return 0;
     const ScreenMode& own = all.back();
-    return set_screen_mode(m.w == own.w && m.h == own.h && m.bits == own.bits ? nullptr : &m) ? 0 : kBadMode;
+    if (!set_screen_mode(m.w == own.w && m.h == own.h && m.bits == own.bits ? nullptr : &m)) return kBadMode;
+    gdi_bump_display_uniqueness();
+    return 0;
 }
 
 // NtUserEnumDisplayMonitors(hdc, RECT*, callback, data)

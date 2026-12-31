@@ -5,12 +5,9 @@
 #include "vulkan.hpp"
 
 #include <fcntl.h>
-#include <linux/futex.h>
-#include <linux/memfd.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -20,7 +17,9 @@
 #include <mutex>
 #include <vector>
 
+#include "../image.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../spawn.hpp"
 #include "../vm.hpp"
 
@@ -36,7 +35,7 @@ Header* g_vk_header = nullptr;
 u64 g_vk_ring_at = 0;
 
 void wake_all_locked(volatile u32* word) {
-    if (word) syscall(SYS_futex, word, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+    if (word) futex_wake(word, 0x7FFFFFFFu);
 }
 
 void mark_lost_locked() {
@@ -62,7 +61,7 @@ bool wait_vk_word(volatile u32* word, u32 seen, u32 ms) {
         ++until.tv_sec;
     }
     while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == seen) {
-        long r = syscall(SYS_futex, word, FUTEX_WAIT_BITSET, seen, &until, nullptr, FUTEX_BITSET_MATCH_ANY);
+        long r = futex_wait_abs(word, seen, &until);
         if (r < 0 && errno == ETIMEDOUT) return __atomic_load_n(word, __ATOMIC_ACQUIRE) != seen;
     }
     return true;
@@ -83,19 +82,20 @@ NTSTATUS vk_connect(Escape& e) {
     }
     if (!g_vk_header) {
         if (!vulkan_available()) return st::NOT_SUPPORTED;
-        int mem = static_cast<int>(syscall(SYS_memfd_create, "pntvk", MFD_CLOEXEC));
+        int mem = memfd_create_compat("pntvk", true);
         if (mem < 0 || ftruncate(mem, kHeaderBytes + kRingSize) != 0) {
             if (mem >= 0) ::close(mem);
             return st::NO_MEMORY;
         }
         u64 base = 0;
-        NTSTATUS s = AddressSpace::get().map_view(base, kHeaderBytes + kRingSize, MEM_MAPPED, PAGE_READWRITE, mem, 0, true, nullptr);
+        NTSTATUS s = AddressSpace::get().map_view(base, kHeaderBytes + kRingSize, MEM_MAPPED, PAGE_READWRITE, mem, 0, true, nullptr,
+                                                  g_wow ? 0x7FFFFFFFull : 0ull);
         if (!nt_success(s)) {
             ::close(mem);
             return s;
         }
         int sv[2];
-        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+        if (socketpair_msg(sv) != 0) {
             ::close(mem);
             return st::INSUFFICIENT_RESOURCES;
         }
@@ -111,7 +111,7 @@ NTSTATUS vk_connect(Escape& e) {
         PN_INFO("[vulkan] daemon started, process %d", pid);
         g_vk_sock = sv[0];
         g_vk_ring_at = base;
-        g_vk_header = reinterpret_cast<Header*>(base);
+        g_vk_header = gp<Header>(base);
     }
     if (!wait_vk_word(&g_vk_header->ready, 0, 5000) || __atomic_load_n(&g_vk_header->lost, __ATOMIC_ACQUIRE)) {
         logf("[vulkan] daemon did not start");
@@ -144,7 +144,7 @@ NTSTATUS vk_map_memory_fd(Escape& e) {
     const u64 size = e.p;
     if (g_vk_sock < 0 || !size || size > kMaxMemoryMapBytes || (size & 0xFFFull) != 0) return st::INVALID_PARAMETER;
     ControlHeader req{ControlKind::MapMemoryFd, e.a, 0, e.b, size};
-    if (send(g_vk_sock, &req, sizeof req, MSG_NOSIGNAL) != sizeof req) {
+    if (send_nosig(g_vk_sock, &req, sizeof req) != sizeof req) {
         mark_lost_locked();
         return st::UNSUCCESSFUL;
     }
@@ -156,7 +156,8 @@ NTSTATUS vk_map_memory_fd(Escape& e) {
         return st::NO_MEMORY;
     }
     u64 base = 0;
-    NTSTATUS s = AddressSpace::get().map_view(base, size, MEM_MAPPED, PAGE_READWRITE, fds[0], 0, true, nullptr);
+    NTSTATUS s = AddressSpace::get().map_view(base, size, MEM_MAPPED, PAGE_READWRITE, fds[0], 0, true, nullptr,
+                                              g_wow ? 0x7FFFFFFFull : 0ull);
     ::close(fds[0]);
     if (!nt_success(s)) return s;
     e.b = id;
@@ -182,7 +183,7 @@ NTSTATUS vk_query(Escape& e) {
     std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
     if (qb->in_size) std::memcpy(send_buf.data() + sizeof(hdr), gp<const void>(qb->in_ptr), qb->in_size);
 
-    if (send(g_vk_sock, send_buf.data(), send_buf.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(send_buf.size())) {
+    if (send_nosig(g_vk_sock, send_buf.data(), send_buf.size()) != static_cast<ssize_t>(send_buf.size())) {
         mark_lost_locked();
         return st::UNSUCCESSFUL;
     }
@@ -240,7 +241,7 @@ NTSTATUS vulkan_escape(Escape& e) {
     case Escape::MapMemoryFd: return vk_map_memory_fd(e);
     case Escape::Query: return vk_query(e);
     case Escape::Wake:
-        syscall(SYS_futex, &header->sleeping, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+        futex_wake(&header->sleeping, 1);
         return st::SUCCESS;
     case Escape::Wait: {
         __atomic_fetch_add(&header->waiting, 1, __ATOMIC_SEQ_CST);

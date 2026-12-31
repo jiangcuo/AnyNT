@@ -9,6 +9,7 @@
 
 #include "../file.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
 #include "../win32k/session.hpp"
@@ -96,7 +97,7 @@ Descriptor default_descriptor() {
 
 Descriptor descriptor_of(const std::string& path) {
     char b[kMax];
-    ssize_t n = path.empty() ? -1 : getxattr(path.c_str(), kSecurity, b, sizeof b);
+    ssize_t n = path.empty() ? -1 : xattr_get(path.c_str(), kSecurity, b, sizeof b);
     return n < 20 ? default_descriptor() : read_descriptor(reinterpret_cast<u64>(b));
 }
 
@@ -149,7 +150,7 @@ void set_file_security(const std::string& path, u64 sd, u32 what) {
     std::string all = write_descriptor(d, kOwner | kGroup | kDacl);
     if (all.size() > kMax) {
         PN_INFO("[file] the security descriptor of %s is not kept (%zu bytes)", path.c_str(), all.size());
-    } else if (setxattr(path.c_str(), kSecurity, all.data(), all.size(), 0) != 0) {
+    } else if (xattr_set(path.c_str(), kSecurity, all.data(), all.size(), 0) != 0) {
         if (errno == EOPNOTSUPP || errno == ENOTSUP || errno == ENOSYS)
             PN_TRACE("    the security descriptor of %s is not kept (no xattr support)", path.c_str());
         else

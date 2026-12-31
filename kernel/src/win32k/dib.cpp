@@ -267,16 +267,18 @@ NTSYS(NtGdiCreateDIBSection) {
         }
     };
     auto b = std::make_shared<DibBitmap>();
+    VmPlacement low;
+    if (g_wow) low.zero_bits = 0x7FFFFFFF;
     if (c.arg(1)) {
         NTSTATUS s;
         auto sec = ref_as<Section>(c.arg(1), pn::ObjType::Section, s);
         u64 offset = c.arg32(2), from = align_down(offset, kAllocationGranularity);
         if (!sec || sec->image || offset > sec->size || size > sec->size - offset) return 0;
         if (!nt_success(AddressSpace::get().map_view(b->view, offset - from + size, MEM_MAPPED, PAGE_READWRITE, sec->fd,
-                                                     sec->fd_base + from, true, sec)))
+                                                     sec->fd_base + from, true, sec, low.zero_bits)))
             return 0;
         base = b->view + (offset - from);
-    } else if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+    } else if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, low))) {
         return 0;
     }
     b->width = d.width;

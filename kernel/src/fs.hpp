@@ -52,6 +52,12 @@ struct ResolvedPath {
 // If out.exists, info receives the metadata of the resolved host file.
 // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
 NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr);
+#if defined(__APPLE__)
+// Fast zero-syscall NT-to-host ASCII path conversion for normal "\??\X:\a\b" or "X:\a\b" paths
+// (at least one component after X:\, pure ASCII, no "."/"..", not C:\...\*.dll).
+// Sets *out_ci_non_root to true when the volume is non-Z: and confirmed case-insensitive APFS.
+bool fs_fast_ascii_host_path(const std::u16string& nt, std::string& out_host, bool* out_ci_non_root = nullptr);
+#endif
 // Keeps the in-process directory cache coherent after local filesystem mutations.
 void fs_notify_create(const std::string& host_path);
 void fs_notify_remove(const std::string& host_path, bool is_dir = false);

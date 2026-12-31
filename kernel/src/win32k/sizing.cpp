@@ -7,7 +7,7 @@
 namespace pn::win32k {
 
 static u64 send_rect(Call& c, Window* w, u32 msg, u64 wp, Rect& r) {
-    HeapBlock b(sizeof(Rect));
+    WowBlock b(sizeof(Rect));
     *gp<Rect>(b.p) = r;
     u64 res = send_message(c, w, msg, wp, b.p);
     r = *gp<Rect>(b.p);

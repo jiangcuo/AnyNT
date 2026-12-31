@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "optical_volume.hpp"
 
 namespace pn {
@@ -53,7 +54,7 @@ struct Where {
 
 std::shared_ptr<Where> where_of(int fd) {
     u64 raw[1 + 2 * kMostExtents];
-    const ssize_t n = fgetxattr(fd, kWhere, raw, sizeof raw);
+    const ssize_t n = xattr_fget(fd, kWhere, raw, sizeof raw);
     if (n < 8) return nullptr;
     auto w = std::make_shared<Where>();
     for (size_t i = 1; i + 1 < static_cast<size_t>(n) / 8; i += 2) w->parts.push_back({raw[i], raw[i + 1]});
@@ -148,7 +149,7 @@ struct Maker {
         } else if (e.size) {
             std::vector<u64> raw{disc.id};
             for (const DiscExtent& p : w.parts) raw.push_back(p.at), raw.push_back(p.length);
-            if (w.parts.size() > kMostExtents || fsetxattr(fd, kWhere, raw.data(), raw.size() * 8, 0) != 0) {
+            if (w.parts.size() > kMostExtents || xattr_fset(fd, kWhere, raw.data(), raw.size() * 8, 0) != 0) {
                 w.image = dup(image);
                 if (!copy_out(w, fd, e.size)) return errno == ENOSPC ? kDiskFull : st::UNSUCCESSFUL;
             }
@@ -178,14 +179,15 @@ std::optional<Disc> disc_info() {
     struct stat sb;
     const std::string path = g_dir + "/info";
     if (g_dir.empty() || stat(path.c_str(), &sb) != 0) return last.reset(), last;
-    if (last && ino == sb.st_ino && changed.tv_sec == sb.st_mtim.tv_sec && changed.tv_nsec == sb.st_mtim.tv_nsec) return last;
+    const timespec mtime = stat_mtime(sb);
+    if (last && ino == sb.st_ino && changed.tv_sec == mtime.tv_sec && changed.tv_nsec == mtime.tv_nsec) return last;
     std::ifstream in(path);
     Disc d;
     std::string label;
     if (!(in >> d.id >> d.bytes >> d.system) || in.get() != '\n' || !std::getline(in, label) || !std::getline(in, d.image)) return last.reset(), last;
     d.label = widen(label);
     ino = sb.st_ino;
-    changed = sb.st_mtim;
+    changed = mtime;
     return last = d;
 }
 
@@ -223,7 +225,7 @@ NTSTATUS disc_mount(const std::string& image) {
     struct stat sb {};
     stat(image.c_str(), &sb);
     const int fd = ::open(image.c_str(), O_RDONLY | O_CLOEXEC);
-    Maker maker{volume, d, fd, {sb.st_mtim, sb.st_mtim}};
+    Maker maker{volume, d, fd, {stat_mtime(sb), stat_mtime(sb)}};
     const NTSTATUS s = maker.make("", fresh, 0);
     if (fd >= 0) ::close(fd);
     if (!nt_success(s)) {
@@ -258,7 +260,7 @@ bool disc_read(File& f, void* to, size_t len, u64 at, ssize_t& got) {
 
 bool disc_fill(const std::string& host) {
     if (!on_disc(host)) return true;
-    if (getxattr(host.c_str(), kWhere, nullptr, 0) <= 0) return true;
+    if (xattr_get(host.c_str(), kWhere, nullptr, 0) <= 0) return true;
     Lock lock;
     const int fd = ::open(host.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
@@ -267,8 +269,8 @@ bool disc_fill(const std::string& host) {
     if (auto w = where_of(fd); w && fstat(fd, &sb) == 0) {  // nobody else did meanwhile
         ok = copy_out(*w, fd, static_cast<u64>(sb.st_size));
         if (ok) {
-            fremovexattr(fd, kWhere);
-            const timespec times[2] = {sb.st_mtim, sb.st_mtim};
+            xattr_fremove(fd, kWhere);
+            const timespec times[2] = {stat_mtime(sb), stat_mtime(sb)};
             futimens(fd, times);
         } else {
             const int e = errno;

@@ -8,6 +8,7 @@
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
+#include "../thread.hpp"
 #include "../unaligned.hpp"
 #include "../vm.hpp"
 
@@ -285,7 +286,7 @@ NTSYS(NtFlushInstructionCache) {
     // Another process's addresses mean nothing here: Chromium patches its children before they run.
     u64 a = c.arg(1), n = c.arg(2);
     if (is_self(c.arg(0)) && a && n && AddressSpace::get().readable(a, n)) {
-#if defined(POCKETNT_X64_GUEST)
+#if defined(POCKETNT_X64_GUEST) || defined(POCKETNT_DARWIN_A64JIT)
         vm_notify_invalidate(a, n);
 #else
         __builtin___clear_cache(gp<char>(a), gp<char>(a + n));
@@ -333,6 +334,7 @@ NTSYS(NtUnlockVirtualMemory) { return st::SUCCESS; }
 
 // Another process's memory: a child's, through the host.
 static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_out, bool write) {
+#if defined(__linux__)
     iovec l{gp<void>(local), n}, r{reinterpret_cast<void*>(remote), n};
     ssize_t k = write ? process_vm_writev(p.host_pid, &l, 1, &r, 1, 0) : process_vm_readv(p.host_pid, &l, 1, &r, 1, 0);
     if (done_out) *gp<u64>(done_out) = k > 0 ? static_cast<u64>(k) : 0;
@@ -341,6 +343,64 @@ static NTSTATUS remote_copy(Process& p, u64 remote, u64 local, u64 n, u64 done_o
         return st::ACCESS_DENIED;
     }
     return static_cast<u64>(k) == n ? st::SUCCESS : st::PARTIAL_COPY;
+#elif defined(__APPLE__)
+    if (n == 0) {
+        if (done_out) *gp<u64>(done_out) = 0;
+        return st::SUCCESS;
+    }
+    constexpr u64 kChunk = 4ull << 20;
+    u64 done = 0;
+    while (done < n) {
+        const u64 want = std::min<u64>(kChunk, n - done);
+        ke::Message q, a;
+        q.op = write ? RpcOp::WriteMem : RpcOp::ReadMem;
+        q.a[0] = remote + done;
+        q.a[1] = want;
+        if (write) {
+            q.payload.resize(static_cast<size_t>(want));
+#if defined(POCKETNT_DARWIN_A64JIT)
+            if (!vm_copy_from_guest(q.payload.data(), local + done, static_cast<size_t>(want))) {
+                if (done_out) *gp<u64>(done_out) = done;
+                return st::PARTIAL_COPY;
+            }
+#else
+            std::memcpy(q.payload.data(), gp<const char>(local + done), static_cast<size_t>(want));
+#endif
+        }
+        if (!ke::call(p.host_pid, q, a)) {
+            if (done_out) *gp<u64>(done_out) = done;
+            return done ? st::PARTIAL_COPY : st::PROCESS_IS_TERMINATING;
+        }
+        const u64 got = write ? std::min<u64>(a.a[0], want)
+                              : std::min<u64>(static_cast<u64>(a.payload.size()), want);
+        if (!write && got > 0) {
+#if defined(POCKETNT_DARWIN_A64JIT)
+            if (!vm_copy_to_guest(local + done, a.payload.data(), static_cast<size_t>(got))) {
+                if (done_out) *gp<u64>(done_out) = done;
+                return st::PARTIAL_COPY;
+            }
+#else
+            std::memcpy(gp<void>(local + done), a.payload.data(), static_cast<size_t>(got));
+#endif
+        }
+        done += got;
+        if (!nt_success(a.status) || got < want) {
+            if (done_out) *gp<u64>(done_out) = done;
+            if (done == n) return st::SUCCESS;
+            return (done > 0 || a.status == st::PARTIAL_COPY) ? st::PARTIAL_COPY : a.status;
+        }
+    }
+    if (done_out) *gp<u64>(done_out) = done;
+    return st::SUCCESS;
+#else
+    (void)p;
+    (void)remote;
+    (void)local;
+    (void)n;
+    (void)write;
+    if (done_out) *gp<u64>(done_out) = 0;
+    return st::NOT_SUPPORTED;
+#endif
 }
 
 NTSYS(NtReadVirtualMemory) {
@@ -348,7 +408,13 @@ NTSYS(NtReadVirtualMemory) {
     if (!is_self(c.arg(0))) return st::NOT_SUPPORTED;
     u64 n = c.arg(3);
     if (!AddressSpace::get().readable(c.arg(1), n)) return st::PARTIAL_COPY;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    std::vector<u8> tmp(static_cast<size_t>(n));
+    if (!vm_copy_from_guest(tmp.data(), c.arg(1), static_cast<size_t>(n))) return st::PARTIAL_COPY;
+    if (!vm_copy_to_guest(c.arg(2), tmp.data(), static_cast<size_t>(n))) return st::PARTIAL_COPY;
+#else
     std::memcpy(gp<void>(c.arg(2)), gp<void>(c.arg(1)), n);
+#endif
     if (c.arg(4)) *gp<u64>(c.arg(4)) = n;
     return st::SUCCESS;
 }
@@ -363,7 +429,13 @@ NTSYS(NtWriteVirtualMemory) {
     if (!is_self(c.arg(0))) return st::NOT_SUPPORTED;
     u64 n = c.arg(3);
     if (!AddressSpace::get().writable(c.arg(1), n)) return st::PARTIAL_COPY;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    std::vector<u8> tmp(static_cast<size_t>(n));
+    if (!vm_copy_from_guest(tmp.data(), c.arg(2), static_cast<size_t>(n))) return st::PARTIAL_COPY;
+    if (!vm_copy_to_guest(c.arg(1), tmp.data(), static_cast<size_t>(n))) return st::PARTIAL_COPY;
+#else
     std::memcpy(gp<void>(c.arg(1)), gp<void>(c.arg(2)), n);
+#endif
     if (c.arg(4)) *gp<u64>(c.arg(4)) = n;
     return st::SUCCESS;
 }

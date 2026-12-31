@@ -15,6 +15,7 @@ enum Table { Images, Buffers, Views, Shaders, Layouts, Blends, Depths, Rasters, 
 
 constexpr HRESULT kStillDrawing = HRESULT(0x887B0001);  // DXGI_DDI_ERR_WASSTILLDRAWING, not DXGI's own
 
+bool is_biplanar(u32 f) { return f == 103 || f == 104 || f == 105; }
 struct FormatInfo {
     u8 bytes, block;
 };
@@ -24,6 +25,8 @@ FormatInfo format_info(u32 f) {
     if (f < sizeof k) return {k[f], 1};
     if (f >= 70 && f <= 84) return {u8(f <= 72 || (f >= 79 && f <= 81) ? 8 : 16), 4};
     if (f >= 94 && f <= 99) return {16, 4};
+    if (f == 103) return {1, 1};                 // DXGI_FORMAT_NV12 (Y=R8, UV=R8G8)
+    if (f == 104 || f == 105) return {2, 1};     // DXGI_FORMAT_P010 / P016 (Y=R16, UV=R16G16)
     return {u8(f == 85 || f == 86 || f == 115 ? 2 : 4), 1};
 }
 u32 max_u(u32 a, u32 b) { return a > b ? a : b; }
@@ -52,6 +55,13 @@ struct Resource {
     Part part(u32 mip) const {
         auto f = format_info(format);
         Part p{0, max_u(1, width >> mip), max_u(1, height >> mip), max_u(1, depth >> mip), 0, 0};
+        if (is_biplanar(format)) {
+            u32 uv_align = u32(f.bytes) * 2u;
+            p.row = (p.w * f.bytes + uv_align - 1u) & ~(uv_align - 1u);
+            u32 uv_h = max_u(1, (p.h + 1) / 2);
+            p.slice = (p.h + uv_h) * p.row;
+            return p;
+        }
         p.row = (p.w + f.block - 1) / f.block * f.bytes;
         p.slice = (p.h + f.block - 1) / f.block * p.row;
         return p;
@@ -161,14 +171,14 @@ void copy_rows(u8* to, u32 to_row, u32 to_slice, const u8* from, u32 from_row, u
 
 struct Box { INT left, top, front, right, bottom, back; };
 
-void transfer(Use& u, Op op, const Resource& image, u32 sub, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, Place at, u32 row, u32 slice) {
+void transfer(Use& u, Op op, const Resource& image, u32 sub, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, Place at, u32 row, u32 slice, u32 uv_offset = 0) {
     auto& k = u.add<TransferCmd>(op);
     k.image = image.id;
     k.mip = sub % image.mips;
     k.layer = sub / image.mips;
     k.x = x, k.y = y, k.z = z, k.w = w, k.h = h, k.d = d;
     k.at = at;
-    k.row_pitch = row, k.slice_pitch = slice;
+    k.row_pitch = row, k.slice_pitch = slice, k.pad = uv_offset;
     u.c.push();
 }
 
@@ -185,6 +195,24 @@ void upload(Use& u, const Resource& r, u32 sub, const Box* box, const void* data
     Box b = box ? *box : Box{0, 0, 0, INT(p.w), INT(p.h), INT(p.d)};
     if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front) return;
     u32 w = u32(b.right - b.left), h = u32(b.bottom - b.top), d = u32(b.back - b.front);
+    if (is_biplanar(r.format)) {
+        u32 uv_align = u32(f.bytes) * 2u;
+        u32 dst_row = (w * f.bytes + uv_align - 1u) & ~(uv_align - 1u);
+        u32 y_bytes = w * f.bytes;
+        u32 uv_rows = max_u(1, (h + 1) / 2);
+        u32 uv_bytes = ((w + 1) / 2) * uv_align;
+        u32 uv_off = h * dst_row;
+        u32 total = uv_off + uv_rows * dst_row;
+        Slice s = u.c.take(total, Upload);
+        if (!s) return u.d.error(E_OUTOFMEMORY);
+        const auto* src = static_cast<const u8*>(data);
+        u8* dst = u.c.at(s);
+        copy_rows(dst, dst_row, uv_off, src, row, slice, y_bytes, h, 1);
+        copy_rows(dst + uv_off, dst_row, uv_rows * dst_row, src + size_t(h) * row, row, slice, uv_bytes, uv_rows, 1);
+        transfer(u, Op::ImageUpload, r, sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, s.place(), dst_row, total, uv_off);
+        u.c.give(s);
+        return;
+    }
     u32 bytes = (w + f.block - 1) / f.block * f.bytes, rows = (h + f.block - 1) / f.block, skip;
     Slice s = take_texels(u.c, bytes * rows * d, f.bytes, skip);
     if (!s) return u.d.error(E_OUTOFMEMORY);
@@ -429,7 +457,8 @@ void WINAPI unmap(Handle h, Handle o, UINT sub) {
     if (r.buffer || r.staging) return;
     Use u(h);  // a dynamic texture
     auto p = r.linear(sub);
-    transfer(u, Op::ImageUpload, r, sub, 0, 0, 0, p.w, p.h, p.d, r.memory.place(p.offset), p.row, p.slice);
+    u32 uv_off = is_biplanar(r.format) ? p.h * p.row : 0;
+    transfer(u, Op::ImageUpload, r, sub, 0, 0, 0, p.w, p.h, p.d, r.memory.place(p.offset), p.row, p.slice, uv_off);
 }
 BOOL WINAPI staging_busy(Handle h, Handle o) {
     Use u(h);
@@ -497,13 +526,31 @@ void copy_part(Use& u, Resource& to, u32 to_sub, u32 x, u32 y, u32 z, Resource& 
         Resource::Part r;
         u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q), dst = offset(to, to_sub, x, y, z, r);
         copy_rows(u.c.at(to.memory) + dst, r.row, r.slice, u.c.at(from.memory) + at, q.row, q.slice, (w + f.block - 1) / f.block * f.bytes, (h + f.block - 1) / f.block, d);
+        if (is_biplanar(from.format)) {
+            u32 uv_align = u32(f.bytes) * 2u;
+            u32 uv_src = q.offset + q.h * q.row + (u32(b.top) / 2u) * q.row + (u32(b.left) & ~1u) * f.bytes;
+            u32 uv_dst = r.offset + r.h * r.row + (y / 2u) * r.row + (x & ~1u) * f.bytes;
+            copy_rows(u.c.at(to.memory) + uv_dst, r.row, r.slice, u.c.at(from.memory) + uv_src, q.row, q.slice, ((w + 1u) / 2u) * uv_align, max_u(1, (h + 1u) / 2u), 1);
+        }
     } else if (to.staging) {
         u32 at = offset(to, to_sub, x, y, z, q);
-        transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice);
+        u32 uv_off = 0;
+        if (is_biplanar(to.format)) {
+            auto f = format_info(to.format);
+            u32 uv_at = q.offset + q.h * q.row + (y / 2u) * q.row + (x & ~1u) * f.bytes;
+            uv_off = uv_at - at;
+        }
+        transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice, uv_off);
         to.busy = u.c.serial();
     } else if (from.staging) {
         u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q);
-        transfer(u, Op::ImageUpload, to, to_sub, x, y, z, w, h, d, from.memory.place(at), q.row, q.slice);
+        u32 uv_off = 0;
+        if (is_biplanar(from.format)) {
+            auto f = format_info(from.format);
+            u32 uv_at = q.offset + q.h * q.row + (u32(b.top) / 2u) * q.row + (u32(b.left) & ~1u) * f.bytes;
+            uv_off = uv_at - at;
+        }
+        transfer(u, Op::ImageUpload, to, to_sub, x, y, z, w, h, d, from.memory.place(at), q.row, q.slice, uv_off);
         from.busy = u.c.serial();
     } else {
         auto& k = u.add<CopyImageCmd>(Op::CopyImage);
@@ -1024,6 +1071,12 @@ void WINAPI set_predicate(Handle h, Handle o, BOOL value) {
 
 // ---- what there is ----
 
+bool is_vp_format(UINT f) {
+    return f == 103 || f == 104 || f == 105 ||  // NV12, P010, P016
+           f == 87 || f == 88 || f == 91 ||     // B8G8R8A8_UNORM, B8G8R8X8_UNORM, B8G8R8A8_UNORM_SRGB
+           f == 28 || f == 29 ||                // R8G8B8A8_UNORM, R8G8B8A8_UNORM_SRGB
+           f == 10 || f == 24;                  // R16G16B16A16_FLOAT, R10G10B10A2_UNORM
+}
 void WINAPI format_support(Handle h, UINT f, UINT* caps) {
     u32 x = f < sizeof dev(h).client->header().formats ? dev(h).client->header().formats[f] : 0, r = 0;
     u32 ms = dev(h).client->header().max_samples;
@@ -1034,6 +1087,10 @@ void WINAPI format_support(Handle h, UINT f, UINT* caps) {
     if (x & Vertex) r |= 0x100;
     if (x & Storage) r |= 0x200;
     if (x & (Vertex | Sampled)) r |= 0x400;
+    if (is_biplanar(f)) r &= ~(8u | 0x10u | 0x100u | 0x200u);  // NV12/P010/P016 are non-MSAA, non-VB, non-UAV
+    // D3D11_1DDI_FORMAT_SUPPORT: 0x20 = DECODER_OUTPUT, 0x40 = VIDEO_PROCESSOR_OUTPUT, 0x80 = VIDEO_PROCESSOR_INPUT
+    if (r && is_vp_format(f)) r |= 0x40u | 0x80u;
+    if (r && is_biplanar(f)) r |= 0x20u;
     *caps = r ? r : 0x80000000;
 }
 void WINAPI sample_quality(Handle h, UINT f, UINT count, UINT* levels) {
@@ -1193,21 +1250,229 @@ HRESULT WINAPI reclaim(ReclaimArgs* a) {  // what was offered is still there: no
 
 // ---- video ----
 
-// The phone's GPU decodes and converts no video here, and says so: players then decode on the processor and draw the
-// pictures as textures. All they need for that is a device.
+// VideoProcessor DDI: supports NV12/P010/P016 <-> NV12/P010/P016 and YUV -> BGRA8/RGBA8/RGBA16F/R10G10B10A2 blits
+// (needed by Chromium/Edge DXVAVideoDecodeAccelerator for HEVC / MF hardware decoding).
 HRESULT WINAPI no_video(Handle) { return E_NOTIMPL; }
 SIZE_T WINAPI small(Handle, const void*) { return 64; }
 void WINAPI no_profiles(Handle, UINT* n) { *n = 0; }
 void WINAPI no_decoder_format(Handle, const GUID*, UINT, BOOL* yes) { *yes = FALSE; }
 void WINAPI no_configs(Handle, const void*, UINT* n) { *n = 0; }
-void WINAPI no_processor_format(Handle, Handle, UINT, UINT* what) { *what = 0; }
-void WINAPI no_processor(Handle, Handle, UINT* caps) { memset(caps, 0, 9 * sizeof *caps); }
 HRESULT WINAPI no_protection(Handle, const GUID*, const GUID*, void*) { return HRESULT(0x8876087A); }
-
 void WINAPI no_capabilities(Handle, UINT, UINT size, void* data) { memset(data, 0, size); }
-struct ConversionArgs { UINT from, from_colors, to, to_colors; BOOL supported; };
-void WINAPI no_conversion(Handle, Handle, ConversionArgs* a) { a->supported = FALSE; }
 void WINAPI no_private_data(Handle, const GUID*, const GUID*, const GUID*, UINT* in, UINT* out) { *in = *out = 0; }
+
+struct VpEnum { UINT dummy; };
+struct VideoProc {
+    bool has_target_rect, has_src_rect, has_dst_rect;
+    RECT target_rect, src_rect, dst_rect;
+    u32 color_space;  // bit 0: BT.709, bit 1: full range, bit 2: BT.2020
+};
+struct VpView {
+    Resource* res;
+    UINT mip;
+    UINT layer;
+};
+struct CreateVpInputViewArgs {
+    Handle resource;
+    Handle vp_enum;
+    UINT fourcc;
+    UINT mip;
+    UINT first_slice;
+    UINT array_size;
+};
+struct CreateVpOutputViewArgs {
+    Handle resource;
+    Handle vp_enum;
+    UINT mip;
+    UINT first_slice;
+    UINT array_size;
+};
+struct VpStream {
+    BOOL enable;
+    UINT output_index;
+    UINT input_frame;
+    UINT past_frames;
+    UINT future_frames;
+    Handle* past_surfaces;
+    Handle input_surface;
+    Handle* future_surfaces;
+    Handle* past_right;
+    Handle input_right;
+    Handle* future_right;
+};
+struct ConversionArgs { UINT from, from_colors, to, to_colors; BOOL supported; };
+
+SIZE_T WINAPI vp_enum_size(Handle, const void*) { return sizeof(VpEnum); }
+HRESULT WINAPI vp_enum_create(Handle, const void*, Handle obj, Handle) {
+    if (obj.p) memset(obj.p, 0, sizeof(VpEnum));
+    return S_OK;
+}
+void WINAPI vp_destroy(Handle, Handle) {}
+void WINAPI vp_check_format(Handle, Handle, UINT f, UINT* what) { *what = is_vp_format(f) ? 3u : 0u; }
+void WINAPI vp_caps(Handle, Handle, UINT* caps) {
+    memset(caps, 0, 9 * sizeof *caps);
+    caps[6] = 1;  // RateConversionCapsCount
+    caps[7] = 1;  // MaxInputStreams
+    caps[8] = 1;  // MaxStreamStates
+}
+void WINAPI vp_rate_caps(Handle, Handle, UINT, UINT* caps) {
+    memset(caps, 0, 5 * sizeof *caps);
+    caps[2] = 1;  // D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_BLEND
+}
+void WINAPI vp_custom_rate(Handle, Handle, UINT, UINT, void* out) { memset(out, 0, 24); }
+void WINAPI vp_filter_range(Handle, Handle, UINT, void* out) { memset(out, 0, 16); }
+
+SIZE_T WINAPI vp_size(Handle, const void*) { return sizeof(VideoProc); }
+HRESULT WINAPI vp_create(Handle, const void*, Handle obj, Handle) {
+    if (obj.p) {
+        auto* vp = static_cast<VideoProc*>(obj.p);
+        memset(vp, 0, sizeof *vp);
+        vp->color_space = 1u;  // default BT.709 limited range
+    }
+    return S_OK;
+}
+void WINAPI vp_set_target_rect(Handle, Handle o, BOOL en, const RECT* r) {
+    if (!o.p) return;
+    auto* vp = static_cast<VideoProc*>(o.p);
+    vp->has_target_rect = (en && r);
+    if (vp->has_target_rect) vp->target_rect = *r;
+}
+void WINAPI vp_set_bg_color(Handle, Handle, BOOL, const void*) {}
+void WINAPI vp_set_out_cs(Handle, Handle, const UINT*) {}
+void WINAPI vp_set_alpha_fill(Handle, Handle, UINT, UINT) {}
+void WINAPI vp_set_constriction(Handle, Handle, BOOL, SIZE) {}
+void WINAPI vp_set_stereo(Handle, Handle, BOOL) {}
+HRESULT WINAPI vp_ext_out(Handle, Handle, const GUID*, UINT, void*) { return E_NOTIMPL; }
+void WINAPI vp_set_stream_u(Handle, Handle, UINT, UINT) {}
+void WINAPI vp_set_stream_cs(Handle, Handle o, UINT idx, const UINT* cs) {
+    if (!o.p || idx != 0 || !cs) return;
+    // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:
+    // bit 2 = YCbCr_Matrix (0=BT.601, 1=BT.709), bits 4..5 = Nominal_Range (0=undef, 1=16..235, 2=0..255)
+    u32 bits = *cs;
+    u32 flags = (bits & (1u << 2)) ? 1u : 0u;
+    if (((bits >> 4) & 3u) == 2u) flags |= 2u;
+    static_cast<VideoProc*>(o.p)->color_space = flags;
+}
+void WINAPI vp_set_stream_cs1(Handle, Handle o, UINT idx, UINT cs) {
+    if (!o.p || idx != 0) return;
+    // Exact DXGI_COLOR_SPACE_TYPE values from dxgicommon.h:
+    //   5=YCBCR_FULL_G22_NONE_P709_X601, 6=YCBCR_STUDIO_G22_LEFT_P601, 7=YCBCR_FULL_G22_LEFT_P601,
+    //   8=YCBCR_STUDIO_G22_LEFT_P709,    9=YCBCR_FULL_G22_LEFT_P709,   22=YCBCR_STUDIO_G24_LEFT_P709,
+    //   10=YCBCR_STUDIO_G22_LEFT_P2020,  11=YCBCR_FULL_G22_LEFT_P2020, 13=YCBCR_STUDIO_G2084_LEFT_P2020,
+    //   15=YCBCR_STUDIO_G22_TOPLEFT_P2020, 16=YCBCR_STUDIO_G2084_TOPLEFT_P2020,
+    //   18=YCBCR_STUDIO_GHLG_TOPLEFT_P2020, 19=YCBCR_FULL_GHLG_TOPLEFT_P2020,
+    //   23=YCBCR_STUDIO_G24_LEFT_P2020,  24=YCBCR_STUDIO_G24_TOPLEFT_P2020
+    u32 flags = 1u;  // default BT.709 limited (8, 22)
+    switch (cs) {
+    case 6: flags = 0u; break;                             // BT.601 limited
+    case 5: case 7: flags = 2u; break;                     // BT.601 full
+    case 8: case 22: flags = 1u; break;                    // BT.709 limited
+    case 9: flags = 1u | 2u; break;                        // BT.709 full
+    case 10: case 13: case 15: case 16:
+    case 18: case 23: case 24: flags = 4u; break;          // BT.2020 limited
+    case 11: case 19: flags = 4u | 2u; break;              // BT.2020 full
+    default: flags = 1u; break;
+    }
+    static_cast<VideoProc*>(o.p)->color_space = flags;
+}
+void WINAPI vp_set_out_cs1(Handle, Handle, UINT) {}
+void WINAPI vp_set_out_shader(Handle, Handle, BOOL) {}
+void WINAPI vp_set_stream_mirror(Handle, Handle, UINT, BOOL, BOOL, BOOL) {}
+HRESULT WINAPI vp_behavior_hints(Handle, Handle, UINT, UINT, UINT, UINT, const void*, UINT* hints) {
+    if (hints) *hints = 0;
+    return S_OK;
+}
+void WINAPI vp_set_stream_rate(Handle, Handle, UINT, UINT, BOOL, const void*) {}
+void WINAPI vp_set_src_rect(Handle, Handle o, UINT idx, BOOL en, const RECT* r) {
+    if (!o.p || idx != 0) return;
+    auto* vp = static_cast<VideoProc*>(o.p);
+    vp->has_src_rect = (en && r);
+    if (vp->has_src_rect) vp->src_rect = *r;
+}
+void WINAPI vp_set_dst_rect(Handle, Handle o, UINT idx, BOOL en, const RECT* r) {
+    if (!o.p || idx != 0) return;
+    auto* vp = static_cast<VideoProc*>(o.p);
+    vp->has_dst_rect = (en && r);
+    if (vp->has_dst_rect) vp->dst_rect = *r;
+}
+void WINAPI vp_set_stream_alpha(Handle, Handle, UINT, BOOL, float) {}
+void WINAPI vp_set_stream_palette(Handle, Handle, UINT, UINT, const UINT*) {}
+void WINAPI vp_set_stream_par(Handle, Handle, UINT, BOOL, const void*, const void*) {}
+void WINAPI vp_set_stream_luma(Handle, Handle, UINT, BOOL, float, float) {}
+void WINAPI vp_set_stream_stereo(Handle, Handle, UINT, BOOL, UINT, BOOL, BOOL, UINT, int) {}
+void WINAPI vp_set_stream_auto(Handle, Handle, UINT, BOOL) {}
+void WINAPI vp_set_stream_filter(Handle, Handle, UINT, UINT, BOOL, int) {}
+HRESULT WINAPI vp_ext_stream(Handle, Handle, UINT, const GUID*, UINT, void*) { return E_NOTIMPL; }
+void WINAPI vp_set_stream_rot(Handle, Handle, UINT, BOOL, UINT) {}
+
+SIZE_T WINAPI vp_view_size(Handle, const void*) { return sizeof(VpView); }
+HRESULT WINAPI vp_create_in_view(Handle, const CreateVpInputViewArgs* a, Handle obj, Handle) {
+    if (!a || !obj.p) return E_INVALIDARG;
+    auto* v = static_cast<VpView*>(obj.p);
+    v->res = static_cast<Resource*>(a->resource.p);
+    v->mip = a->mip;
+    v->layer = a->first_slice;
+    return S_OK;
+}
+HRESULT WINAPI vp_create_out_view(Handle, const CreateVpOutputViewArgs* a, Handle obj, Handle) {
+    if (!a || !obj.p) return E_INVALIDARG;
+    auto* v = static_cast<VpView*>(obj.p);
+    v->res = static_cast<Resource*>(a->resource.p);
+    v->mip = a->mip;
+    v->layer = a->first_slice;
+    return S_OK;
+}
+void WINAPI vp_check_conversion(Handle, Handle, ConversionArgs* a) {
+    a->supported = (is_vp_format(a->from) && is_vp_format(a->to)) ? TRUE : FALSE;
+}
+
+HRESULT WINAPI vp_blt(Handle h, Handle vp_h, Handle out_h, UINT, UINT count, const VpStream* streams) {
+    auto* out = static_cast<VpView*>(out_h.p);
+    auto* vp = static_cast<VideoProc*>(vp_h.p);
+    if (!out || !out->res || !out->res->id || !streams) return E_INVALIDARG;
+
+    const VpView* in = nullptr;
+    for (UINT i = 0; i < count; ++i) {
+        if (streams[i].enable && streams[i].input_surface.p) {
+            in = static_cast<const VpView*>(streams[i].input_surface.p);
+            break;
+        }
+    }
+    if (!in || !in->res || !in->res->id) return S_OK;
+
+    Use u(h);
+    Resource& dst = *out->res;
+    Resource& src = *in->res;
+    u32 fw = max_u(1u, src.width >> in->mip), fh = max_u(1u, src.height >> in->mip);
+    u32 tw = max_u(1u, dst.width >> out->mip), th = max_u(1u, dst.height >> out->mip);
+
+    auto clamp_rect = [](const RECT& r, u32 mw, u32 mh, u32& x0, u32& y0, u32& x1, u32& y1) {
+        x0 = r.left > 0 ? min_u(u32(r.left), mw) : 0u;
+        y0 = r.top > 0 ? min_u(u32(r.top), mh) : 0u;
+        x1 = r.right > 0 ? min_u(u32(r.right), mw) : mw;
+        y1 = r.bottom > 0 ? min_u(u32(r.bottom), mh) : mh;
+        if (x1 <= x0) x0 = 0, x1 = mw;
+        if (y1 <= y0) y0 = 0, y1 = mh;
+    };
+
+    u32 sx0 = 0, sy0 = 0, sx1 = fw, sy1 = fh;
+    u32 dx0 = 0, dy0 = 0, dx1 = tw, dy1 = th;
+    if (vp && vp->has_src_rect) clamp_rect(vp->src_rect, fw, fh, sx0, sy0, sx1, sy1);
+    if (vp && vp->has_dst_rect) clamp_rect(vp->dst_rect, tw, th, dx0, dy0, dx1, dy1);
+    else if (vp && vp->has_target_rect) clamp_rect(vp->target_rect, tw, th, dx0, dy0, dx1, dy1);
+
+    auto& k = u.add<VideoBlitCmd>(Op::VideoBlit);
+    k.to = dst.id, k.to_mip = out->mip, k.to_layer = out->layer;
+    k.from = src.id, k.from_mip = in->mip, k.from_layer = in->layer;
+    k.sx0 = sx0, k.sy0 = sy0, k.sx1 = sx1, k.sy1 = sy1;
+    k.dx0 = dx0, k.dy0 = dy0, k.dx1 = dx1, k.dy1 = dy1;
+    k.color_space = vp ? vp->color_space : 1u;
+    k.pad = 0;
+    u.c.push();
+    dst.gpu_writes = true;
+    dst.busy = src.busy = u.c.serial();
+    return S_OK;
+}
 
 struct VideoInput { BOOL relocate; void** funcs; };
 HRESULT WINAPI sub_object(Handle, UINT id, SIZE_T size, void* in, SIZE_T, void*) {
@@ -1217,16 +1482,62 @@ HRESULT WINAPI sub_object(Handle, UINT id, SIZE_T size, void* in, SIZE_T, void*)
     }
     void** t = static_cast<VideoInput*>(in)->funcs;
     for (int i = 0; i < (id == 3 ? kVideoFunctions2 : kVideoFunctions); ++i) t[i] = fn(no_video);
-    for (int i : {7, 14, 22, 48, 51, 54, 60, 71}) t[i] = fn(small);  // CalcPrivate...Size
+    for (int i : {7, 48, 60, 71}) t[i] = fn(small);  // CalcPrivate...Size (decoder / crypto)
     t[VideoDecoderProfileCount] = fn(no_profiles);
     t[CheckVideoDecoderFormat] = fn(no_decoder_format);
     t[VideoDecoderConfigCount] = t[VideoDecoderBufferTypeCount] = fn(no_configs);
-    t[CheckVideoProcessorFormat] = fn(no_processor_format);
-    t[VideoProcessorCaps] = fn(no_processor);
+
+    t[CalcPrivateVideoProcessorEnumSize] = fn(vp_enum_size);
+    t[CreateVideoProcessorEnum] = fn(vp_enum_create);
+    t[DestroyVideoProcessorEnum] = fn(vp_destroy);
+    t[CheckVideoProcessorFormat] = fn(vp_check_format);
+    t[VideoProcessorCaps] = fn(vp_caps);
+    t[VideoProcessorRateConversionCaps] = fn(vp_rate_caps);
+    t[VideoProcessorCustomRate] = fn(vp_custom_rate);
+    t[VideoProcessorFilterRange] = fn(vp_filter_range);
+    t[CalcPrivateVideoProcessorSize] = fn(vp_size);
+    t[CreateVideoProcessor] = fn(vp_create);
+    t[DestroyVideoProcessor] = fn(vp_destroy);
+    t[VideoProcessorSetOutputTargetRect] = fn(vp_set_target_rect);
+    t[VideoProcessorSetOutputBackgroundColor] = fn(vp_set_bg_color);
+    t[VideoProcessorSetOutputColorSpace] = fn(vp_set_out_cs);
+    t[VideoProcessorSetOutputAlphaFillMode] = fn(vp_set_alpha_fill);
+    t[VideoProcessorSetOutputConstriction] = fn(vp_set_constriction);
+    t[VideoProcessorSetOutputStereoMode] = fn(vp_set_stereo);
+    t[VideoProcessorSetOutputExtension] = fn(vp_ext_out);
+    t[VideoProcessorGetOutputExtension] = fn(vp_ext_out);
+    t[VideoProcessorSetStreamFrameFormat] = fn(vp_set_stream_u);
+    t[VideoProcessorSetStreamColorSpace] = fn(vp_set_stream_cs);
+    t[VideoProcessorSetStreamOutputRate] = fn(vp_set_stream_rate);
+    t[VideoProcessorSetStreamSourceRect] = fn(vp_set_src_rect);
+    t[VideoProcessorSetStreamDestRect] = fn(vp_set_dst_rect);
+    t[VideoProcessorSetStreamAlpha] = fn(vp_set_stream_alpha);
+    t[VideoProcessorSetStreamPalette] = fn(vp_set_stream_palette);
+    t[VideoProcessorSetStreamPixelAspectRatio] = fn(vp_set_stream_par);
+    t[VideoProcessorSetStreamLumaKey] = fn(vp_set_stream_luma);
+    t[VideoProcessorSetStreamStereoFormat] = fn(vp_set_stream_stereo);
+    t[VideoProcessorSetStreamAutoProcessingMode] = fn(vp_set_stream_auto);
+    t[VideoProcessorSetStreamFilter] = fn(vp_set_stream_filter);
+    t[VideoProcessorSetStreamExtension] = fn(vp_ext_stream);
+    t[VideoProcessorGetStreamExtension] = fn(vp_ext_stream);
+    t[VideoProcessorBlt] = fn(vp_blt);
+    t[CalcPrivateVideoProcessorInputViewSize] = fn(vp_view_size);
+    t[CreateVideoProcessorInputView] = fn(vp_create_in_view);
+    t[DestroyVideoProcessorInputView] = fn(vp_destroy);
+    t[CalcPrivateVideoProcessorOutputViewSize] = fn(vp_view_size);
+    t[CreateVideoProcessorOutputView] = fn(vp_create_out_view);
+    t[DestroyVideoProcessorOutputView] = fn(vp_destroy);
+    t[VideoProcessorSetStreamRotation] = fn(vp_set_stream_rot);
+
     t[ContentProtectionCaps] = fn(no_protection);
     if (id == 3) {
         t[QueryVideoCapabilities] = fn(no_capabilities);
-        t[CheckVideoProcessorFormatConversion] = fn(no_conversion);
+        t[CheckVideoProcessorFormatConversion] = fn(vp_check_conversion);
+        t[VideoProcessorSetOutputColorSpace1] = fn(vp_set_out_cs1);
+        t[VideoProcessorSetOutputShaderUsage] = fn(vp_set_out_shader);
+        t[VideoProcessorSetStreamColorSpace1] = fn(vp_set_stream_cs1);
+        t[VideoProcessorSetStreamMirror] = fn(vp_set_stream_mirror);
+        t[VideoProcessorGetBehaviorHints] = fn(vp_behavior_hints);
         t[GetCryptoSessionPrivateDataSize] = fn(no_private_data);
     }
     return S_OK;

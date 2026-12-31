@@ -28,14 +28,16 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <sys/prctl.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/proc.h>
+#endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -58,6 +60,7 @@
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../oldlinux.hpp"
+#include "../os_compat.hpp"
 #include "../nls.hpp"
 #include "../nt/power.hpp"
 #include "draw.hpp"
@@ -101,6 +104,11 @@ struct StandaloneState {
 StandaloneState& standalone_state() { return shared_state<StandaloneState>(SLOT_STANDALONE); }
 
 bool host_child_of(pid_t pid, pid_t parent) {
+#if defined(__APPLE__)
+    struct proc_bsdinfo bi{};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != static_cast<int>(sizeof(bi))) return false;
+    return bi.pbi_status != SZOMB && bi.pbi_ppid == static_cast<uint32_t>(parent);
+#else
     char path[48], buf[256];
     std::snprintf(path, sizeof path, "/proc/%d/stat", static_cast<int>(pid));
     int fd = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -115,6 +123,7 @@ bool host_child_of(pid_t pid, pid_t parent) {
     int ppid = 0;
     return std::sscanf(e + 2, "%c %d", &state, &ppid) == 2 && state != 'Z' && state != 'X' &&
            ppid == static_cast<int>(parent);
+#endif
 }
 
 bool has_visible_user_window(const std::vector<u32>& pids) {
@@ -225,7 +234,7 @@ void say(Client& c, const std::string& line) {
     if (c.gone) return;
     std::string s = line + "\n";
     for (size_t at = 0; at < s.size();) {
-        ssize_t n = ::send(c.fd, s.data() + at, s.size() - at, MSG_NOSIGNAL);
+        ssize_t n = send_nosig(c.fd, s.data() + at, s.size() - at);
         if (n <= 0) {
             ::shutdown(c.fd, SHUT_RDWR);
             return;
@@ -339,16 +348,86 @@ void blend_window(Window* w, const Rect& r0) {
     }
 }
 
+// Fast 16-pixel (64-byte cache-line) premultiplied overlay blit: skips loading destination for fully opaque
+// runs (common for Edge / D3D11 swapchains) and skips transparent runs without touching destination.
+inline void over_row_fast(u32* d, const u32* s, i32 n) {
+    i32 x = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    for (; x + 16 <= n; x += 16) {
+        uint32x4_t p0 = vld1q_u32(s + x);
+        uint32x4_t p1 = vld1q_u32(s + x + 4);
+        uint32x4_t p2 = vld1q_u32(s + x + 8);
+        uint32x4_t p3 = vld1q_u32(s + x + 12);
+        uint32x4_t and_all = vandq_u32(vandq_u32(p0, p1), vandq_u32(p2, p3));
+        if (vminvq_u32(vshrq_n_u32(and_all, 24)) == 255) {
+            vst1q_u32(d + x, p0);
+            vst1q_u32(d + x + 4, p1);
+            vst1q_u32(d + x + 8, p2);
+            vst1q_u32(d + x + 12, p3);
+            continue;
+        }
+        uint32x4_t or_all = vorrq_u32(vorrq_u32(p0, p1), vorrq_u32(p2, p3));
+        if (vmaxvq_u32(or_all) == 0) continue;
+        over_row(d + x, s + x, 16);
+    }
+#endif
+    if (x < n) over_row(d + x, s + x, n - x);
+}
+
+// Single-pass copy of window surface + DirectComposition overlay: for opaque overlay cache lines, never
+// reads w->surf at all (cuts memory traffic ~50% inside UserGuard on full-screen Edge / D3D11 frames).
+inline void fused_surf_over_row(u32* d, const u32* surf, const u32* ov, i32 n) {
+    i32 x = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    for (; x + 16 <= n; x += 16) {
+        uint32x4_t p0 = vld1q_u32(ov + x);
+        uint32x4_t p1 = vld1q_u32(ov + x + 4);
+        uint32x4_t p2 = vld1q_u32(ov + x + 8);
+        uint32x4_t p3 = vld1q_u32(ov + x + 12);
+        uint32x4_t and_all = vandq_u32(vandq_u32(p0, p1), vandq_u32(p2, p3));
+        if (vminvq_u32(vshrq_n_u32(and_all, 24)) == 255) {
+            vst1q_u32(d + x, p0);
+            vst1q_u32(d + x + 4, p1);
+            vst1q_u32(d + x + 8, p2);
+            vst1q_u32(d + x + 12, p3);
+            continue;
+        }
+        uint32x4_t s0 = vld1q_u32(surf + x);
+        uint32x4_t s1 = vld1q_u32(surf + x + 4);
+        uint32x4_t s2 = vld1q_u32(surf + x + 8);
+        uint32x4_t s3 = vld1q_u32(surf + x + 12);
+        vst1q_u32(d + x, s0);
+        vst1q_u32(d + x + 4, s1);
+        vst1q_u32(d + x + 8, s2);
+        vst1q_u32(d + x + 12, s3);
+        uint32x4_t or_all = vorrq_u32(vorrq_u32(p0, p1), vorrq_u32(p2, p3));
+        if (vmaxvq_u32(or_all) != 0) over_row(d + x, ov + x, 16);
+    }
+#endif
+    if (x < n) {
+        std::memcpy(d + x, surf + x, size_t(n - x) * 4);
+        over_row(d + x, ov + x, n - x);
+    }
+}
+
 // What DirectComposition shows on top of a window and the windows in it.
 void lay_over(Window* w, const Rect& r0) {
     Rect r = intersect(r0, w->client());
     if (r.empty() || !w->visible()) return;
     const Rect at = w->client();
-    if (w->over)
-        for (i32 y = r.top; y < std::min(r.bottom, at.top + w->over_h); ++y) {
-            const u32* from = w->over + size_t(y - at.top) * w->over_w + (r.left - at.left);
-            over_row(frame_pixels() + size_t(y) * g_to.w + r.left, from, std::min(r.right, at.left + w->over_w) - r.left);
+    if (w->over) {
+        const i32 y1 = std::min(r.bottom, at.top + w->over_h);
+        const i32 x1 = std::min(r.right, at.left + w->over_w);
+        const i32 n = x1 - r.left;
+        if (n > 0) {
+            u32* out = frame_pixels();
+            for (i32 y = r.top; y < y1; ++y) {
+                const u32* from = w->over + size_t(y - at.top) * w->over_w + (r.left - at.left);
+                over_row_fast(out + size_t(y) * g_to.w + r.left, from, n);
+            }
         }
+    }
+    if (!w->first_child()) return;
     std::vector<Window*> kids;
     for (Window* k = w->first_child(); k; k = k->next()) kids.push_back(k);
     for (size_t i = kids.size(); i-- > 0;) lay_over(kids[i], r);
@@ -371,6 +450,36 @@ Rect visible_frame(Window* w) {
 }
 
 void opaque_window(Window* w, const Rect& r) {
+    if (w->overlays && w->over && !w->glass && w->visible()) {
+        const Rect wr = w->rect();
+        const Rect surf_bounds{wr.left, wr.top, wr.left + w->surf_w, wr.top + w->surf_h};
+        const Rect at = w->client();
+        const Rect ov_bounds = intersect(at, Rect{at.left, at.top, at.left + w->over_w, at.top + w->over_h});
+        const Rect ov = intersect(intersect(r, surf_bounds), ov_bounds);
+        if (!ov.empty()) {
+            // Copy border strips of r outside the fused overlay rectangle.
+            if (r.top < ov.top) copy_window(w, Rect{r.left, r.top, r.right, ov.top});
+            if (ov.bottom < r.bottom) copy_window(w, Rect{r.left, ov.bottom, r.right, r.bottom});
+            if (r.left < ov.left) copy_window(w, Rect{r.left, ov.top, ov.left, ov.bottom});
+            if (ov.right < r.right) copy_window(w, Rect{ov.right, ov.top, r.right, ov.bottom});
+            u32* out = frame_pixels();
+            const i32 n = ov.right - ov.left;
+            for (i32 y = ov.top; y < ov.bottom; ++y) {
+                const u32* surf = w->surf + size_t(y - wr.top) * w->surf_w + (ov.left - wr.left);
+                const u32* over = w->over + size_t(y - at.top) * w->over_w + (ov.left - at.left);
+                fused_surf_over_row(out + size_t(y) * g_to.w + ov.left, surf, over, n);
+            }
+            if (w->first_child()) {
+                const Rect child_clip = intersect(r, at);
+                if (!child_clip.empty()) {
+                    std::vector<Window*> kids;
+                    for (Window* k = w->first_child(); k; k = k->next()) kids.push_back(k);
+                    for (size_t i = kids.size(); i-- > 0;) lay_over(kids[i], child_clip);
+                }
+            }
+            return;
+        }
+    }
     copy_window(w, r);
     show_glass(w, r);
     if (w->overlays) lay_over(w, r);
@@ -709,7 +818,7 @@ void arrange(std::vector<std::shared_ptr<Client>>& all) {
                 if (c->frame) munmap(c->frame, kFrameHeader + size_t(c->frame_w) * c->frame_h * 4);
                 if (c->memory >= 0) ::close(c->memory);
                 const size_t size = kFrameHeader + size_t(vw) * vh * 4;
-                c->memory = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-view", 1 /*MFD_CLOEXEC*/));
+                c->memory = memfd_create_compat("pocketnt-view", true);
                 c->frame = nullptr;
                 c->frame_w = vw;
                 c->frame_h = vh;
@@ -778,10 +887,9 @@ struct SoundProcess {
             g_records = std::any_of(std::begin(shared->streams), std::end(shared->streams), [](auto& s) { return s.pid && s.running && s.recording; });
         if (pid > 0 || !shared->wanted || now - started < 500) return;
         started = now;
-        char self[512];
-        ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-        if (n <= 0) return;
-        std::string dir(self, n);
+        std::string self = self_exe_path();
+        if (self.empty()) return;
+        std::string dir = self;
         dir.resize(dir.rfind('/') + 1);
         std::string path;
         for (const char* name : {"pntsound", "libpntsound.so"})
@@ -789,7 +897,9 @@ struct SoundProcess {
         if (path.empty()) return;
         pid = fork();
         if (pid) return;
+#if defined(__linux__)
         prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
         for (int s : {SIGCHLD, SIGPIPE}) signal(s, SIG_DFL);
         int fd = fcntl(kSoundFd, F_DUPFD, 200);
         dup2(fd, 3);
@@ -842,6 +952,7 @@ i64 now_us() {
     const char* path = write_file ? std::getenv("POCKETNT_SCREEN") : nullptr;
     auto* h = reinterpret_cast<FrameHeader*>(g_frame);
     u64 written = 0, last_reap = 0, last_drawn = 0;
+    i64 last_dirty_us = 0;
     pid_t loader = -1, lsass = -1, logon = -1;
     bool unwritten = false;
     Outside outside;
@@ -1012,8 +1123,15 @@ i64 now_us() {
         } else if (display().theme == 2 && (loader < 0 || kill(loader, 0) != 0)) {
             display().theme = 3;
         }
-        // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
-        if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(8000 - (now_us() - began), 1000, 8000)));
+        // At most ~120 FPS during continuous updates, with zero artificial sleep on isolated interactive frames.
+        if (!dirty.empty()) {
+            const i64 now = now_us();
+            if (ev->seq.load() != seen || (now - last_dirty_us) < 8000) {
+                const i64 left = 8000 - (now - began);
+                if (left > 500) ::usleep(static_cast<useconds_t>(std::min<i64>(left, 8000)));
+            }
+            last_dirty_us = now_us();
+        }
         ev->wait(seen, display().theme == 2 || display().services == 2 || logon > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250);
     }
 }
@@ -1041,9 +1159,12 @@ pid_t run_program(const std::string& line, bool service) {
     dup2(null, 0);
     if (service) {
         ::close(kLivenessFd);
+#if defined(__linux__)
         prctl(PR_SET_PDEATHSIG, SIGKILL);  // the host normally ends the services; this is for when it cannot
+#endif
     }
-    execv("/proc/self/exe", argv.data());
+    std::string self = self_exe_path();
+    execv(self.empty() ? "/proc/self/exe" : self.c_str(), argv.data());
     _exit(127);
 }
 
@@ -1171,7 +1292,7 @@ bool send_frame(Client& c, int memory, i32 w, i32 h) {
     k->cmsg_type = SCM_RIGHTS;
     k->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(k), &memory, sizeof memory);
-    return ::sendmsg(c.fd, &m, MSG_NOSIGNAL) == static_cast<ssize_t>(s.size());
+    return sendmsg_nosig(c.fd, &m) == static_cast<ssize_t>(s.size());
 }
 
 void serve(std::shared_ptr<Client> c) {
@@ -1196,14 +1317,13 @@ void serve(std::shared_ptr<Client> c) {
 
 void accept_all(int listener) {
     for (;;) {
-        int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        int fd = accept_cloexec(listener);
         if (fd < 0) {
             ::usleep(100000);
             continue;
         }
-        ucred who{};
-        socklen_t n = sizeof who;
-        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) != 0 || who.uid != getuid()) {
+        uid_t uid = 0;
+        if (!peer_uid(fd, uid) || uid != getuid()) {
             ::close(fd);
             continue;
         }
@@ -1306,11 +1426,10 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
             dup2(liveness_write, kLivenessFd);
             ::close(liveness_write);
         }
-        int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int s = socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
+        unix_socket_unlink(socket);
         sockaddr_un a{};
-        a.sun_family = AF_UNIX;
-        std::strncpy(a.sun_path + 1, socket.c_str(), sizeof a.sun_path - 2);
-        socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + std::min(socket.size(), sizeof a.sun_path - 2));
+        socklen_t len = unix_socket_addr(a, socket);
         if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&a), len) != 0 || ::listen(s, 4) != 0)
             fatal("session socket %s: %s", socket.c_str(), strerror(errno));
         std::thread(accept_all, s).detach();

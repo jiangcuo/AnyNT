@@ -142,6 +142,9 @@ constexpr u64 dpiContext = 0x120;  // u32: awareness | DPI << 8
 
 u64 heap_alloc(u64 size);  // zeroed
 void heap_free(u64 p);
+// Process-local < 2 GiB guest buffer for 32-bit WOW64 callbacks when the session heap is >= 4 GiB.
+u64 wow_alloc(u64 size);   // zeroed
+void wow_free(u64 p);
 constexpr u64 kClassNameA = 0x30;  // in CLS
 u64 ansi_name(const std::u16string& name);
 u64 heap_base();
@@ -152,6 +155,14 @@ struct HeapBlock {  // for the time of a call
     explicit HeapBlock(u64 size) : p(heap_alloc(size)) {}
     ~HeapBlock() { heap_free(p); }
     HeapBlock(const HeapBlock&) = delete;
+};
+struct WowBlock {  // same as HeapBlock, guaranteed < 2 GiB for 32-bit WOW64 user code
+    u64 p = 0;
+    WowBlock() = default;
+    void alloc(u64 size) { wow_free(p); p = wow_alloc(size); }
+    explicit WowBlock(u64 size) : p(wow_alloc(size)) {}
+    ~WowBlock() { wow_free(p); }
+    WowBlock(const WowBlock&) = delete;
 };
 
 u64 handle_alloc(u8 type, u64 obj, u32 owner_tid);  // stores the handle at obj+0

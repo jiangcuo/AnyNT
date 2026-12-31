@@ -25,6 +25,7 @@
 #include "boot.hpp"
 #include "image.hpp"
 #include "log.hpp"
+#include "os_compat.hpp"
 
 namespace pn {
 
@@ -122,6 +123,10 @@ static std::string callers(Call& c) {
     u64 fp = c.frame_pointer();
     char b[24];
     std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(c.return_address() & mask));
+#elif defined(POCKETNT_DARWIN_A64JIT)
+    u64 fp = c.uc->x[29];
+    char b[24];
+    std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(c.uc->x[30] & mask));
 #else
     u64 fp = c.uc->uc_mcontext.regs[29];
     char b[24];
@@ -198,7 +203,7 @@ void dispatch_syscall(u32 ssn, Call& c) {
     bool user = (ssn & 0x1000) && !(s.name && std::strncmp(s.name, "NtGdiDdDDI", 10) == 0);
     // Windows code never runs with the user lock held; if it did, the desktop would soon stop.
     if (win32k::user_lock_held()) {
-        logf("[session] thread %d came into %s with the user lock", gettid(), syscall_name(ssn));
+        logf("[session] thread %u came into %s with the user lock", host_tid(), syscall_name(ssn));
         win32k::user_unlock_all();
     }
     if (ssn & 0x1000) win32k::show_composition(true);

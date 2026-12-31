@@ -3,11 +3,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
-#include <sys/syscall.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/proc.h>
+#include <sys/random.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -20,13 +24,18 @@
 #include "../../../driver/common/sound.hpp"
 #include "../log.hpp"
 #include "../oldlinux.hpp"
+#include "../os_compat.hpp"
 #include "../spawn.hpp"
 #include "../vm.hpp"
 #include "host.hpp"
 
 namespace pn::win32k {
 
+#if defined(POCKETNT_DARWIN_A64JIT) || defined(__APPLE__)
+u64 g_session_base = 0x7000000000ull;
+#else
 u64 g_session_base = 0xC0000000;
+#endif
 
 namespace {
 
@@ -56,23 +65,34 @@ static_assert(sizeof(Block) == 16);
 
 // Interior page range [a, e) strictly after the Block header + freelist link and within the block.
 void punch_range(u64 b, u64 total, u64& a, u64& e) {
-    a = align_up(b + sizeof(Block) + 8, kPage);
-    e = align_down(b + total, kPage);
+#if defined(__APPLE__)
+    constexpr u64 kPunchPage = 16384;
+#else
+    constexpr u64 kPunchPage = kPage;
+#endif
+    a = align_up(b + sizeof(Block) + 8, kPunchPage);
+    e = align_down(b + total, kPunchPage);
 }
 
 Root* root() { return reinterpret_cast<Root*>(g_session_base); }
 
-long futex(std::atomic<u32>* w, int op, u32 val, const timespec* ts = nullptr) {
-    return syscall(SYS_futex, reinterpret_cast<u32*>(w), op, val, ts, nullptr, 0);
-}
-
 // libc caches it, and corrects it in the child of a fork. A cache of our own did not: the session
 // host, forked after the first use of the lock, went by the id of the thread that forked it, and
 // the two were in each other's critical sections.
-u32 self_tid() { return static_cast<u32>(gettid()); }
+u32 self_tid() { return host_tid(); }
 
 // A process that has ended keeps its id until its parent asks for its status: kill() finds it still.
 bool thread_dead(u32 tid) {
+#if defined(__APPLE__)
+    const pid_t pid = host_pid_of_tid(tid);
+    if (pid <= 0) return true;
+    if (kill(pid, 0) != 0) return errno == ESRCH;
+    struct proc_bsdinfo bi{};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == static_cast<int>(sizeof(bi))) {
+        return bi.pbi_status == SZOMB;
+    }
+    return false;
+#else
     if (kill(static_cast<pid_t>(tid), 0) != 0) return errno == ESRCH;
     char path[40], line[256];
     std::snprintf(path, sizeof path, "/proc/%u/stat", tid);
@@ -84,6 +104,7 @@ bool thread_dead(u32 tid) {
     line[n] = 0;
     const char* state = std::strrchr(line, ')');
     return state && state[1] && (state[2] == 'Z' || state[2] == 'X');
+#endif
 }
 
 // Size classes: 16-byte steps to 1 KB, then four steps per doubling.
@@ -143,7 +164,7 @@ static void take(ShmLock& l, u32 me) {
             w |= kWaiters;
         }
         timespec ts{0, 200 * 1000000};
-        if (futex(&l.word, FUTEX_WAIT, w, &ts) == 0 || errno != ETIMEDOUT) continue;
+        if (futex_wait(&l.word, w, &ts) == 0 || errno != ETIMEDOUT) continue;
         // A holder that was killed never lets go. What it was changing may be half
         // done; that is still better than a desktop that never moves again.
         const u32 o = w & ~kWaiters;
@@ -158,7 +179,7 @@ static void take(ShmLock& l, u32 me) {
         if (++waited == 10) {
             logf("[session] thread %u has waited 2 s for %s, which %u holds (depth %u)%s%s", me, name_of(l),
                  o, l.depth, user ? " in " : "", user ? syscall_name(root()->service) : "");
-            syscall(SYS_tkill, o, SIGUSR2);  // it logs where it is (trap.cpp)
+            host_tkill(o, SIGUSR2);  // it logs where it is (trap.cpp)
         }
     }
 }
@@ -189,7 +210,7 @@ void ShmLock::lock() {
 
 void ShmLock::unlock() {
     if (--depth) return;
-    if (word.exchange(0, std::memory_order_release) & kWaiters) futex(&word, FUTEX_WAKE, 1);
+    if (word.exchange(0, std::memory_order_release) & kWaiters) futex_wake(&word, 1);
     if (!--t_locks) g_lockers--;
 }
 
@@ -248,12 +269,12 @@ void kill_process(int host_pid) {
 
 void ShmEvent::notify_all() {
     seq.fetch_add(1, std::memory_order_release);
-    futex(&seq, FUTEX_WAKE, 0x7FFFFFFF);
+    futex_wake(&seq, 0x7FFFFFFFu);
 }
 
 void ShmEvent::wait(u32 seen, u64 ms) {
     timespec ts{static_cast<time_t>(ms / 1000), static_cast<long>(ms % 1000) * 1000000};
-    futex(&seq, FUTEX_WAIT, seen, &ts);
+    futex_wait(&seq, seen, &ts);
 }
 
 // ---- memory -------------------------------------------------------------------------------
@@ -315,7 +336,11 @@ void shm_free(u64 p) {
     if (h->size >= kMadviseMin) {
         u64 a, e;
         punch_range(b, h->size, a, e);
+#if defined(__APPLE__)
+        if (e > a) madvise(reinterpret_cast<void*>(a), e - a, MADV_FREE);
+#else
         if (e > a && madvise(reinterpret_cast<void*>(a), e - a, MADV_REMOVE) == 0) punched = true;
+#endif
     }
     h->magic = punched ? kBlockPunched : 0;
     Root* r = root();
@@ -330,6 +355,13 @@ bool session_has(Slot i) { return root()->slots[i] != 0; }
 bool process_alive(u32 pid) {
     pid_t p = static_cast<pid_t>(pid / 8);
     if (kill(p, 0) != 0) return errno != ESRCH;
+#if defined(__APPLE__)
+    struct proc_bsdinfo bi{};
+    if (proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == static_cast<int>(sizeof(bi))) {
+        return bi.pbi_status != SZOMB;
+    }
+    return true;
+#else
     char path[48], buf[256];
     snprintf(path, sizeof path, "/proc/%d/stat", p);
     int fd = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -340,6 +372,7 @@ bool process_alive(u32 pid) {
     buf[n] = 0;
     const char* e = strrchr(buf, ')');
     return !e || (e[2] != 'Z' && e[2] != 'X');  // a zombie is gone
+#endif
 }
 
 u64 now_ms() {
@@ -356,7 +389,9 @@ static void launch(pid_t host, int liveness_write, int zygote_server) {
     pid_t me = getpid(), program = fork();
     if (program < 0) fatal("fork: %s", strerror(errno));
     if (program == 0) {
+#if defined(__linux__)
         prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
         if (getppid() != me) _exit(1);
         return;
     }
@@ -378,7 +413,11 @@ static u32 acp_from_args(const std::vector<std::string>& args) {
 }
 
 // The last one is for a phone that has no room below 4 GB. What was tried of 32-bit programs runs with it, too.
+#if defined(POCKETNT_DARWIN_A64JIT) || defined(__APPLE__)
+constexpr u64 kPlaces[] = {0x7000000000ull, 0x7100000000ull, 0x7200000000ull, 0x7300000000ull, 0x7400000000ull};
+#else
 constexpr u64 kPlaces[] = {0xC0000000, 0xD0000000, 0xB0000000, 0xA0000000, 0x90000000, 0x80000000, 0x1E00000000};
+#endif
 
 static bool g_session_mapped = false;
 
@@ -388,6 +427,24 @@ static bool try_map_session() {
 
 // What is in the way, or nobody can tell from a log.
 static void say_whats_there() {
+#if defined(__APPLE__)
+    mach_vm_address_t addr = g_session_base;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    while (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                          reinterpret_cast<vm_region_info_t>(&info), &count, &obj) == KERN_SUCCESS) {
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        obj = MACH_PORT_NULL;
+        count = VM_REGION_BASIC_INFO_COUNT_64;
+        if (addr >= g_session_base + kSessionSize) break;
+        fprintf(stderr, "in the session's place: %llx-%llx\n",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(addr + size));
+        if (size == 0) break;
+        addr += size;
+    }
+#else
     FILE* f = fopen("/proc/self/maps", "re");
     if (!f) return;
     char line[512];
@@ -398,6 +455,7 @@ static void say_whats_there() {
         fprintf(stderr, "in the session's place: %s\n", line);
     }
     fclose(f);
+#endif
 }
 
 // The first process of a session: takes a place that is free.
@@ -442,17 +500,22 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
         if (root()->magic == kMagic) return;
         fatal("the session's memory is not ours");
     }
-    int fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-session", 0));
+    int fd = memfd_create_compat("pocketnt-session", false);
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(kSessionSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kSessionFd);
-    fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-frame", 0));
+    fd = memfd_create_compat("pocketnt-frame", false);
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(kFrameSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kFrameFd);
-    fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-sound", 0));
+    fd = memfd_create_compat("pocketnt-sound", false);
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(sound::kSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kSoundFd);
-    fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-time", 0));
-    if (fd < 0 || ftruncate(fd, kPage) != 0) fatal("memfd: %s", strerror(errno));
+    fd = memfd_create_compat("pocketnt-time", false);
+#if defined(__APPLE__)
+    constexpr off_t kTimeBytes = 16384;
+#else
+    constexpr off_t kTimeBytes = kPage;
+#endif
+    if (fd < 0 || ftruncate(fd, kTimeBytes) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kTimeFd);
     float whole = 1;
     pwrite(kSoundFd, &whole, sizeof whole, offsetof(sound::Shared, gain));

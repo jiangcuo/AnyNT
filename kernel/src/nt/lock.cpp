@@ -63,7 +63,7 @@ int set_lock(int fd, struct flock l) {
 
 }  // namespace
 
-NTSTATUS share_open(int fd, u32 access, u32 share) {
+NTSTATUS share_open(int fd, u32 access, u32 share, bool fresh) {
     constexpr u32 kAll = 0x10000000, kMaximum = 0x02000000;
     u32 uses = 0;  // FILE_SHARE_READ 1, WRITE 2, DELETE 4
     if (access & (0x80000000 | 0x20000000 | kAll | kMaximum | 0x1 | 0x20)) uses |= 1;  // READ_DATA, EXECUTE
@@ -82,6 +82,14 @@ NTSTATUS share_open(int fd, u32 access, u32 share) {
         return false;
     };
     const u32 denies = ~share & 7;
+    if (fresh) {
+        // Brand-new O_CREAT|O_EXCL inode: no other handle can hold a conflicting mark yet.
+        ranges(uses | (denies << Denies), [](int fd, u32 first, u32 count) {
+            set_mark(fd, first, count);
+            return false;
+        });
+        return st::SUCCESS;
+    }
     ke::Guard g;
     if (ranges((uses << Denies) | denies | ((uses & 2) ? 1u << HasImage : 0), marked))
         return st::SHARING_VIOLATION;

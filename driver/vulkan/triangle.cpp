@@ -128,10 +128,26 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &qprio;
 
+    std::vector<const char*> dev_exts;
+    uint32_t dext_count = 0;
+    if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &dext_count, nullptr) == VK_SUCCESS && dext_count) {
+        std::vector<VkExtensionProperties> dexts(dext_count);
+        if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &dext_count, dexts.data()) == VK_SUCCESS) {
+            for (const auto& ext : dexts) {
+                if (std::strcmp(ext.extensionName, "VK_KHR_portability_subset") == 0) {
+                    dev_exts.push_back("VK_KHR_portability_subset");
+                    break;
+                }
+            }
+        }
+    }
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+    dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
 
     VkDevice dev = VK_NULL_HANDLE;
     VkResult r = vkCreateDevice(phys, &dci, nullptr, &dev);

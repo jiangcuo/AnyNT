@@ -201,7 +201,7 @@ static std::vector<Cache> caches(u32 n) {
 static void put_cache(u64 at, const Cache& cache) {
     u16 line = cache.line;
     if (!line) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
         u64 ctr;
         __asm__("mrs %0, ctr_el0" : "=r"(ctr));
         line = static_cast<u16>(4u << (cache.type == 1 ? ctr & 15 : ctr >> 16 & 15));
@@ -644,7 +644,8 @@ static u64 map_system32_file(const std::string& name, u64* size_out) {
     struct stat sb;
     fstat(fd, &sb);
     u64 base = 0;
-    NTSTATUS s = AddressSpace::get().map_view(base, sb.st_size, MEM_MAPPED, PAGE_READONLY, fd, 0, false, nullptr);
+    NTSTATUS s = AddressSpace::get().map_view(base, sb.st_size, MEM_MAPPED, PAGE_READONLY, fd, 0, false, nullptr,
+                                              g_wow ? 0x7FFFFFFF : 0);
     ::close(fd);
     if (!nt_success(s)) return 0;
     if (size_out) *size_out = sb.st_size;

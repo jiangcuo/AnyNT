@@ -171,7 +171,9 @@ u64 attr_alloc() {
     }
     if (at == end) {
         u64 base = 0, size = 64 * kAttrSize;
-        if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
+        VmPlacement low;
+        if (g_wow) low.zero_bits = 0x7FFFFFFF;
+        if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, low)))
             fatal("win32k: no memory for DC attributes");
         at = base;
         end = base + 64 * kAttrSize;
@@ -269,13 +271,25 @@ void gdi_connect() {
     std::lock_guard lk(t.mu);
     if (t.shared) return;
     u64 base = 0, size = kSharedSize;
-    if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return;
+    VmPlacement low;
+    if (g_wow) low.zero_bits = 0x7FFFFFFF;
+    if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, low))) return;
     t.shared = base;
     make_stock_objects(t);
     for (u32 i = 0; i < 22; ++i) *gp<u64>(base + 0x1800b0 + 8 * i) = stock_object(i);  // GetStockObject's table
+    *gp<u32>(base + 0x180090) = 1;              // DisplaySettingsUniqueness (GdiEntry13): non-zero so dxgi initializes refresh Hz
     *gp<u32>(base + 0x180094) = 1;              // the language pack: gdi32 shapes text itself (Uniscribe)
     *gp<u64>(process().peb + 0xF8) = base;      // PEB->GdiSharedHandleTable
     PN_INFO("[gdi] handle table at %llx", (unsigned long long)base);
+}
+
+void gdi_bump_display_uniqueness() {
+    Table& t = table();
+    std::lock_guard lk(t.mu);
+    if (!t.shared) return;
+    u32* u = gp<u32>(t.shared + 0x180090);
+    u32 next = *u + 1;
+    *u = next ? next : 1;
 }
 
 // NtGdiInit2() -> the cookie for the handle table's user pointers

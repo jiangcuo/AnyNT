@@ -1,7 +1,9 @@
 #include "usb_optical.hpp"
 
+#if defined(__linux__)
 #include <linux/usbdevice_fs.h>
 #include <sys/ioctl.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -90,6 +92,7 @@ UsbBotDrive::UsbBotDrive(int usb_fd, u8 ep_in, u8 ep_out, u8 lun)
 bool UsbBotDrive::bulk_transfer(u8 ep, void* buf, u32 len, u32 timeout_ms, u32& transferred) {
     transferred = 0;
     if (fd_ < 0) return false;
+#if defined(__linux__)
     usbdevfs_bulktransfer bt{};
     bt.ep = ep;
     bt.len = len;
@@ -102,6 +105,14 @@ bool UsbBotDrive::bulk_transfer(u8 ep, void* buf, u32 len, u32 timeout_ms, u32& 
     if (rc < 0) return false;
     transferred = static_cast<u32>(rc);
     return true;
+#else
+    (void)ep;
+    (void)buf;
+    (void)len;
+    (void)timeout_ms;
+    errno = ENOTSUP;
+    return false;
+#endif
 }
 
 bool UsbBotDrive::scsi_command(const u8* cdb, u8 cdb_len, void* data, u32 data_len, bool data_in, u32 timeout_ms) {

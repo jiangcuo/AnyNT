@@ -35,6 +35,7 @@
 #include "../image.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../thread.hpp"
 #include "../win32k/session.hpp"
 
@@ -89,7 +90,7 @@ struct Reply {
 bool send_all(int fd, const void* p, size_t n) {
     auto* b = static_cast<const char*>(p);
     while (n) {
-        ssize_t k = ::send(fd, b, n, MSG_NOSIGNAL);
+        ssize_t k = send_nosig(fd, b, n, 0);
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) return false;
         b += k;
@@ -111,15 +112,11 @@ bool receive_all(int fd, void* p, size_t n) {
 }
 
 socklen_t address_of(const std::string& name, sockaddr_un& a) {
-    a = {};
-    a.sun_family = AF_UNIX;
-    size_t n = std::min(name.size(), sizeof a.sun_path - 1);
-    std::memcpy(a.sun_path + 1, name.data(), n);
-    return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+    return unix_socket_addr(a, name);
 }
 
 int connect_to(const std::string& name) {
-    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     sockaddr_un a;
     socklen_t n = address_of(name, a);
@@ -148,7 +145,11 @@ struct Pending {
 };
 
 struct Server {
+    ~Server() {
+        if (!name.empty() && !handed_off) unix_socket_unlink(name);
+    }
     std::string name;
+    bool handed_off = false;
     std::mutex mu;
     std::list<Client> clients;
     std::map<u64, Pending> pending;
@@ -229,7 +230,8 @@ NTSTATUS open_server(std::shared_ptr<File>& out) {
     char name[80];
     std::snprintf(name, sizeof name, "pnt-%llx-con-%d-%u", (unsigned long long)win32k::session_id(), getpid(), ++count);
     s->name = name;
-    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    unix_socket_unlink(s->name);
+    int fd = socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un a;
     socklen_t n = address_of(s->name, a);
     if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&a), n) != 0 || ::listen(fd, 64) != 0) {
@@ -349,7 +351,7 @@ NTSTATUS condrv_open(const std::u16string& path, u64 attrs, u32 access, u32 opti
         } else if (last == u"CONNECT") {
             q.function = kConnect;
             q.process = process().pid;
-            q.object = static_cast<u64>(gettid()) * 8;
+            q.object = static_cast<u64>(host_tid()) * 8;
             q.output_size = 24;
             s = open_over(to, ConKind::Connect, q, ea_value, out);
             if (nt_success(s)) {
@@ -382,7 +384,12 @@ NTSTATUS condrv_open(const std::u16string& path, u64 attrs, u32 access, u32 opti
 }
 
 std::string condrv_encode(const File& f) {
-    if (Server* s = server_of(f)) return std::string(24, '\0') + std::string(8, '\0') + s->name;
+    if (Server* s = server_of(f)) {
+        // The receiving process (e.g. conhost.exe under ConPTY) now owns the listening socket
+        // path; do not unlink the Unix socket file if the creator closes its handle first.
+        s->handed_off = true;
+        return std::string(24, '\0') + std::string(8, '\0') + s->name;
+    }
     Link* l = link_of(f);
     u64 v[4] = {l->process, l->object, l->server_pid, 0};
     if (f.wait_on && f.wait_on->cell) {
@@ -549,10 +556,9 @@ static NTSTATUS next_request(Server& s, int listener, u64 out, u32 out_len, u64&
         }
         std::lock_guard lk(s.mu);
         if (polls[0].revents) {
-            int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
-            ucred peer{};
-            socklen_t n = sizeof peer;
-            if (fd >= 0 && (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &n) != 0 || peer.uid != getuid())) ::close(fd), fd = -1;
+            int fd = accept_cloexec(listener);
+            uid_t puid = 0;
+            if (fd >= 0 && (!peer_uid(fd, puid) || puid != getuid())) ::close(fd), fd = -1;
             if (fd >= 0) {
                 Client c;
                 c.fd = fd;

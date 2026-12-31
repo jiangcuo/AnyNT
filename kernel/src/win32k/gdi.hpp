@@ -166,6 +166,7 @@ Rects shifted(const Rects& a, i32 dx, i32 dy);
 Rect bounds(const Rects& a);
 
 void gdi_connect();
+void gdi_bump_display_uniqueness();
 
 // Bitmaps of the session: gdi_adopt puts one into this process's table; session_dib makes sure the
 // one with this handle is there, if it exists.

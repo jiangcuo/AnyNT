@@ -1,6 +1,6 @@
 #include "unaligned.hpp"
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
 
 
 #include <fcntl.h>

@@ -4,6 +4,9 @@
 // bookkeeping of memory and synchronization. The phone's GPU is a second one (gpu.cpp).
 #include <algorithm>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <array>
 #include <chrono>
@@ -27,6 +30,7 @@
 #include "dcomp.hpp"
 #include "dxgk.hpp"
 #include "gpu.hpp"
+#include "hevc_vt.hpp"
 #include "vulkan.hpp"
 #include "draw.hpp"
 #include "internal.hpp"
@@ -541,8 +545,11 @@ NTSYS(NtGdiDdDDICreateAllocation) {
         PN_TRACE("    allocation kind %u %ux%u format %u pitch %u: %u bytes", o->what.kind, o->what.width, o->what.height, o->what.format,
                  o->what.pitch, o->what.size);
         if (o->what.kind == 3 && (o->what.format == 87 || o->what.format == 88) && o->what.width && o->what.height && o->what.pitch < o->what.width * 4) {
-            o->what.pitch = o->what.width * 4;
-            if (u64(o->what.pitch) * o->what.height > o->size) o->size = u64(o->what.pitch) * o->what.height;
+            // Preserve the driver's actual row stride (e.g. Win11 26H1 WARP 16-bit DirectDraw/D3D9 staging
+            // surfaces write 4bpp rows at pitch = width*2, reaching (height-1)*pitch + width*4 bytes),
+            // while ensuring the backing allocation is large enough not to overflow on the final rows.
+            const u64 min_bytes = u64(o->what.height - 1) * o->what.pitch + u64(o->what.width) * 4;
+            if (min_bytes > o->size) o->size = min_bytes;
         }
         if (!o->memory) {
             u64 size = o->size ? o->size : 4096;
@@ -808,23 +815,52 @@ static NTSTATUS present_composed(Thread* th, u64 p, u32 flags, const std::shared
     // The program may have drawn only some rectangles {count@0x494, up to 16 of them}; the rest stays as it was.
     std::vector<Rect> parts{{0, 0, f->width, f->height}};
     if (u32 n = *gp<u32>(p + 0x494); n && n <= 16) {
-        auto last = shown_frame(*gp<u64>(p + 0x180));
-        if (last && last->width == f->width && last->height == f->height && !last->pixels.empty()) {
-            f->pixels = last->pixels;
-            parts.assign(gp<Rect>(p + 0x498), gp<Rect>(p + 0x498) + n);
+        const Rect* req = gp<Rect>(p + 0x498);
+        bool covers_all = false;
+        for (u32 i = 0; i < n; ++i) {
+            if (req[i].left <= 0 && req[i].top <= 0 && req[i].right >= f->width && req[i].bottom >= f->height) {
+                covers_all = true;
+                break;
+            }
+        }
+        if (!covers_all) {
+            auto last = shown_frame(*gp<u64>(p + 0x180));
+            if (last && last->width == f->width && last->height == f->height && !last->pixels.empty()) {
+                f->pixels = last->pixels;
+                parts.assign(req, req + n);
+            }
         }
     }
+    const bool packed_src = made.empty() && a.pitch == static_cast<u32>(a.width * 4);
     for (Rect r : parts) {
         r = intersect(r, {0, 0, f->width, f->height});
+        if (r.empty()) continue;
+        if (!rgba && r.left == 0 && r.right == f->width && (packed_src || !made.empty())) {
+            const u32* in = made.empty() ? gp<u32>(src->memory + u64(r.top) * a.pitch) : made.data() + size_t(r.top) * a.width;
+            u32* out = f->pixels.data() + size_t(r.top) * a.width;
+            std::memcpy(out, in, size_t(r.bottom - r.top) * size_t(a.width) * 4);
+            continue;
+        }
         for (i32 y = r.top; y < r.bottom; ++y) {
             const u32* in = made.empty() ? gp<u32>(src->memory + u64(y) * a.pitch) : made.data() + size_t(y) * a.width;
             u32* out = f->pixels.data() + size_t(y) * a.width;
-            if (!rgba) std::copy(in + r.left, in + std::max(r.left, r.right), out + r.left);
-            else
-                for (i32 x = r.left; x < r.right; ++x) out[x] = (in[x] & 0xFF00FF00) | (in[x] >> 16 & 0xFF) | (in[x] & 0xFF) << 16;
+            if (!rgba) {
+                std::memcpy(out + r.left, in + r.left, size_t(r.right - r.left) * 4);
+            } else {
+                i32 x = r.left;
+#if defined(__aarch64__)
+                static constexpr uint8_t kSwizzle[16] = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
+                const uint8x16_t tbl = vld1q_u8(kSwizzle);
+                for (; x + 4 <= r.right; x += 4) {
+                    uint8x16_t px = vld1q_u8(reinterpret_cast<const uint8_t*>(in + x));
+                    vst1q_u8(reinterpret_cast<uint8_t*>(out + x), vqtbl1q_u8(px, tbl));
+                }
+#endif
+                for (; x < r.right; ++x) out[x] = (in[x] & 0xFF00FF00) | (in[x] >> 16 & 0xFF) | (in[x] & 0xFF) << 16;
+            }
         }
     }
-    f->opaque = a.format == 88;
+    f->opaque = (a.format == 88 || a.format == 93 || a.format == 85);
     if (!show_frame(*gp<u64>(p + 0x180), f)) return st::INVALID_HANDLE;
     frame_done(p, th);
     return st::SUCCESS;
@@ -879,8 +915,12 @@ NTSYS(NtGdiDdDDIPresent) {
     auto b = std::make_shared<Bitmap>();
     b->width = static_cast<i32>(a.width);
     b->height = static_cast<i32>(a.height);
-    b->dib_bits = other_bits ? reinterpret_cast<u64>(made.data()) : src->memory;
-    b->dib_stride = other_bits ? static_cast<i32>(a.width * 4) : a.pitch;
+    if (other_bits) {
+        b->external = made.data();
+    } else {
+        b->dib_bits = src->memory;
+        b->dib_stride = a.pitch;
+    }
     u64 h = window_dc(w, false);
     if (auto d = dc_get(h)) put_frame(*d, to, *b, from, rgba);
     release_dc(h);
@@ -907,8 +947,16 @@ NTSYS(NtGdiDdDDIWaitForVerticalBlankEvent) {
     if (!p || !is_adapter(*gp<u32>(p)) || *gp<u32>(p + 8)) return st::INVALID_PARAMETER;
     const u64 now = display_clock(), height = static_cast<u64>(screen()->height), all = height + blank_lines(u32(height));
     const u64 blank = now / kPicture * kPicture + kPicture * height / all, until = blank > now ? blank : blank + kPicture;
+#if defined(__APPLE__)
+    if (until > now) {
+        const u64 diff = until - now;
+        timespec rem{time_t(diff / 1'000'000'000), long(diff % 1'000'000'000)};
+        while (nanosleep(&rem, &rem) < 0 && errno == EINTR) {}
+    }
+#else
     timespec t{time_t(until / 1'000'000'000), long(until % 1'000'000'000)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, nullptr) == EINTR) {}
+#endif
     return st::SUCCESS;
 }
 
@@ -999,6 +1047,13 @@ NTSYS(NtGdiDdDDIEscape) {
     // WARP, about to use an allocation {what, hAllocation} that it has opened and not made.
     if ((code == 0 || code == 0xD) && size == 8) return find(gp<u32>(data)[1], Object::Allocation) ? st::SUCCESS : st::INVALID_PARAMETER;
     if (code == 4) return st::SUCCESS;
+    if (code == ::hevc::Escape::kMagic && size >= sizeof(::hevc::Escape)) {
+        ::hevc::Escape esc{};
+        if (!vm_copy_from_guest(&esc, data, sizeof esc)) return st::ACCESS_VIOLATION;
+        NTSTATUS s = hevc_escape(esc);
+        if (!vm_copy_to_guest(data, &esc, sizeof esc)) return st::ACCESS_VIOLATION;
+        return s;
+    }
     if (*gp<u32>(p) == kGpu && have_gpu() && code == ::gpu::Escape::kMagic && size >= sizeof(::gpu::Escape))
         return gpu_escape(*gp<::gpu::Escape>(data));
     if (*gp<u32>(p) == kGpu && vulkan_available() && code == ::pntvk::Escape::kMagic && size >= sizeof(::pntvk::Escape))

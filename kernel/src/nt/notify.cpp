@@ -4,8 +4,13 @@
 // Lock order: notify_mutex(), then wait_mutex().
 #include <poll.h>
 #include <pthread.h>
+#if defined(__linux__)
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/event.h>
+#endif
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -20,6 +25,7 @@
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../nls.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
 #include "alpc.hpp"
@@ -29,7 +35,8 @@ namespace pn {
 namespace {
 
 constexpr NTSTATUS S_PENDING = 0x103, S_CLEANUP = 0x10B, S_ENUM_DIR = 0x10C, S_CANCELLED = 0xC0000120;
-constexpr u32 ADDED = 1, REMOVED = 2, MODIFIED = 3, RENAMED_OLD = 4, RENAMED_NEW = 5;
+constexpr u32 ADDED = 1, REMOVED = 2, MODIFIED = 3;
+[[maybe_unused]] constexpr u32 RENAMED_OLD = 4, RENAMED_NEW = 5;
 constexpr u32 FILTER_FILE_NAME = 1, FILTER_DIR_NAME = 2, FILTER_ATTRIBUTES = 4;  // the rest: contents
 constexpr size_t kMaxWatches = 512;  // directories of one watched tree
 
@@ -56,27 +63,167 @@ struct Change {
 };
 
 // What a directory's handle keeps from its first request on.
+#if defined(__APPLE__)
+struct DirEntrySnap {
+    bool is_dir = false;
+    i64 mtime_sec = 0;
+    i64 mtime_nsec = 0;
+    i64 size = 0;
+    mode_t mode = 0;
+    ino_t ino = 0;
+};
+struct DirWatch {
+    std::string sub;
+    std::map<std::string, DirEntrySnap> entries;
+};
+#endif
+
 struct Watch {
     ~Watch() {
+#if defined(__APPLE__)
+        for (auto& [dfd, _] : dir_watches)
+            if (dfd >= 0) ::close(dfd);
+#endif
         if (fd >= 0) ::close(fd);
     }
     int fd = -1;
     std::string root;
     u32 filter = 0;
     bool tree = false;
+#if defined(__APPLE__)
+    std::map<int, DirWatch> dir_watches;  // open O_EVTONLY dir fd -> sub & snapshot
+#else
     std::map<int, std::string> below;  // of each watched directory: "" or "sub/dir/"
+#endif
     std::list<std::shared_ptr<Request>> requests;
 };
 
 struct State {
     std::list<std::weak_ptr<Watch>> watches;
     int wake = -1;
+#if defined(__APPLE__)
+    int wake_w = -1;
+#endif
 };
 State& state() {
     static State s;
     return s;
 }
 
+#if defined(__APPLE__)
+std::map<std::string, DirEntrySnap> scan_dir_entries(const std::string& full_dir) {
+    std::map<std::string, DirEntrySnap> snap;
+    DIR* d = opendir(full_dir.c_str());
+    if (!d) return snap;
+    while (dirent* e = readdir(d)) {
+        if (!std::strcmp(e->d_name, ".") || !std::strcmp(e->d_name, "..")) continue;
+        struct stat sb {};
+        const std::string p = full_dir + "/" + e->d_name;
+        if (::lstat(p.c_str(), &sb) != 0) continue;
+        const timespec mt = stat_mtime(sb);
+        snap[e->d_name] = {S_ISDIR(sb.st_mode), static_cast<i64>(mt.tv_sec), static_cast<i64>(mt.tv_nsec),
+                           static_cast<i64>(sb.st_size), sb.st_mode, sb.st_ino};
+    }
+    closedir(d);
+    return snap;
+}
+
+void watch_directory(Watch& w, const std::string& sub) {
+    if (w.dir_watches.size() >= kMaxWatches) return;
+    const std::string full = w.root + "/" + sub;
+    int dfd = ::open(full.c_str(), O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return;
+    struct kevent kev {};
+    EV_SET(&kev, static_cast<uintptr_t>(dfd), EVFILT_VNODE, EV_ADD | EV_CLEAR,
+           NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_LINK, 0, nullptr);
+    if (::kevent(w.fd, &kev, 1, nullptr, 0, nullptr) < 0) {
+        ::close(dfd);
+        return;
+    }
+    DirWatch dw;
+    dw.sub = sub;
+    dw.entries = scan_dir_entries(full);
+    std::vector<std::string> subdirs;
+    if (w.tree) {
+        for (const auto& [name, st] : dw.entries)
+            if (st.is_dir) subdirs.push_back(sub + name + "/");
+    }
+    w.dir_watches.emplace(dfd, std::move(dw));
+    for (const auto& child : subdirs) watch_directory(w, child);
+}
+
+bool read_changes(Watch& w, std::vector<Change>& out) {
+    struct PendingEntry {
+        std::string path;
+        bool is_dir;
+        ino_t ino;
+        bool matched = false;
+    };
+    std::vector<PendingEntry> added, removed;
+    std::vector<std::string> modified;
+    struct kevent evs[64];
+    timespec zero{};
+    int n;
+    while ((n = ::kevent(w.fd, nullptr, 0, evs, 64, &zero)) > 0) {
+        for (int i = 0; i < n; ++i) {
+            int dfd = static_cast<int>(evs[i].ident);
+            auto it = w.dir_watches.find(dfd);
+            if (it == w.dir_watches.end()) continue;
+            if (evs[i].fflags & (NOTE_DELETE | NOTE_RENAME)) {
+                ::close(dfd);
+                w.dir_watches.erase(it);
+                continue;
+            }
+            const std::string sub = it->second.sub;
+            auto fresh = scan_dir_entries(w.root + "/" + sub);
+            const auto& old = it->second.entries;
+            std::vector<std::string> new_dirs;
+            for (const auto& [name, st] : fresh) {
+                auto oit = old.find(name);
+                if (oit == old.end()) {
+                    if (st.is_dir && w.tree) new_dirs.push_back(sub + name + "/");
+                    if (w.filter & (st.is_dir ? FILTER_DIR_NAME : FILTER_FILE_NAME))
+                        added.push_back({sub + name, st.is_dir, st.ino, false});
+                } else {
+                    const auto& ost = oit->second;
+                    bool content_changed = (ost.mtime_sec != st.mtime_sec || ost.mtime_nsec != st.mtime_nsec || ost.size != st.size);
+                    bool attr_changed = (ost.mode != st.mode);
+                    if ((content_changed && (w.filter & ~(FILTER_FILE_NAME | FILTER_DIR_NAME | FILTER_ATTRIBUTES))) ||
+                        (attr_changed && (w.filter & FILTER_ATTRIBUTES))) {
+                        modified.push_back(sub + name);
+                    }
+                }
+            }
+            for (const auto& [name, ost] : old) {
+                if (fresh.find(name) == fresh.end()) {
+                    if (w.filter & (ost.is_dir ? FILTER_DIR_NAME : FILTER_FILE_NAME))
+                        removed.push_back({sub + name, ost.is_dir, ost.ino, false});
+                }
+            }
+            it->second.entries = std::move(fresh);
+            for (const auto& child : new_dirs) watch_directory(w, child);
+        }
+    }
+    // Pair removed + added entries that share an inode (and file/dir kind) into RENAMED_OLD/RENAMED_NEW.
+    for (auto& r : removed) {
+        if (!r.ino) continue;
+        for (auto& a : added) {
+            if (!a.matched && a.ino == r.ino && a.is_dir == r.is_dir) {
+                r.matched = a.matched = true;
+                out.push_back({RENAMED_OLD, r.path});
+                out.push_back({RENAMED_NEW, a.path});
+                break;
+            }
+        }
+    }
+    for (const auto& a : added)
+        if (!a.matched) out.push_back({ADDED, a.path});
+    for (const auto& r : removed)
+        if (!r.matched) out.push_back({REMOVED, r.path});
+    for (const auto& p : modified) out.push_back({MODIFIED, p});
+    return false;
+}
+#else
 void watch_directory(Watch& w, const std::string& sub) {
     if (w.below.size() >= kMaxWatches) return;
     u32 mask = IN_ONLYDIR | IN_EXCL_UNLINK;
@@ -129,6 +276,7 @@ bool read_changes(Watch& w, std::vector<Change>& out) {
     }
     return lost;
 }
+#endif
 
 // FILE_NOTIFY_INFORMATION, or its extended form, for each change; 0 if they do not fit.
 u32 write_changes(const Watch& w, const Request& r, const std::vector<Change>& changes) {
@@ -213,8 +361,13 @@ void* notify_main(void*) {
         }
         if (::poll(fds.data(), fds.size(), -1) < 0) continue;
         if (fds[0].revents) {
+#if defined(__APPLE__)
+            char drain[64];
+            while (::read(fds[0].fd, drain, sizeof drain) > 0) {}
+#else
             u64 n;
             (void)!::read(fds[0].fd, &n, 8);
+#endif
         }
         std::lock_guard lk(notify_mutex());
         for (size_t i = 0; i < open.size(); ++i)
@@ -225,7 +378,12 @@ void* notify_main(void*) {
 void wake_notify() {  // notify_mutex() held
     State& s = state();
     if (s.wake < 0) {
+#if defined(__APPLE__)
+        int p[2];
+        if (pipe_cloexec(p, true) == 0) s.wake = p[0], s.wake_w = p[1];
+#else
         s.wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+#endif
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -233,8 +391,13 @@ void wake_notify() {  // notify_mutex() held
         if (pthread_create(&t, &attr, notify_main, nullptr) != 0) fatal("cannot start the notify thread");
         pthread_attr_destroy(&attr);
     }
+#if defined(__APPLE__)
+    char one = 1;
+    if (s.wake_w >= 0) (void)!::write(s.wake_w, &one, 1);
+#else
     u64 one = 1;
     (void)!::write(s.wake, &one, 8);
+#endif
 }
 
 NTSTATUS notify_change(Call& c, bool extended) {
@@ -258,7 +421,12 @@ NTSTATUS notify_change(Call& c, bool extended) {
         auto w = std::static_pointer_cast<Watch>(f->state);
         if (!w) {
             w = std::make_shared<Watch>();
+#if defined(__APPLE__)
+            w->fd = ::kqueue();
+            if (w->fd >= 0) set_fd_cloexec(w->fd);
+#else
             w->fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+#endif
             if (w->fd < 0) return 0xC000009A;  // STATUS_INSUFFICIENT_RESOURCES
             w->root = f->host_path;
             w->filter = c.arg32(7);

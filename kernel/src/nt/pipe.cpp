@@ -29,8 +29,10 @@
 
 #include "../file.hpp"
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
+#include "../vm.hpp"
 #include "../win32k/session.hpp"
 #include "afd.hpp"
 #include "token.hpp"
@@ -108,6 +110,10 @@ PipeInstance::~PipeInstance() {
     for (int p : peers) ::close(p);
     if (client_fd >= 0) ::close(client_fd);
     if (marker >= 0) ::close(marker);
+    if (!address.empty()) {
+        unix_socket_unlink(address);
+        unix_socket_unlink(address + "+");
+    }
 }
 
 namespace {
@@ -136,20 +142,48 @@ std::string address_base(const std::u16string& name) {
     return buf;
 }
 
+#ifdef POLLRDHUP
+constexpr short kPollRdhup = POLLRDHUP;
+#else
+constexpr short kPollRdhup = 0;
+#endif
+
+int dup3_cloexec(int oldfd, int newfd) {
+#if defined(__APPLE__)
+    int r = ::dup2(oldfd, newfd);
+    if (r >= 0) set_fd_cloexec(newfd);
+    return r;
+#else
+    return ::dup3(oldfd, newfd, O_CLOEXEC);
+#endif
+}
+
 socklen_t fill_address(sockaddr_un& a, const std::string& name) {
-    std::memset(&a, 0, sizeof a);
-    a.sun_family = AF_UNIX;
-    std::memcpy(a.sun_path + 1, name.data(), name.size());
-    return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+    return unix_socket_addr(a, name);
 }
 
 // A socket with that address, or -1 with errno.
-int bound_socket(int type, const std::string& name) {
-    int s = ::socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
+int bound_socket(int type, const std::string& name, bool nonblock = false) {
+    int s = socket_cloexec(AF_UNIX, type, 0, nonblock);
     if (s < 0) return -1;
     sockaddr_un a;
     socklen_t n = fill_address(a, name);
     if (::bind(s, reinterpret_cast<sockaddr*>(&a), n) == 0) return s;
+#if defined(__APPLE__)
+    if (errno == EADDRINUSE) {
+        // Reclaim stale filesystem socket left behind by an exited process.
+        int probe = socket_cloexec(AF_UNIX, type, 0, true);
+        bool dead = false;
+        if (probe >= 0) {
+            if (::connect(probe, reinterpret_cast<sockaddr*>(&a), n) != 0 && errno == ECONNREFUSED) dead = true;
+            ::close(probe);
+        }
+        if (dead) {
+            unix_socket_unlink(name);
+            if (::bind(s, reinterpret_cast<sockaddr*>(&a), n) == 0) return s;
+        }
+    }
+#endif
     int e = errno;
     ::close(s);
     errno = e;
@@ -157,20 +191,31 @@ int bound_socket(int type, const std::string& name) {
 }
 bool address_taken(const std::string& name) {
     int s = bound_socket(SOCK_DGRAM, name);
-    if (s >= 0) ::close(s);
+    if (s >= 0) {
+        ::close(s);
+        unix_socket_unlink(name);
+    }
     return s < 0 && errno == EADDRINUSE;
 }
 
 void size_buffers(int fd, bool messages) {
+#if defined(__APPLE__)
+    // macOS AF_UNIX defaults to an 8 KiB send/recv buffer, causing Chromium/Edge Mojo IPC
+    // 64 KiB writes to fragment and stall; bump both byte- and message-mode pipe buffers.
+    int n = messages ? (1 << 20) : (256 << 10);
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &n, sizeof n);
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &n, sizeof n);
+#else
     if (!messages) return;  // a message has to fit
     int n = 1 << 20;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &n, sizeof n);
+#endif
 }
 
 int listener(const std::string& address, bool messages) {
     // A client that waits for the name may hold it for a moment.
     for (int i = 0; i < 200; ++i) {
-        int s = bound_socket((messages ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_NONBLOCK, address + "+");
+        int s = bound_socket(messages ? kSeqPacketType : SOCK_STREAM, address + "+", true);
         if (s >= 0) {
             ::listen(s, 0);
             return s;
@@ -182,6 +227,11 @@ int listener(const std::string& address, bool messages) {
 }
 
 std::shared_ptr<File> pipe_file(int fd, const std::u16string& name, u32 options, bool messages) {
+#if defined(__APPLE__)
+    // On macOS XNU, send(..., MSG_DONTWAIT) on AF_UNIX ignores MSG_DONTWAIT unless O_NONBLOCK
+    // is set on the fd and blocks forever in __sendto under net().mu! Keep every pipe fd nonblocking.
+    if (fd >= 0) set_fd_nonblock(fd);
+#endif
     auto f = make_fd_file(-1, false, Device::Pipe);
     attach_endpoint(*f, fd);
     f->nt_path = kRoot + name;
@@ -204,7 +254,7 @@ bool send_fd(int channel, int fd) {
     h->cmsg_type = SCM_RIGHTS;
     h->cmsg_len = CMSG_LEN(sizeof(int));
     std::memcpy(CMSG_DATA(h), &fd, sizeof fd);
-    return ::sendmsg(channel, &m, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
+    return sendmsg_nosig(channel, &m, MSG_DONTWAIT) == 1;
 }
 
 int receive_fd(int channel) {
@@ -216,7 +266,7 @@ int receive_fd(int channel) {
     m.msg_iovlen = 1;
     m.msg_control = control;
     m.msg_controllen = sizeof control;
-    if (::recvmsg(channel, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 1) return -1;
+    if (recvmsg_cloexec(channel, &m, MSG_DONTWAIT) != 1) return -1;
     cmsghdr* h = CMSG_FIRSTHDR(&m);
     if (!h || h->cmsg_type != SCM_RIGHTS) return -1;
     int fd;
@@ -232,7 +282,7 @@ bool accept_client(File& f) {
     if (f.pipe->state != PipeState::Listening) return f.pipe->state == PipeState::Connected;
     int s = -1, from = -1;
     for (int tries = 0;; ++tries) {
-        s = ::accept4(f.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        s = accept_cloexec(f.fd, nullptr, nullptr, true);
         if (s >= 0 || peers.empty()) break;
         const bool taken = errno == EINVAL;  // it was shut down: somebody has the client, and is about to send it
         for (int p : peers)
@@ -247,15 +297,20 @@ bool accept_client(File& f) {
     if (s < 0) return false;
     // No other client may come to it, and whoever waits for this one wakes up.
     if (from < 0 && !peers.empty()) ::shutdown(f.fd, SHUT_RDWR);
+#if defined(__APPLE__)
+    set_fd_nonblock(s);
+#else
     fcntl(s, F_SETFL, 0);
+#endif
     size_buffers(s, f.messages);
     for (int p : peers) {
         if (p != from) send_fd(p, s);
         ::close(p);
     }
     peers.clear();
-    ::dup3(s, f.fd, O_CLOEXEC);  // which stops the listening
+    dup3_cloexec(s, f.fd);  // which stops the listening
     ::close(s);
+    if (!f.pipe->address.empty()) unix_socket_unlink(f.pipe->address + "+");
     f.pipe->state = PipeState::Connected;
     return true;
 }
@@ -270,8 +325,16 @@ NTSTATUS not_connected(File& f) {
 long next_message(int fd) {
     char ch;
     for (;;) {
+#if defined(__APPLE__)
+        ssize_t n = ::recv(fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n > 0) {
+            int avail = 0;
+            return (::ioctl(fd, FIONREAD, &avail) == 0 && avail > 0) ? avail : n;
+        }
+#else
         ssize_t n = ::recv(fd, &ch, 1, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
         if (n > 0) return n;
+#endif
         if (n == 0) return -2;
         if (errno != EINTR) return errno == EAGAIN ? -1 : -2;
     }
@@ -307,6 +370,26 @@ bool read_once(File& f, u64 buf, u32 len, NTSTATUS& s, u64& info) {
         return size != -1;
     }
     for (;;) {
+#if defined(POCKETNT_DARWIN_A64JIT)
+        if (len && vm_needs_bounce(buf, len, true)) {
+            std::vector<u8> tmp(len);
+            for (;;) {
+                ssize_t n = ::recv(f.fd, tmp.data(), len, MSG_DONTWAIT);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && errno == EAGAIN) return false;
+                if (n <= 0) {
+                    s = PIPE_IS_BROKEN;
+                    return true;
+                }
+                if (!vm_copy_to_guest(buf, tmp.data(), static_cast<size_t>(n))) {
+                    s = st::ACCESS_VIOLATION;
+                    return true;
+                }
+                info = static_cast<u64>(n);
+                return true;
+            }
+        }
+#endif
         ssize_t n = ::recv(f.fd, gp<void>(buf), len, MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) return false;
@@ -318,8 +401,25 @@ bool read_once(File& f, u64 buf, u32 len, NTSTATUS& s, u64& info) {
 
 bool write_once(File& f, u64 buf, u32 len, u64& sent, NTSTATUS& s) {
     s = st::SUCCESS;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    if (sent < len && vm_needs_bounce(buf + sent, len - sent, false)) {
+        std::vector<u8> tmp(len - sent);
+        if (!vm_copy_from_guest(tmp.data(), buf + sent, tmp.size())) return s = st::ACCESS_VIOLATION, true;
+        size_t off = 0;
+        while (off < tmp.size()) {
+            ssize_t n = send_nosig(f.fd, tmp.data() + off, tmp.size() - off, MSG_DONTWAIT);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN) return false;
+            if (n < 0) return s = errno == EMSGSIZE ? 0xC0000206u : PIPE_CLOSING, true;
+            off += static_cast<size_t>(n);
+            sent += static_cast<u64>(n);
+            if (f.messages) break;
+        }
+        return true;
+    }
+#endif
     while (sent < len) {
-        ssize_t n = ::send(f.fd, gp<void>(buf + sent), len - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        ssize_t n = send_nosig(f.fd, gp<void>(buf + sent), len - sent, MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) return false;
         if (n < 0) return s = errno == EFAULT ? st::ACCESS_VIOLATION : errno == EMSGSIZE ? 0xC0000206u : PIPE_CLOSING, true;
@@ -365,15 +465,29 @@ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::sha
     u32 missing = 0;
     for (u32 i = 0; i < kMaxInstances && missing < 4; ++i) {
         std::string address = base + std::to_string(i);
-        for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
-            int s = ::socket(AF_UNIX, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#if defined(__APPLE__)
+        const int types[] = {SOCK_STREAM};
+#else
+        const int types[] = {SOCK_STREAM, SOCK_SEQPACKET};
+#endif
+        for (int type : types) {
+            int s = socket_cloexec(AF_UNIX, type, 0, true);
             if (s < 0) return st::INSUFFICIENT_RESOURCES;
             sockaddr_un a;
             socklen_t n = fill_address(a, address + "+");
             if (::connect(s, reinterpret_cast<sockaddr*>(&a), n) == 0) {
+#if defined(__APPLE__)
+                set_fd_nonblock(s);
+#else
                 fcntl(s, F_SETFL, 0);
-                size_buffers(s, type == SOCK_SEQPACKET);
-                out = pipe_file(s, name, options, type == SOCK_SEQPACKET);
+#endif
+#if defined(__linux__)
+                const bool is_msg = (type == SOCK_SEQPACKET);
+#else
+                const bool is_msg = false;
+#endif
+                size_buffers(s, is_msg);
+                out = pipe_file(s, name, options, is_msg);
                 out->access = access;
                 return st::SUCCESS;
             }
@@ -420,7 +534,17 @@ NTSYS(NtCreateNamedPipeFile) {
         std::snprintf(buf, sizeof buf, "Anonymous.%d.%u", static_cast<int>(getpid()), ++g_serial);
         name = widen(buf);
         int sv[2];
+#if defined(__APPLE__)
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
+        for (int i = 0; i < 2; ++i) {
+            set_fd_cloexec(sv[i]);
+            set_fd_nonblock(sv[i]);
+            set_sock_nosigpipe(sv[i]);
+            size_buffers(sv[i], messages);
+        }
+#else
         if (socketpair(AF_UNIX, (messages ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
+#endif
         fd = sv[0];
         inst->client_fd = sv[1];
         inst->state = PipeState::Connected;
@@ -441,7 +565,7 @@ NTSYS(NtCreateNamedPipeFile) {
         if (c.arg32(1) & (0xC0000000 | 0x10000000 | 0x02000000 | 0x3)) {
             fd = listener(inst->address, messages);
         } else {
-            fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            fd = socket_cloexec(AF_UNIX, SOCK_DGRAM, 0);
             inst->state = PipeState::Disconnected;
         }
         if (fd < 0) return st::INSUFFICIENT_RESOURCES;
@@ -501,7 +625,18 @@ std::string pipe_encode(const File& f, int& channel) {
         std::lock_guard lk(f.pipe->mu);
         server = std::string(1, static_cast<char>('0' + static_cast<int>(f.pipe->state))) + f.pipe->address;
         int sv[2];
+#if defined(__APPLE__)
+        const bool made_pair = f.pipe->state == PipeState::Listening && ::socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0;
+        if (made_pair) {
+            set_fd_cloexec(sv[0]);
+            set_fd_cloexec(sv[1]);
+            set_fd_nonblock(sv[0]);
+            set_fd_nonblock(sv[1]);
+        }
+        if (made_pair) {
+#else
         if (f.pipe->state == PipeState::Listening && ::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0) {
+#endif
             send_fd(sv[0], f.fd);
             f.pipe->peers.push_back(sv[0]);
             channel = sv[1];
@@ -523,11 +658,17 @@ void pipe_decode(File& f, const std::string& s) {
         if (f.pipe->state == PipeState::Listening) {
             if (int l = receive_fd(f.fd); l >= 0) {
                 f.pipe->peers.push_back(fcntl(f.fd, F_DUPFD_CLOEXEC, 3));
-                ::dup3(l, f.fd, O_CLOEXEC);
+                dup3_cloexec(l, f.fd);
                 ::close(l);
             }
         }
     }
+#if defined(__APPLE__)
+    if (f.fd >= 0) {
+        set_fd_nonblock(f.fd);
+        size_buffers(f.fd, s[1] == '1');
+    }
+#endif
     attach_endpoint(f, f.fd);
     f.messages = s[1] == '1';
     f.read_messages = s[2] == '1';
@@ -556,8 +697,8 @@ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& 
             u32 np_state = static_cast<u32>(state);
             if (f->fd >= 0 && state == PipeState::Connected) {
                 if (ioctl(f->fd, FIONREAD, &avail) != 0) avail = 0;
-                pollfd pfd{f->fd, POLLIN | POLLRDHUP, 0};
-                if ((::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLRDHUP | POLLERR))) ||
+                pollfd pfd{f->fd, static_cast<short>(POLLIN | kPollRdhup), 0};
+                if ((::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | kPollRdhup | POLLERR))) ||
                     (f->sock && avail == 0 && next_message(f->fd) == -2))
                     np_state = 4;  // FILE_PIPE_CLOSING_STATE
             }
@@ -635,7 +776,10 @@ NTSTATUS wait_for_instance(u64 in, u32 in_len) {
             // Not one with somebody at the door already; there is no asking, so the client tries.
             int s = bound_socket(SOCK_STREAM, address + "+");
             if (s < 0 && errno == EADDRINUSE) return st::SUCCESS;
-            if (s >= 0) ::close(s);
+            if (s >= 0) {
+                ::close(s);
+                unix_socket_unlink(address + "+");
+            }
         }
         if (!any) return st::OBJECT_NAME_NOT_FOUND;
         auto passed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count() / 100;
@@ -666,7 +810,7 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
                 if (f.pipe->state == PipeState::Disconnected) {
                     int s = listener(f.pipe->address, f.messages);
                     if (s < 0) return st::INSUFFICIENT_RESOURCES;
-                    ::dup3(s, f.fd, O_CLOEXEC);
+                    dup3_cloexec(s, f.fd);
                     ::close(s);
                     f.pipe->state = PipeState::Listening;
                 } else if (f.pipe->state == PipeState::Connected) {
@@ -689,10 +833,11 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
             if (!f.pipe || f.pipe->address.empty()) return st::INVALID_DEVICE_REQUEST;
             std::lock_guard lk(f.pipe->mu);
             if (f.pipe->state == PipeState::Disconnected) return PIPE_DISCONNECTED;
-            int s = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);  // something for the descriptor to be
+            int s = socket_cloexec(AF_UNIX, SOCK_DGRAM, 0);  // something for the descriptor to be
             if (f.pipe->state == PipeState::Connected) shutdown(f.fd, SHUT_RDWR);
-            ::dup3(s, f.fd, O_CLOEXEC);
+            dup3_cloexec(s, f.fd);
             ::close(s);
+            unix_socket_unlink(f.pipe->address + "+");
             f.pipe->state = PipeState::Disconnected;
             f.rest.clear();
             return st::SUCCESS;
@@ -732,10 +877,17 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
             if (out_len < 4) return st::BUFFER_TOO_SMALL;
             u64 pid = process().pid;
             if ((whose == "Server") != !!f.pipe) {  // the other end's
+#if defined(__APPLE__)
+                pid_t who_pid = 0;
+                socklen_t n = sizeof who_pid;
+                if (getsockopt(f.fd, SOL_LOCAL, LOCAL_PEERPID, &who_pid, &n) == 0 && who_pid > 0)
+                    pid = static_cast<u64>(who_pid) * 8;
+#else
                 ucred who{};
                 socklen_t n = sizeof who;
                 getsockopt(f.fd, SOL_SOCKET, SO_PEERCRED, &who, &n);
                 pid = static_cast<u64>(who.pid) * 8;
+#endif
             }
             if (session) pid = 1;  // there is one session
             info = std::min<u32>(out_len, 8);

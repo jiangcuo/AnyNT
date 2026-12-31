@@ -1,12 +1,11 @@
 #include "object.hpp"
 
-#include <linux/futex.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
 
 #include "ke.hpp"
+#include "os_compat.hpp"
 #include "thread.hpp"
 
 namespace pn {
@@ -77,7 +76,7 @@ static void wake(Waiter& w) {
 static void bump_wakeups() {
     for (ObjectWakeup* w : g_wakeups) {
         w->seq->fetch_add(1);
-        syscall(SYS_futex, reinterpret_cast<u32*>(w->seq), FUTEX_WAKE, 0x7FFFFFFF, nullptr, nullptr, 0);
+        futex_wake(w->seq, 0x7FFFFFFFu);
     }
 }
 

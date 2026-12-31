@@ -2,11 +2,16 @@
 //
 // iphlpapi sets a row in a table of the network store to send one, and a change notification of that
 // row brings the result: from the driver to the NSI service, by RPC, and from there to the program.
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
 #include <errno.h>
 #include <time.h>
+#if defined(__linux__)
 #include <linux/errqueue.h>
-#include <netinet/in.h>
 #include <netinet/ip_icmp.h>
+#endif
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -19,6 +24,7 @@
 #include <vector>
 
 #include "../log.hpp"
+#include "../os_compat.hpp"
 #include "../syscall.hpp"
 #include "alpc.hpp"
 #include "nsi.hpp"
@@ -106,14 +112,16 @@ void report(const Echo& e, const Result& r) {
 Result ping(const Echo& e) {
     using Clock = std::chrono::steady_clock;
     Result r;
-    int s = ::socket(e.v6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, e.v6 ? static_cast<int>(IPPROTO_ICMPV6) : static_cast<int>(IPPROTO_ICMP));
+    int s = socket_cloexec(e.v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, e.v6 ? static_cast<int>(IPPROTO_ICMPV6) : static_cast<int>(IPPROTO_ICMP));
     if (s < 0) {
         PN_INFO("[icmp] no ICMP socket: %s", std::strerror(errno));
         r.status = NO_RESOURCES;
         return r;
     }
     int on = 1;
+#if defined(__linux__)
     setsockopt(s, e.v6 ? static_cast<int>(IPPROTO_IPV6) : static_cast<int>(IPPROTO_IP), e.v6 ? IPV6_RECVERR : IP_RECVERR, &on, sizeof on);
+#endif
     setsockopt(s, e.v6 ? static_cast<int>(IPPROTO_IPV6) : static_cast<int>(IPPROTO_IP), e.v6 ? IPV6_RECVHOPLIMIT : IP_RECVTTL, &on, sizeof on);
     if (e.ttl) setsockopt(s, e.v6 ? static_cast<int>(IPPROTO_IPV6) : static_cast<int>(IPPROTO_IP), e.v6 ? IPV6_UNICAST_HOPS : IP_TTL, &e.ttl, sizeof e.ttl);
     socklen_t alen = e.v6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
@@ -125,6 +133,17 @@ Result ping(const Echo& e) {
     packet[0] = e.v6 ? 128 : 8;
     std::memcpy(&packet[6], &seq, 2);
     packet.insert(packet.end(), e.data.begin(), e.data.end());
+#if defined(__APPLE__)
+    // macOS XNU SOCK_DGRAM IPPROTO_ICMP (IPv4) does not auto-fill the RFC 1071 checksum.
+    if (!e.v6) {
+        u32 sum = 0;
+        for (size_t i = 0; i + 1 < packet.size(); i += 2) sum += (u32(packet[i]) << 8) | packet[i + 1];
+        if (packet.size() & 1) sum += u32(packet.back()) << 8;
+        while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+        const u16 csum = htons(static_cast<u16>(~sum));
+        std::memcpy(&packet[2], &csum, 2);
+    }
+#endif
     auto start = Clock::now();
     auto unreachable = [&] {
         r.status = FAILED;
@@ -142,7 +161,7 @@ Result ping(const Echo& e) {
         if (passed > e.timeout) break;
         pollfd p{s, POLLIN, 0};
         if (::poll(&p, 1, static_cast<int>(e.timeout - passed)) <= 0) continue;
-        bool error = p.revents & POLLERR;
+        bool error = (p.revents & POLLERR) != 0;
         alignas(8) char control[512];
         iovec v{in.data(), in.size()};
         msghdr m{};
@@ -152,13 +171,22 @@ Result ping(const Echo& e) {
         m.msg_iovlen = 1;
         m.msg_control = control;
         m.msg_controllen = sizeof control;
+#if defined(__linux__)
         ssize_t n = ::recvmsg(s, &m, MSG_DONTWAIT | (error ? MSG_ERRQUEUE : 0));
+#else
+        if (error) {
+            unreachable();
+            break;
+        }
+        ssize_t n = ::recvmsg(s, &m, MSG_DONTWAIT);
+#endif
         if (n < 0) {
             if (errno == EAGAIN || errno == EINTR) continue;
             unreachable();
             break;
         }
         r.rtt = static_cast<u32>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+#if defined(__linux__)
         sock_extended_err ee{};
         for (cmsghdr* h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
             bool err = (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_RECVERR) ||
@@ -177,10 +205,24 @@ Result ping(const Echo& e) {
             if (ee.ee_origin == SO_EE_ORIGIN_ICMP || ee.ee_origin == SO_EE_ORIGIN_ICMP6) r.type = ee.ee_type, r.code = ee.ee_code;
             break;
         }
-        if (n < 8 || in[0] != (e.v6 ? 129 : 0) || std::memcmp(&in[6], &seq, 2) != 0) continue;
+        const size_t skip = 0;
+#else
+        for (cmsghdr* h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+            if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_RECVTTL && h->cmsg_len >= CMSG_LEN(1)) {
+                r.ttl = *reinterpret_cast<const u8*>(CMSG_DATA(h));
+            }
+        }
+        // macOS SOCK_DGRAM IPPROTO_ICMP (IPv4) prepends the IPv4 header on recv.
+        size_t skip = 0;
+        if (!e.v6 && n >= 20 && (in[0] >> 4) == 4) {
+            skip = static_cast<size_t>(in[0] & 0x0F) * 4;
+            if (!r.ttl) r.ttl = in[8];
+        }
+#endif
+        if (static_cast<size_t>(n) < skip + 8 || in[skip] != (e.v6 ? 129 : 0) || std::memcmp(&in[skip + 6], &seq, 2) != 0) continue;
         r.status = 0;
-        r.size = std::min<u32>(static_cast<u32>(n) - 8, e.room > e.header ? e.room - e.header : 0);
-        std::memcpy(gp<void>(e.reply + e.header), &in[8], r.size);
+        r.size = std::min<u32>(static_cast<u32>(static_cast<size_t>(n) - skip - 8), e.room > e.header ? e.room - e.header : 0);
+        std::memcpy(gp<void>(e.reply + e.header), &in[skip + 8], r.size);
         break;
     }
     ::close(s);
