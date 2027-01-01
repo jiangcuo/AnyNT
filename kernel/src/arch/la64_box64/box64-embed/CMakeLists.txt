@@ -30,8 +30,23 @@ set(BOX64_COMMON_DEFS
     NOGIT=1
 )
 
+set(DYNACACHE_HASH_HEADER "${CMAKE_CURRENT_BINARY_DIR}/dynacache_hashes.h")
+if(NOT EXISTS "${BOX64_ROOT}/src/dynacache_hashes.h" AND EXISTS "${BOX64_ROOT}/tools/gen_dynacache_hashes.py")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${BOX64_ROOT}/tools/gen_dynacache_hashes.py"
+            --root "${BOX64_ROOT}"
+            --output "${DYNACACHE_HASH_HEADER}"
+        RESULT_VARIABLE _box64_hash_rc
+    )
+    if(NOT _box64_hash_rc EQUAL 0)
+        message(FATAL_ERROR "Failed to generate dynacache_hashes.h (exit ${_box64_hash_rc})")
+    endif()
+endif()
+
 set(BOX64_INCLUDE_DIRS
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}"
     "${BOX64_ROOT}/src/dynarec/la64"
     "${BOX64_ROOT}/src/include"
     "${BOX64_ROOT}/src"
