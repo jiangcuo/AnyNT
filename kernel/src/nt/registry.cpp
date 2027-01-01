@@ -2,11 +2,15 @@
 #include <cstring>
 
 #include "../ke.hpp"
+#include "../fs.hpp"
 #include "../log.hpp"
 #include "../registry.hpp"
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "accounts.hpp"
+#include "keywatch.hpp"
+#include "token.hpp"
+#include "triggers.hpp"
 
 namespace pn {
 
@@ -16,7 +20,11 @@ constexpr u32 OBJ_OPENLINK = 0x100;
 
 struct Key : Object {
     explicit Key(std::shared_ptr<RegNode> n) : Object(ObjType::Key), node(std::move(n)) {}
+    ~Key() override {
+        if (watch) end_key_watch(*watch);
+    }
     std::shared_ptr<RegNode> node;
+    std::shared_ptr<KeyWatch> watch;
 };
 
 std::shared_ptr<Key> key_of(u64 h, NTSTATUS& s) {
@@ -37,6 +45,8 @@ u64 open_handle(std::shared_ptr<RegNode> n, u32 access, u32 attributes) {
 }  // namespace
 
 std::u16string key_path(Object* o) { return reg_path(*static_cast<Key*>(o)->node); }
+
+std::shared_ptr<RegNode> key_node(Object* o) { return static_cast<Key*>(o)->node; }
 
 std::shared_ptr<Object> open_key_path(const std::u16string& path) {
     RegistryLock lk;
@@ -86,20 +96,9 @@ struct Stats {
 Stats stats_of(RegNode& n) {
     reg_load_meta(n);
     Stats s;
-    bool pure_hive = !n.loaded && n.hive && !n.deleted_hive_kids;
-    if (pure_hive)
-        for (auto& k : n.kids)
-            if (k->hive != n.hive || k->deleted) { pure_hive = false; break; }
-    if (pure_hive && reg_hive_subkey_stats(n, s.subkeys, s.max_name, s.max_class)) {
-        // Read directly from hive nk header without materializing sibling RegNodes.
-    } else {
-        reg_load(n);
-        for (auto& k : n.kids) {
-            ++s.subkeys;
-            s.max_name = std::max<u32>(s.max_name, static_cast<u32>(k->name.size() * 2));
-            s.max_class = std::max<u32>(s.max_class, static_cast<u32>(k->cls.size() * 2));
-        }
-    }
+    s.subkeys = static_cast<u32>(n.kids.size());
+    for (size_t i = 0; i < n.kids.size(); ++i) s.max_name = std::max<u32>(s.max_name, static_cast<u32>(reg_kid_name_size(n, i) * 2));
+    for (auto& k : n.made) s.max_class = std::max<u32>(s.max_class, static_cast<u32>(k->cls.size() * 2));
     for (auto& v : n.values) {
         ++s.values;
         s.max_value_name = std::max<u32>(s.max_value_name, static_cast<u32>(v.name.size() * 2));
@@ -253,6 +252,9 @@ NTSTATUS open_key(Call& c, u64 handle_out, u32 access, u64 oa, u32 options) {
     s = reg_open(path, open_link, n);
     PN_TRACE("    key %s -> %08x", narrow(path).c_str(), s);
     if (!nt_success(s)) return s;
+    // The accounts of services: others than administrators cannot look into them, by which scripts tell the two apart.
+    if (std::u16string up = upcase(path); up.starts_with(u"\\REGISTRY\\USER\\S-1-5-19") || up.starts_with(u"\\REGISTRY\\USER\\S-1-5-20"))
+        if (effective_token()->limited) return st::ACCESS_DENIED;
     *gp<u64>(handle_out) = open_handle(n, access, attributes_of(oa));
     (void)c;
     return st::SUCCESS;
@@ -319,11 +321,16 @@ NTSYS(NtEnumerateKey) {
     reg_load(*k->node);
     u32 index = c.arg32(1);
     if (index >= k->node->kids.size()) return st::NO_MORE_ENTRIES;
-    RegNode& kid = *k->node->kids[index];
-    reg_load_meta(kid);
     std::vector<u8> blob;
     u32 fixed;
-    s = key_info(kid, c.arg32(2), blob, fixed);
+    RegNode peeked;
+    if (c.arg32(2) <= 1 && reg_peek_kid(*k->node, index, peeked)) {  // no more than its name, as most who go through all want
+        s = key_info(peeked, c.arg32(2), blob, fixed);
+    } else {
+        const std::shared_ptr<RegNode> kid = reg_kid(*k->node, index);
+        reg_load(*kid);
+        s = key_info(*kid, c.arg32(2), blob, fixed);
+    }
     if (!nt_success(s)) return s;
     return copy_out(blob, fixed, c.arg(3), c.arg32(4), c.arg(5));
 }
@@ -334,11 +341,10 @@ static bool setup_for_lsass(const std::u16string& value) {
     return making_accounts() && upcase(value) == u"SYSTEMSETUPINPROGRESS";
 }
 
-// services.exe asks whether a service is to start after the others. One that a program installed always is: Windows' own come
-// first, and programs that use COM wait for all that start by themselves.
-static bool starts_later(const std::u16string& name, RegNode& key) {
+// services.exe asks about a service that a program installed, and that starts by itself.
+static bool asks_of_programs(RegNode& key) {
     static const bool asks = narrow(process().image_path).ends_with("services.exe");
-    if (!asks || key.hive || upcase(name) != u"DELAYEDAUTOSTART") return false;
+    if (!asks || key.hive) return false;
     const RegValue *start = reg_value(key, u"Start"), *group = reg_value(key, u"Group");
     return start && !group && start->data.size() == 4 && start->data[0] == 2;
 }
@@ -360,6 +366,33 @@ static bool lsa_pid_value(RegValue& out) {
     return true;
 }
 
+// Whether it is to start after the others: always. Windows' own come first, and programs that use COM wait for all that start by
+// themselves.
+static bool starts_later(const std::u16string& name, RegNode& key) { return upcase(name) == u"DELAYEDAUTOSTART" && asks_of_programs(key); }
+
+// Those that start later start one by one, each when the one before runs, and the local session manager is one of them. A service that
+// asks for the sessions before it says that it runs would wait for the session manager, and that for the service, until the service
+// manager gives up after two minutes. On Windows the session manager runs long before, so here they need it.
+static bool needs_sessions(const std::u16string& name, RegNode& key, const RegValue* v, RegValue& needs) {
+    if (upcase(name) != u"DEPENDONSERVICE" || (v && v->type != reg::REG_MULTI_SZ) || !asks_of_programs(key)) return false;
+    // It can say so itself, also because a program wrote back what the service manager told it.
+    const auto has = v ? std::u16string_view(reinterpret_cast<const char16_t*>(v->data.data()), v->data.size() / 2) : std::u16string_view();
+    for (size_t i = 0, e; i < has.size() && has[i]; i = e + 1) {
+        e = std::min(has.find(u'\0', i), has.size());
+        if (upcase(std::u16string(has.substr(i, e - i))) == u"LSM") return false;
+    }
+    static const bool there = [] {
+        ResolvedPath lsm;
+        return nt_success(resolve_nt_path(u"\\SystemRoot\\System32\\lsm.dll", lsm)) && lsm.exists;
+    }();
+    if (!there) return false;
+    const std::u16string one(u"LSM\0\0", v && v->data.size() > 2 ? 4 : 5);
+    auto* p = reinterpret_cast<const u8*>(one.data());
+    needs = {name, reg::REG_MULTI_SZ, std::vector<u8>(p, p + one.size() * 2)};
+    if (one.size() == 4) needs.data.insert(needs.data.end(), v->data.begin(), v->data.end());
+    return true;
+}
+
 NTSYS(NtQueryValueKey) {
     // (KeyHandle, ValueName, KeyValueInformationClass, KeyValueInformation, Length, ResultLength)
     NTSTATUS s;
@@ -377,6 +410,8 @@ NTSYS(NtQueryValueKey) {
     PN_TRACE("    value %s\\%s%s", narrow(k->name).c_str(), narrow(name).c_str(), v ? "" : " (none)");
     static const RegValue kLater{u"DelayedAutostart", reg::REG_DWORD, {1, 0, 0, 0}};
     if (!v && starts_later(name, *k->node)) v = &kLater;
+    RegValue needs;
+    if (needs_sessions(name, *k->node, v, needs)) v = &needs;
     if (!v) return st::OBJECT_NAME_NOT_FOUND;
     std::vector<u8> blob;
     u32 fixed;
@@ -455,12 +490,14 @@ NTSYS(NtSetValueKey) {
     if (!k) return s;
     u32 size = c.arg32(5);
     if (size && !AddressSpace::get().readable(c.arg(4), size)) return st::ACCESS_VIOLATION;
-    std::u16string name = read_ustr(c.arg(1));
+    const std::u16string name = read_ustr(c.arg(1));
     if (is_lsa_pid(k->name, name)) {
         if (size >= 4) ke::set_lsa_pid(*gp<u32>(c.arg(4)));
         return st::SUCCESS;
     }
-    return reg_set_value(*k->node, name, c.arg32(3), gp<u8>(c.arg(4)), size);
+    s = reg_set_value(*k->node, name, c.arg32(3), gp<u8>(c.arg(4)), size);
+    if (nt_success(s)) service_set(*k->node, name);
+    return s;
 }
 
 NTSYS(NtDeleteValueKey) {
@@ -504,12 +541,47 @@ NTSYS(NtQueryOpenSubKeys) {
     return st::SUCCESS;
 }
 
-// Change notifications never fire: our registry only changes under the caller's own hand.
-NTSYS(NtNotifyChangeKey) { return 0x103; }           // STATUS_PENDING
-NTSYS(NtNotifyChangeMultipleKeys) { return 0x103; }
+// (key, event, APC, its context, status block, filter, tree, buffer, its size, asynchronous)
+NTSYS(NtNotifyChangeKey) {
+    NTSTATUS s;
+    auto k = key_of(c.arg(0), s);
+    if (!k) return s;
+    std::vector<std::u16string> paths;
+    {
+        RegistryLock lk;
+        paths.push_back(reg_path(*k->node));
+    }
+    return watch_keys(c, k->watch, std::move(paths), {c.arg(1), c.arg(2), c.arg(3), c.arg(4), c.arg32(5), c.flag(6), c.flag(9)});
+}
 
-// Mounts a registry hive file (including private REG_APP_HIVEs under \REGISTRY\A\{guid} used by VS 2022)
-// or returns the person's already-mounted profile hive.
+// (key, how many others, their OBJECT_ATTRIBUTES, event and on as above). There can be one other.
+NTSYS(NtNotifyChangeMultipleKeys) {
+    NTSTATUS s;
+    auto k = key_of(c.arg(0), s);
+    if (!k) return s;
+    if (c.arg32(1) > 1) return st::INVALID_PARAMETER;
+    std::vector<std::u16string> paths;
+    std::u16string other;
+    if (c.arg32(1)) {
+        s = object_path(c.arg(2), other);
+        if (!nt_success(s)) return s;
+    }
+    {
+        RegistryLock lk;
+        paths.push_back(reg_path(*k->node));
+        if (c.arg32(1)) {
+            std::shared_ptr<RegNode> n;
+            s = reg_open(other, false, n);
+            if (!nt_success(s)) return s;
+            paths.push_back(reg_path(*n));
+        }
+    }
+    return watch_keys(c, k->watch, std::move(paths), {c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg32(7), c.flag(8), c.flag(11)});
+}
+
+// A program can load a hive for itself. No other can be loaded, but the person's own registry is there from the start, as after
+// a logon. The profile service asks for it when a program loads the user's profile, and makes a temporary profile where it
+// cannot have it.
 static NTSTATUS load_key(u64 target, u64 source, u32 flags, u32 access, u64 handle_out) {
     std::u16string path, file;
     NTSTATUS s = object_path(target, path);
@@ -518,22 +590,39 @@ static NTSTATUS load_key(u64 target, u64 source, u32 flags, u32 access, u64 hand
         s = object_path(source, file);
         if (!nt_success(s)) return s;
     }
-    std::shared_ptr<RegNode> n;
-    s = reg_load_hive(path, file, flags, n);
-    PN_INFO("[registry] load %s at %s (flags=%#x): %08x", narrow(file).c_str(), narrow(path).c_str(), flags, s);
-    if (!nt_success(s)) return s;
     constexpr u32 REG_APP_HIVE = 0x10;
-    constexpr u32 REG_LOAD_HIVE_OPEN_HANDLE = 0x800;
-    if (handle_out && ((flags & (REG_APP_HIVE | REG_LOAD_HIVE_OPEN_HANDLE)) || upcase(path).starts_with(u"\\REGISTRY\\A\\")))
+    if (flags & REG_APP_HIVE) {
+        if (!handle_out) return st::INVALID_PARAMETER;
+        ResolvedPath at;
+        s = resolve_nt_path(file, at);
+        std::shared_ptr<RegNode> n;
+        if (nt_success(s)) s = reg_app_hive(at.host, n);
+        if (!nt_success(s)) {
+            PN_INFO("[registry] no hive %s: %08x", narrow(file).c_str(), s);
+            return s;
+        }
         *gp<u64>(handle_out) = open_handle(n, access, attributes_of(target));
+        return st::SUCCESS;
+    }
+    RegistryLock lk;
+    std::shared_ptr<RegNode> n;
+    const bool own = nt_success(reg_open(path, false, n)) && n && reg_is_users(*n);
+    PN_INFO("[registry] load %s at %s: %s", narrow(file).c_str(), narrow(path).c_str(), own ? "there already" : "denied");
+    if (!own) return st::ACCESS_DENIED;
+    constexpr u32 REG_LOAD_HIVE_OPEN_HANDLE = 0x800;
+    if ((flags & REG_LOAD_HIVE_OPEN_HANDLE) && handle_out) *gp<u64>(handle_out) = open_handle(n, access, attributes_of(target));
     return st::SUCCESS;
 }
 
+// The person stays logged on, so their registry stays. Program hives (\REGISTRY\A\<id>) keep their changes in the journal
+// and hold no open backing file once loaded, so unloading them succeeds while preserving the journaled state for reload.
 static NTSTATUS unload_key(u64 target) {
     std::u16string path;
     NTSTATUS s = object_path(target, path);
     if (!nt_success(s)) return s;
-    return reg_unload_hive(path);
+    RegistryLock lk;
+    std::shared_ptr<RegNode> n;
+    return nt_success(reg_open(path, false, n)) && n && (reg_is_users(*n) || reg_is_app_hive(*n)) ? st::SUCCESS : st::ACCESS_DENIED;
 }
 
 NTSYS(NtLoadKey) { return load_key(c.arg(0), c.arg(1), 0, 0, 0); }

@@ -20,6 +20,7 @@
 #include <string>
 #include <unordered_map>
 #include <deque>
+#include <mutex>
 #include <vector>
 
 #include "boot.hpp"
@@ -28,6 +29,8 @@
 #include "os_compat.hpp"
 
 namespace pn {
+
+std::atomic<u32> g_faults[3]{};  // unaligned, memory, instructions (trap.cpp)
 
 namespace {
 struct Slot {
@@ -46,33 +49,23 @@ std::deque<std::string> g_names;  // owns the names of unimplemented services (n
 
 SyscallRegistration::SyscallRegistration(const char* name, Handler h) { registry()[name] = h; }
 
-void bind_syscalls(u64 base, const char* image_name) {
-    if (g_ec) {  // the numbers are the ones of the ARM64 view
-        g_ec = false;
+static void bind_names(u64 base, const char* image_name) {
+    if (ec_view()) {  // the numbers are the ones of the ARM64 view; only for this thread, as others may start meanwhile
+        t_arm64_view = true;
         NTSTATUS s;
         const std::string n = image_name;
         auto sec = open_image_section(u"\\??\\C:\\Windows\\System32\\" + std::u16string(n.begin(), n.end()), s);
         u64 at = 0;
-        if (sec && nt_success(map_image(sec, at))) bind_syscalls(at, image_name);
-        g_ec = true;
+        if (sec && nt_success(map_image(sec, at))) bind_names(at, image_name);
+        t_arm64_view = false;
         return;
     }
     int bound = 0, total = 0;
     pe_exports(base, [&](const char* name, u64 va) {
         if (name[0] != 'N' || name[1] != 't') return;
-#if defined(POCKETNT_X64_GUEST)
         if (!AddressSpace::get().readable(va, 8)) return;
-        const u8* p = gp<const u8>(va);
-        // Standard Windows x64 syscall stub: 4C 8B D1 (mov r10, rcx); B8 <u32 ssn> (mov eax, ssn)
-        if (p[0] != 0x4C || p[1] != 0x8B || p[2] != 0xD1 || p[3] != 0xB8) return;
         u32 ssn = 0;
-        std::memcpy(&ssn, p + 4, 4);
-        if (ssn >= 0x10000) return;
-#else
-        u32 insn = *gp<u32>(va);
-        if ((insn & 0xFFE0001F) != 0xD4000001) return;  // svc #imm16
-        u32 ssn = (insn >> 5) & 0xFFFF;
-#endif
+        if (!service_stub(va, ssn)) return;
         ++total;
         auto it = registry().find(name);
         Slot& s = g_table[ssn];
@@ -86,6 +79,16 @@ void bind_syscalls(u64 base, const char* image_name) {
         }
     });
     PN_INFO("[syscall] %s: %d services, %d implemented", image_name, total, bound);
+}
+
+// Once for each of the two DLLs: the numbers are the same wherever it is mapped again, and by then other threads may run.
+void bind_syscalls(u64 base, const char* image_name) {
+    static std::mutex mu;
+    static std::vector<std::string> done;
+    std::lock_guard lk(mu);
+    if (std::find(done.begin(), done.end(), image_name) != done.end()) return;
+    done.push_back(image_name);
+    bind_names(base, image_name);
 }
 
 u32 syscall_number(std::string_view name) {
@@ -171,7 +174,8 @@ static void count_call(u32 ssn, u64 ns) {
         std::snprintf(b, sizeof(b), " %s %.0f/s %.1f us,", syscall_name(u32(top[i][2])), top[i][0] / s, top[i][1] / 1e3 / top[i][0]);
         line += b;
     }
-    logf("[count] %.0f calls a second:%s", calls / s, line.c_str());
+    logf("[count] %.0f calls a second:%s faults: %.0f/s unaligned, %.0f/s memory, %.0f/s instructions", calls / s, line.c_str(),
+         g_faults[0].exchange(0) / s, g_faults[1].exchange(0) / s, g_faults[2].exchange(0) / s);
 }
 
 // The entry and return can be separated by other threads or nested callbacks.
@@ -210,6 +214,8 @@ void dispatch_syscall(u32 ssn, Call& c) {
     if (user) {
         if (c.th && !c.th->win32) win32k::thread_attach(c);
         win32k::user_lock_for(ssn);
+        // What a service draws on a window comes after a frame that was presented to it before and that the GPU still draws.
+        if (win32k::frame_coming(c, s.name)) win32k::user_unlock(), win32k::frames_shown(), win32k::user_lock_for(ssn);
     }
     if (s.fn) {
         if (g_verbose >= 2) {
@@ -272,8 +278,9 @@ void dispatch_syscall(u32 ssn, Call& c) {
                     ssn, (unsigned long long)c.arg_safe(0), (unsigned long long)c.arg_safe(1), (unsigned long long)c.arg_safe(2),
                     (unsigned long long)c.arg_safe(3));
         }
-        // win32k services return BOOLs, handles and counts: 0 is their failure.
-        r = (ssn & 0x1000) ? 0 : st::NOT_IMPLEMENTED;
+        // win32k services return BOOLs, handles and counts: 0 is their failure. Those of the graphics kernel return a status, where 0 is
+        // success: dxgi.dll went on with a copy of the screen it had not got, and browsers ended when they were to share it (#682).
+        r = !(ssn & 0x1000) ? st::NOT_IMPLEMENTED : user ? 0 : st::NOT_SUPPORTED;
     }
     if (user) win32k::user_unlock();
     if (trace && (mode == NtTrace::All || (!c.replaced && (!s.fn || (u32(r) >> 30) == 3)))) {

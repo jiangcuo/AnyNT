@@ -6,37 +6,16 @@
 
 #include "client.hpp"
 #include "ddi.hpp"
-
-using namespace gpu;
+#include "shared.hpp"
 
 namespace {
 
-enum Table { Images, Buffers, Views, Shaders, Layouts, Blends, Depths, Rasters, Samplers, Queries, Contexts };
-
 constexpr HRESULT kStillDrawing = HRESULT(0x887B0001);  // DXGI_DDI_ERR_WASSTILLDRAWING, not DXGI's own
 
-bool is_biplanar(u32 f) { return f == 103 || f == 104 || f == 105; }
-struct FormatInfo {
-    u8 bytes, block;
-};
-FormatInfo format_info(u32 f) {
-    static constexpr u8 k[] = {0, 16, 16, 16, 16, 12, 12, 12, 12, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-                               4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 4, 4, 4};
-    if (f < sizeof k) return {k[f], 1};
-    if (f >= 70 && f <= 84) return {u8(f <= 72 || (f >= 79 && f <= 81) ? 8 : 16), 4};
-    if (f >= 94 && f <= 99) return {16, 4};
-    if (f == 103) return {1, 1};                 // DXGI_FORMAT_NV12 (Y=R8, UV=R8G8)
-    if (f == 104 || f == 105) return {2, 1};     // DXGI_FORMAT_P010 / P016 (Y=R16, UV=R16G16)
-    return {u8(f == 85 || f == 86 || f == 115 ? 2 : 4), 1};
-}
-u32 max_u(u32 a, u32 b) { return a > b ? a : b; }
-u32 min_u(u32 a, u32 b) { return a < b ? a : b; }
-
-struct Surface {  // of a resource that is shown: a copy the kernel can read
-    Slice memory;
-    UINT allocation = 0;
-    u32 pitch = 0;
-};
+// NV12, P010 and P016, the pictures of videos: the brightness of each pixel, then the colours of every four. Here they are two
+// images, which shaders see as two anyway.
+bool planar(u32 f) { return f >= 103 && f <= 105; }
+u32 plane_format(u32 f, u32 plane) { return f == 103 ? (plane ? 49 : 61) : plane ? 35 : 56; }  // R8, R8G8, R16, R16G16
 struct Resource {
     u32 id;
     bool buffer, staging;
@@ -46,49 +25,68 @@ struct Resource {
     u32 format, dimension, width, height, depth, mips, layers, samples, bind, stride;
     Slice written;    // how many bytes stream output has put in this buffer
     Slice memory;     // a buffer's, a staging or dynamic texture's
+    Slice shown;      // of a swap chain's last buffer: the frame that is on the screen, as the present has copied it
+    u32 shown_busy;   // the submission that copies it there
     u32 busy;         // the last submission that uses a staging resource
     u32 mapped;       // which part of a dynamic texture
     Surface* surface;
     UINT opened;      // the kernel's handle, of a texture that another device has made
+    u32 colors;       // of a planar texture: the image of its second plane
+    u8 planes, plane;  // 2 and which one: for what is done to one after the other (plane_of)
+    bool tight;       // its rows are without gaps: a frame that the kernel has
+
+    Resource plane_of(u32 n) const {
+        Resource p = *this;
+        p.format = plane_format(format, n), p.planes = 2, p.plane = u8(n), p.id = n ? colors : id;
+        return p;
+    }
 
     struct Part { u32 offset, w, h, d, row, slice; };
     Part part(u32 mip) const {
-        auto f = format_info(format);
+        auto f = format_info(planar(format) ? plane_format(format, 0) : format);
         Part p{0, max_u(1, width >> mip), max_u(1, height >> mip), max_u(1, depth >> mip), 0, 0};
-        if (is_biplanar(format)) {
-            u32 uv_align = u32(f.bytes) * 2u;
-            p.row = (p.w * f.bytes + uv_align - 1u) & ~(uv_align - 1u);
-            u32 uv_h = max_u(1, (p.h + 1) / 2);
-            p.slice = (p.h + uv_h) * p.row;
-            return p;
-        }
+        if (plane) p.w = (p.w + 1) / 2, p.h = (p.h + 1) / 2;
         p.row = (p.w + f.block - 1) / f.block * f.bytes;
         p.slice = (p.h + f.block - 1) / f.block * p.row;
         return p;
+    }
+    // A level as programs see it when they map it. Its rows begin at multiples of 64 bytes, as with the drivers for PCs: OpenTTD
+    // works out how many texels are in a row in a way that is only right for multiples of 32.
+    Part mapped_part(u32 mip) const {
+        Part p = part(mip);
+        if (tight) return p;
+        const u32 rows = p.slice / p.row, unit = format_info(format).bytes == 12 ? 192 : 64;
+        p.row = (p.row + unit - 1) / unit * unit;
+        p.slice = rows * p.row;
+        return p;
+    }
+    // What a level takes in memory.
+    u32 level_size(u32 mip) const {
+        Part p = mapped_part(mip);
+        if (!planes && !planar(format)) return (p.slice * p.d + 63) & ~63u;
+        const u32 rows = max_u(1, height >> mip);
+        return (p.row * (rows + (rows + 1) / 2) + 63) & ~63u;
     }
     // Subresource s of a texture that lies in memory: all levels of one layer, then the next.
     Part linear(u32 s) const {
         u32 mip = s % mips, layer = s / mips, at = 0, all = 0;
         for (u32 m = 0; m < mips; ++m) {
-            Part p = part(m);
             if (m == mip) at = all;
-            all += (p.slice * p.d + 63) & ~63u;
+            all += level_size(m);
         }
-        Part p = part(mip);
-        p.offset = at + layer * all;
+        Part p = mapped_part(mip);
+        p.offset = at + layer * all + (plane ? max_u(1, height >> mip) * p.row : 0);
         return p;
     }
     u32 linear_size() const {
         u32 all = 0;
-        for (u32 m = 0; m < mips; ++m) {
-            Part p = part(m);
-            all += (p.slice * p.d + 63) & ~63u;
-        }
+        for (u32 m = 0; m < mips; ++m) all += level_size(m);
         return all * layers;
     }
 };
 struct ViewObject {
     u32 id;
+    ViewKind kind;
     Resource* of;
     Slice counter;
 };
@@ -114,6 +112,77 @@ struct Device {
     Resource* streams[4];
     Resource* vertices;      // in slot 0, for DrawAuto
     UINT vertex_stride, vertex_offset;
+    Pace pace;
+    u32 direct_slot;
+    u32 cur_shader[6];
+    u32 cur_cb[6][16], cur_cb_off[6][16];
+    u32 cur_srv[6][128];
+    u32 cur_sampler[6][16];
+    VertexBuffer cur_vb[32];
+    u32 cur_ib, cur_ib_fmt, cur_ib_off;
+    u32 cur_layout, cur_topology, cur_raster, cur_depth, cur_depth_ref;
+    u32 cur_blend, cur_blend_mask;
+    float cur_blend_factor[4];
+    u32 cur_rtv[8], cur_dsv;
+    bool cur_targets_valid, cur_targets_uav;
+    u32 cur_vp_count;
+    float cur_vp[16][6];
+    u32 cur_scissor_count;
+    RECT cur_scissor[16];
+
+    void reset_cached_state() {
+        memset(cur_shader, 0xFF, sizeof cur_shader);
+        memset(cur_cb, 0xFF, sizeof cur_cb);
+        memset(cur_cb_off, 0xFF, sizeof cur_cb_off);
+        memset(cur_srv, 0xFF, sizeof cur_srv);
+        memset(cur_sampler, 0xFF, sizeof cur_sampler);
+        memset(cur_vb, 0xFF, sizeof cur_vb);
+        cur_ib = cur_ib_fmt = cur_ib_off = ~0u;
+        cur_layout = cur_topology = cur_raster = cur_depth = cur_depth_ref = ~0u;
+        cur_blend = cur_blend_mask = ~0u;
+        cur_targets_valid = false;
+        cur_targets_uav = false;
+        cur_vp_count = cur_scissor_count = ~0u;
+    }
+    void forget_buffer(u32 id) {
+        for (int s = 0; s < 6; ++s)
+            for (int i = 0; i < 16; ++i)
+                if (cur_cb[s][i] == id) cur_cb[s][i] = ~0u;
+        for (auto& v : cur_vb)
+            if (v.buffer == id) v.buffer = ~0u;
+        if (cur_ib == id) cur_ib = ~0u;
+    }
+    void forget_view(u32 id, ViewKind kind) {
+        if (kind == ViewKind::Texture) {
+            for (int s = 0; s < 6; ++s)
+                for (int i = 0; i < 128; ++i)
+                    if (cur_srv[s][i] == id) cur_srv[s][i] = ~0u;
+        } else if (kind == ViewKind::Target) {
+            for (u32 rtv : cur_rtv)
+                if (rtv == id) cur_targets_valid = false;
+        } else if (kind == ViewKind::Depth) {
+            if (cur_dsv == id) cur_targets_valid = false;
+        }
+    }
+    template <Table T>
+    void forget_small(u32 id) {
+        if constexpr (T == Shaders) {
+            for (u32& s : cur_shader)
+                if (s == id) s = ~0u;
+        } else if constexpr (T == Layouts) {
+            if (cur_layout == id) cur_layout = ~0u;
+        } else if constexpr (T == Blends) {
+            if (cur_blend == id) cur_blend = ~0u;
+        } else if constexpr (T == Depths) {
+            if (cur_depth == id) cur_depth = ~0u;
+        } else if constexpr (T == Rasters) {
+            if (cur_raster == id) cur_raster = ~0u;
+        } else if constexpr (T == Samplers) {
+            for (int s = 0; s < 6; ++s)
+                for (int i = 0; i < 16; ++i)
+                    if (cur_sampler[s][i] == id) cur_sampler[s][i] = ~0u;
+        }
+    }
 
     void error(HRESULT e) { reinterpret_cast<void (WINAPI*)(Handle, HRESULT)>(callbacks[0])(core, e); }
 };
@@ -134,6 +203,7 @@ struct Use : Locked {
             k->end = 0;
             c.push();
             c.context = d.context;
+            d.reset_cached_state();
         }
     }
     template <typename T>
@@ -159,26 +229,16 @@ struct CreateResourceArgs {  // D3D11DDIARG_CREATERESOURCE
 enum { kBuffer = 1, kTexture1D, kTexture2D, kTexture3D, kCube, kBufferEx };
 enum { kDynamic = 2, kStaging = 3 };
 
-void copy_rows(u8* to, u32 to_row, u32 to_slice, const u8* from, u32 from_row, u32 from_slice, u32 bytes, u32 rows, u32 slices) {
-    for (u32 z = 0; z < slices; ++z, to += to_slice, from += from_slice) {
-        if (to_row == from_row && bytes == to_row) {
-            memcpy(to, from, size_t(bytes) * rows);
-            continue;
-        }
-        for (u32 y = 0; y < rows; ++y) memcpy(to + size_t(y) * to_row, from + size_t(y) * from_row, bytes);
-    }
-}
-
 struct Box { INT left, top, front, right, bottom, back; };
 
-void transfer(Use& u, Op op, const Resource& image, u32 sub, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, Place at, u32 row, u32 slice, u32 uv_offset = 0) {
+void transfer(Use& u, Op op, const Resource& image, u32 sub, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, Place at, u32 row, u32 slice) {
     auto& k = u.add<TransferCmd>(op);
     k.image = image.id;
     k.mip = sub % image.mips;
     k.layer = sub / image.mips;
     k.x = x, k.y = y, k.z = z, k.w = w, k.h = h, k.d = d;
     k.at = at;
-    k.row_pitch = row, k.slice_pitch = slice, k.pad = uv_offset;
+    k.row_pitch = row, k.slice_pitch = slice;
     u.c.push();
 }
 
@@ -190,82 +250,32 @@ Slice take_texels(Client& c, u32 size, u32 bytes, u32& skip) {
 }
 
 void upload(Use& u, const Resource& r, u32 sub, const Box* box, const void* data, u32 row, u32 slice) {
+    if (planar(r.format)) {
+        const Box all{0, 0, 0, INT(max_u(1, r.width >> sub % r.mips)), INT(max_u(1, r.height >> sub % r.mips)), 1}, &b = box ? *box : all;
+        const Box half{b.left / 2, b.top / 2, b.front, (b.right + 1) / 2, (b.bottom + 1) / 2, b.back};
+        upload(u, r.plane_of(0), sub, &b, data, row, slice);
+        return upload(u, r.plane_of(1), sub, &half, static_cast<const u8*>(data) + u64(row) * u32(b.bottom - b.top), row, slice);
+    }
     auto f = format_info(r.format);
     auto p = r.part(sub % r.mips);
     Box b = box ? *box : Box{0, 0, 0, INT(p.w), INT(p.h), INT(p.d)};
     if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front) return;
     u32 w = u32(b.right - b.left), h = u32(b.bottom - b.top), d = u32(b.back - b.front);
-    if (is_biplanar(r.format)) {
-        u32 uv_align = u32(f.bytes) * 2u;
-        u32 dst_row = (w * f.bytes + uv_align - 1u) & ~(uv_align - 1u);
-        u32 y_bytes = w * f.bytes;
-        u32 uv_rows = max_u(1, (h + 1) / 2);
-        u32 uv_bytes = ((w + 1) / 2) * uv_align;
-        u32 uv_off = h * dst_row;
-        u32 total = uv_off + uv_rows * dst_row;
-        Slice s = u.c.take(total, Upload);
-        if (!s) return u.d.error(E_OUTOFMEMORY);
-        const auto* src = static_cast<const u8*>(data);
-        u8* dst = u.c.at(s);
-        copy_rows(dst, dst_row, uv_off, src, row, slice, y_bytes, h, 1);
-        copy_rows(dst + uv_off, dst_row, uv_rows * dst_row, src + size_t(h) * row, row, slice, uv_bytes, uv_rows, 1);
-        transfer(u, Op::ImageUpload, r, sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, s.place(), dst_row, total, uv_off);
-        u.c.give(s);
-        return;
-    }
-    u32 bytes = (w + f.block - 1) / f.block * f.bytes, rows = (h + f.block - 1) / f.block, skip;
-    Slice s = take_texels(u.c, bytes * rows * d, f.bytes, skip);
+    u32 bytes = (w + f.block - 1) / f.block * f.bytes, rows = (h + f.block - 1) / f.block, total = bytes * rows * d, skip;
+    Slice s = take_texels(u.c, total, f.bytes, skip);
     if (!s) return u.d.error(E_OUTOFMEMORY);
     copy_rows(u.c.at(s) + skip, bytes, bytes * rows, static_cast<const u8*>(data), row, slice, bytes, rows, d);
     transfer(u, Op::ImageUpload, r, sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, s.place(skip), bytes, bytes * rows);
     u.c.give(s);
+    if (total >= 65536) u.c.wake();
 }
 
 void move_buffer(Use& u, Resource& r) {
     auto& k = u.add<BufferCmd>(Op::MoveBuffer);
-    k.id = r.id;
+    k.id = r.id, k.size_bytes = r.bytes;
     k.at = r.memory.place();
     u.c.push();
 }
-
-struct AllocationInfo { UINT handle; const void* memory; void* data; UINT size, source, flags; };
-struct AllocateArgs { const void* data; UINT size; HANDLE resource; UINT kernel_resource, count; AllocationInfo* infos; };
-// Images that several devices use: how many do, and which of those that had this number it is. One that no device uses is
-// kept for as long as the kernel knows its allocation: a handle to it can still be opened. Under the client's lock.
-struct Shares {
-    struct One { u32 image, serial, users, allocation; };
-    std::vector<One> all;
-    u32 serial = 0;
-    u32 add(u32 image) {
-        all.push_back({image, ++serial, 1, 0});
-        return serial;
-    }
-    One* find(u32 image) {
-        for (auto& o : all)
-            if (o.image == image) return &o;
-        return nullptr;
-    }
-    bool open(u32 image, u32 which) {
-        One* o = find(image);
-        if (!o || o->serial != which) return false;
-        ++o->users;
-        return true;
-    }
-    void sweep(Use& u) {
-        for (size_t i = 0; i < all.size();)
-            if (One o = all[i]; !o.users && !(o.allocation && u.c.known(o.allocation))) {
-                u.object(Op::DestroyImage, o.image);
-                u.c.free_id(Images, o.image);
-                all.erase(all.begin() + long(i));
-            } else {
-                ++i;
-            }
-    }
-} g_shares;
-struct SharedTexture {
-    UINT what[8];
-    UINT process, image, serial, dimension, depth, mips, layers, samples, bind;
-};
 
 // Memory the kernel can show, and the kernel's object for it.
 HRESULT make_surface(Device& d, Resource& r, HANDLE runtime) {
@@ -273,16 +283,19 @@ HRESULT make_surface(Device& d, Resource& r, HANDLE runtime) {
     u32 share = 0;
     auto part = r.part(0);
     s->pitch = part.row;
+    const u32 bytes = planar(r.format) ? part.slice + r.plane_of(1).part(0).slice : part.slice;
     {
         Use u(d);
-        s->memory = u.c.take(part.slice, Readback);
-        if (runtime && s->memory) g_shares.sweep(u), share = g_shares.add(r.id);
+        s->memory = u.c.take(direct_tail(bytes) + sizeof(DirectFrame), Readback);
+        if (runtime && s->memory) g_shares.sweep(u), share = g_shares.add(r.id, r.colors);
     }
     HRESULT e = E_OUTOFMEMORY;
     if (s->memory) {
+        s->direct = reinterpret_cast<DirectFrame*>(d.client->at(s->memory) + direct_tail(bytes));
+        s->direct->serial = 0;
         // First as the kernel's Object::what, then what another device needs that opens it.
-        SharedTexture what{{0, r.width, r.height, 1, r.format, s->pitch, part.slice, 1},
-                           GetCurrentProcessId(), r.id, share, r.dimension, r.depth, r.mips, r.layers, r.samples, r.bind};
+        SharedTexture what{{0, r.width, r.height, 1, r.format, s->pitch, bytes, 1 | kDirectTail},
+                           GetCurrentProcessId(), r.id, r.colors, share, r.dimension, r.depth, r.mips, r.layers, r.samples, r.bind};
         AllocationInfo info{0, d.client->at(s->memory), &what, sizeof what, 0, 0};
         AllocateArgs al{nullptr, 0, runtime, 0, 1, &info};
         e = reinterpret_cast<HRESULT (WINAPI*)(HANDLE, AllocateArgs*)>(d.kernel[0])(d.runtime.p, &al);
@@ -336,18 +349,24 @@ void create_resource_in(Use& u, const CreateResourceArgs* a, Handle to) {
         if (a->data)
             for (u32 s = 0; s < r.mips * r.layers; ++s) {
                 auto p = r.linear(s);
-                copy_rows(u.c.at(r.memory) + p.offset, p.row, p.slice, static_cast<const u8*>(a->data[s].memory), a->data[s].row, a->data[s].slice, p.row, p.slice / p.row, p.d);
+                const u32 rows = p.slice / p.row + (planar(r.format) ? (p.h + 1) / 2 : 0);
+                copy_rows(u.c.at(r.memory) + p.offset, p.row, p.slice, static_cast<const u8*>(a->data[s].memory), a->data[s].row, a->data[s].slice, r.part(s % r.mips).row, rows, p.d);
             }
         return;
     }
+    const bool two = planar(r.format);
     r.id = u.c.new_id(Images);
-    auto& k = u.add<ImageCmd>(Op::CreateImage);
-    k.id = r.id, k.format = r.format;
-    k.dimension = r.dimension == kTexture1D ? 1 : r.dimension == kTexture3D ? 3 : 2;
-    k.width = r.width, k.height = r.height, k.depth = r.depth, k.mips = r.mips, k.layers = r.layers, k.samples = r.samples;
-    k.bind = r.bind | (a->misc & 1 ? 0x28 : 0);
-    k.misc = r.dimension == kCube ? 4 : 0;
-    u.c.push();
+    if (two) r.colors = u.c.new_id(Images);
+    for (u32 n = 0; n < (two ? 2 : 1); ++n) {
+        auto& k = u.add<ImageCmd>(Op::CreateImage);
+        k.id = n ? r.colors : r.id, k.format = two ? plane_format(r.format, n) : r.format;
+        k.dimension = r.dimension == kTexture1D ? 1 : r.dimension == kTexture3D ? 3 : 2;
+        k.width = n ? (r.width + 1) / 2 : r.width, k.height = n ? (r.height + 1) / 2 : r.height;
+        k.depth = r.depth, k.mips = r.mips, k.layers = r.layers, k.samples = r.samples;
+        k.bind = r.bind | ((a->misc & 1) || (a->bind & 0x200) || two ? 0x28 : 0);
+        k.misc = (r.dimension == kCube ? 4 : 0) | (n ? 8 : 0);  // bit 3 (8): clear UV plane to neutral {0.5, 0.5}
+        u.c.push();
+    }
     if (a->data && r.samples == 1)
         for (u32 s = 0; s < r.mips * r.layers; ++s) upload(u, r, s, nullptr, a->data[s].memory, a->data[s].row, a->data[s].slice);
 }
@@ -361,7 +380,6 @@ void WINAPI create_resource(Handle h, const CreateResourceArgs* a, Handle to, Ha
     if ((a->misc & 2) && !r.buffer && r.id) make_surface(dev(h), r, runtime.p);
 }
 
-struct OpenedAllocation { UINT handle; const SharedTexture* data; UINT size; };  // D3DDDI_OPENALLOCATIONINFO, and how its successor begins
 struct OpenResourceArgs {  // D3D10DDIARG_OPENRESOURCE
     UINT count;
     const OpenedAllocation* infos;
@@ -380,6 +398,7 @@ void WINAPI open_resource(Handle h, const OpenResourceArgs* a, Handle to, Handle
         return u.d.error(E_INVALIDARG);
     }
     r.id = t->image;
+    r.colors = t->colors;
     r.width = t->what[1], r.height = t->what[2], r.format = t->what[4];
     r.dimension = t->dimension, r.depth = t->depth, r.mips = t->mips, r.layers = t->layers, r.samples = t->samples, r.bind = t->bind;
     r.gpu_writes = true;
@@ -399,11 +418,14 @@ void WINAPI destroy_resource(Handle h, Handle o) {
             shared = true;
             --o->users;
         } else if (r.id) {
+            if (r.buffer) u.d.forget_buffer(r.id);
             u.object(r.buffer ? Op::DestroyBuffer : Op::DestroyImage, r.id);
             u.c.free_id(r.buffer ? Buffers : Images, r.id);
+            if (r.colors) u.object(Op::DestroyImage, r.colors), u.c.free_id(Images, r.colors);
         }
         u.c.give(r.memory);
         if (r.surface) {
+            u.c.shown(2000000);  // the kernel may still read its last frame; no longer, should the GPU's process hang
             u.c.give(r.surface->memory);
             allocation = r.surface->allocation;
             delete r.surface;
@@ -450,15 +472,22 @@ void WINAPI map(Handle h, Handle o, UINT sub, UINT type, UINT flags, Mapped* m) 
     }
     auto q = r.linear(sub);
     r.mapped = sub;
-    *m = {p + q.offset, q.row, q.slice};
+    *m = {p + q.offset, q.row, planar(r.format) ? q.slice + (q.h + 1) / 2 * q.row : q.slice};
 }
 void WINAPI unmap(Handle h, Handle o, UINT sub) {
     auto& r = *static_cast<Resource*>(o.p);
     if (r.buffer || r.staging) return;
     Use u(h);  // a dynamic texture
+    if (planar(r.format)) {
+        for (u32 n = 0; n < 2; ++n) {
+            Resource one = r.plane_of(n);
+            auto p = one.linear(sub);
+            transfer(u, Op::ImageUpload, one, sub, 0, 0, 0, p.w, p.h, p.d, r.memory.place(p.offset), p.row, p.slice);
+        }
+        return;
+    }
     auto p = r.linear(sub);
-    u32 uv_off = is_biplanar(r.format) ? p.h * p.row : 0;
-    transfer(u, Op::ImageUpload, r, sub, 0, 0, 0, p.w, p.h, p.d, r.memory.place(p.offset), p.row, p.slice, uv_off);
+    transfer(u, Op::ImageUpload, r, sub, 0, 0, 0, p.w, p.h, p.d, r.memory.place(p.offset), p.row, p.slice);
 }
 BOOL WINAPI staging_busy(Handle h, Handle o) {
     Use u(h);
@@ -509,6 +538,20 @@ void copy_part(Use& u, Resource& to, u32 to_sub, u32 x, u32 y, u32 z, Resource& 
         if (b > a && x < to.bytes) copy_buffer(u, to, x, &from, a, {}, min_u(b - a, to.bytes - x));
         return;
     }
+    if (from.shown) {
+        Resource frame = from;
+        frame.staging = true, frame.tight = true, frame.memory = from.shown, frame.shown = {}, frame.busy = from.shown_busy;
+        return copy_part(u, to, to_sub, x, y, z, frame, from_sub, box);
+    }
+    if (planar(from.format) && planar(to.format)) {
+        for (u32 n = 0; n < 2; ++n) {
+            Resource t = to.plane_of(n), f = from.plane_of(n);
+            const Box part = box ? (n ? Box{box->left / 2, box->top / 2, 0, (box->right + 1) / 2, (box->bottom + 1) / 2, 1} : *box) : Box{};
+            copy_part(u, t, to_sub, n ? x / 2 : x, n ? y / 2 : y, z, f, from_sub, box ? &part : nullptr);
+            to.busy = t.busy, from.busy = f.busy;
+        }
+        return;
+    }
     auto p = from.part(from_sub % from.mips);
     Box b = box ? *box : Box{0, 0, 0, INT(p.w), INT(p.h), INT(p.d)};
     if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front) return;
@@ -526,31 +569,13 @@ void copy_part(Use& u, Resource& to, u32 to_sub, u32 x, u32 y, u32 z, Resource& 
         Resource::Part r;
         u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q), dst = offset(to, to_sub, x, y, z, r);
         copy_rows(u.c.at(to.memory) + dst, r.row, r.slice, u.c.at(from.memory) + at, q.row, q.slice, (w + f.block - 1) / f.block * f.bytes, (h + f.block - 1) / f.block, d);
-        if (is_biplanar(from.format)) {
-            u32 uv_align = u32(f.bytes) * 2u;
-            u32 uv_src = q.offset + q.h * q.row + (u32(b.top) / 2u) * q.row + (u32(b.left) & ~1u) * f.bytes;
-            u32 uv_dst = r.offset + r.h * r.row + (y / 2u) * r.row + (x & ~1u) * f.bytes;
-            copy_rows(u.c.at(to.memory) + uv_dst, r.row, r.slice, u.c.at(from.memory) + uv_src, q.row, q.slice, ((w + 1u) / 2u) * uv_align, max_u(1, (h + 1u) / 2u), 1);
-        }
     } else if (to.staging) {
         u32 at = offset(to, to_sub, x, y, z, q);
-        u32 uv_off = 0;
-        if (is_biplanar(to.format)) {
-            auto f = format_info(to.format);
-            u32 uv_at = q.offset + q.h * q.row + (y / 2u) * q.row + (x & ~1u) * f.bytes;
-            uv_off = uv_at - at;
-        }
-        transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice, uv_off);
+        transfer(u, Op::ImageReadback, from, from_sub, u32(b.left), u32(b.top), u32(b.front), w, h, d, to.memory.place(at), q.row, q.slice);
         to.busy = u.c.serial();
     } else if (from.staging) {
         u32 at = offset(from, from_sub, u32(b.left), u32(b.top), u32(b.front), q);
-        u32 uv_off = 0;
-        if (is_biplanar(from.format)) {
-            auto f = format_info(from.format);
-            u32 uv_at = q.offset + q.h * q.row + (u32(b.top) / 2u) * q.row + (u32(b.left) & ~1u) * f.bytes;
-            uv_off = uv_at - at;
-        }
-        transfer(u, Op::ImageUpload, to, to_sub, x, y, z, w, h, d, from.memory.place(at), q.row, q.slice, uv_off);
+        transfer(u, Op::ImageUpload, to, to_sub, x, y, z, w, h, d, from.memory.place(at), q.row, q.slice);
         from.busy = u.c.serial();
     } else {
         auto& k = u.add<CopyImageCmd>(Op::CopyImage);
@@ -596,10 +621,12 @@ void WINAPI create_view(Use& u, ViewKind kind, const ViewArgs* a, const UINT* v,
     auto& o = *static_cast<ViewObject*>(to);
     memset(static_cast<void*>(&o), 0, sizeof o);
     auto& r = *static_cast<Resource*>(a->resource.p);
+    o.kind = kind;
     o.of = &r;
     o.id = u.c.new_id(Views);
     ViewCmd k{};
     k.id = o.id, k.resource = r.id, k.kind = kind, k.format = a->format, k.mips = 1;
+    if (r.colors && format_info(a->format).bytes > format_info(plane_format(r.format, 0)).bytes) k.resource = r.colors;
     enum { DBuffer = 1, D1, D2, D2MS, D3, DCube, D1A, D2A, D2MSA, DCubeA };
     bool ms = r.samples > 1;
     switch (a->dimension) {
@@ -651,6 +678,7 @@ void WINAPI create_view(Handle h, const ViewArgs* a, Handle to, Handle) {
 void WINAPI destroy_view(Handle h, Handle o) {
     Use u(h);
     auto& v = *static_cast<ViewObject*>(o.p);
+    u.d.forget_view(v.id, v.kind);
     u.object(Op::DestroyView, v.id);
     u.c.free_id(Views, v.id);
     u.c.give(v.counter);
@@ -663,6 +691,7 @@ template <Table T, Op O>
 void WINAPI destroy_small(Handle h, Handle o) {
     Use u(h);
     u32 id = static_cast<Numbered*>(o.p)->id;
+    u.d.forget_small<T>(id);
     u.object(O, id);
     if (T != Layouts) u.c.free_id(T, id);
 }
@@ -689,7 +718,8 @@ void WINAPI create_blend(Handle h, const BlendArgs<T>* a, Handle to, Handle) {
     Use u(h);
     u32 id = static_cast<Numbered*>(to.p)->id = u.c.new_id(Blends);
     auto& k = u.add<BlendCmd>(Op::CreateBlend);
-    k.id = id, k.coverage = a->coverage;
+    k.id = id, k.coverage = a->coverage, k.logic = 0;
+    if constexpr (std::is_same_v<T, TargetBlendArgs1>) k.logic = a->target[0].logic ? a->target[0].logic_op + 1 : 0;  // one for all targets
     for (int i = 0; i < 8; ++i) {
         auto& t = a->target[a->independent ? i : 0];
         k.target[i] = {u32(t.enable), t.src, t.dst, t.op, t.src_alpha, t.dst_alpha, t.op_alpha, t.mask};
@@ -706,11 +736,14 @@ void WINAPI create_depth(Handle h, const DepthArgs* a, Handle to, Handle) {
     u.c.push();
 }
 struct RasterArgs { UINT fill, cull; BOOL ccw; INT bias; float clamp, slope; BOOL clip, scissor, multisample, line_aa; };
-void WINAPI create_raster(Handle h, const RasterArgs* a, Handle to, Handle) {
+struct RasterArgs1 : RasterArgs { UINT forced; };  // Direct3D 11.1
+template <typename T>
+void WINAPI create_raster(Handle h, const T* a, Handle to, Handle) {
     Use u(h);
     u32 id = static_cast<Numbered*>(to.p)->id = u.c.new_id(Rasters);
     auto& k = u.add<RasterCmd>(Op::CreateRaster);
-    k.id = id;
+    k.id = id, k.forced = 0;
+    static_assert(sizeof(RasterArgs1) == 11 * sizeof(UINT));  // and RasterCmd goes on like it
     memcpy(&k.fill, a, sizeof *a);
     u.c.push();
 }
@@ -731,6 +764,7 @@ void send_shader(Use& u, u32 id, const UINT* code, const StreamEntry* so, u32 n,
     memcpy(static_cast<void*>(&k + 1), code, code[1] * 4);
     memcpy(reinterpret_cast<UINT*>(&k + 1) + code[1], so, n * sizeof(StreamEntry));
     u.c.push();
+    u.c.wake();
 }
 SIZE_T WINAPI size_shader(Handle, const UINT*, const void*) { return sizeof(Numbered); }
 void WINAPI create_shader(Handle h, const UINT* code, Handle to, Handle, const void*) {
@@ -764,87 +798,191 @@ void WINAPI create_geometry(Handle h, const GeometryArgs* a, Handle to, Handle, 
 enum StageNumber { PS, VS, GS, HS, DS, CS };
 
 template <StageNumber S>
-void WINAPI set_shader(Handle h, Handle o) { Use(h).object(Op::Shader, id_of(o), S); }
+void WINAPI set_shader(Handle h, Handle o) {
+    Use u(h);
+    const u32 id = id_of(o);
+    if (u.d.cur_shader[S] == id) return;
+    u.d.cur_shader[S] = id;
+    u.object(Op::Shader, id, S);
+}
 template <StageNumber S>
 void WINAPI set_shader_ifaces(Handle h, Handle o, UINT, const UINT*, const void*) { set_shader<S>(h, o); }
 
 template <Op O, StageNumber S>
 void WINAPI set_slots(Handle h, UINT start, UINT n, const Handle* o) {
-    if (!n) return;
+    constexpr UINT kLimit = O == Op::Textures ? 128 : 16;
+    if (!n || start >= kLimit) return;
+    if (n > kLimit - start) n = kLimit - start;
     Use u(h);
-    auto& k = u.add<BindCmd>(O, n * 4);
-    k.stage = S, k.start = start, k.count = n, k.parts = 0;
-    auto* p = reinterpret_cast<u32*>(&k + 1);
-    for (UINT i = 0; i < n; ++i) p[i] = id_of(o[i]);
+    u32* cur = O == Op::Textures ? u.d.cur_srv[S] : u.d.cur_sampler[S];
+    u32 ids[kLimit];
+    UINT lo = n, hi = 0;
+    for (UINT i = 0; i < n; ++i) {
+        ids[i] = id_of(o[i]);
+        if (cur[start + i] != ids[i]) {
+            cur[start + i] = ids[i];
+            if (lo == n) lo = i;
+            hi = i + 1;
+        }
+    }
+    if (lo >= hi) return;
+    const UINT m = hi - lo;
+    auto& k = u.add<BindCmd>(O, m * 4);
+    k.stage = S, k.start = start + lo, k.count = m, k.parts = 0;
+    memcpy(&k + 1, ids + lo, m * 4);
     u.c.push();
 }
 
 // Of each buffer the part from first[i] on, in constants of 16 bytes. What lies behind count[i] can still be read.
 template <StageNumber S>
-void WINAPI set_constants(Handle h, UINT start, UINT n, const Handle* o, const UINT* first, const UINT* count) {
-    if (!first || !count) return set_slots<Op::Constants, S>(h, start, n, o);
-    if (!n) return;
+void set_constants_range(Handle h, UINT start, UINT n, const Handle* o, const UINT* first, const UINT* count) {
+    if (!n || start >= 16) return;
+    if (n > 16 - start) n = 16 - start;
     Use u(h);
-    auto& k = u.add<BindCmd>(Op::Constants, n * 8);
-    k.stage = S, k.start = start, k.count = n, k.parts = 1;
-    auto* p = reinterpret_cast<u32*>(&k + 1);
+    u32 ids[16], offs[16];
+    const bool ranged = first && count;
+    UINT lo = n, hi = 0;
     for (UINT i = 0; i < n; ++i) {
         auto* r = static_cast<Resource*>(o[i].p);
-        p[i] = id_of(o[i]);
-        p[n + i] = r && first[i] * 16 < r->bytes ? first[i] * 16 : 0;
+        ids[i] = id_of(o[i]);
+        offs[i] = ranged && r && first[i] * 16 < r->bytes ? first[i] * 16 : 0;
+        const UINT slot = start + i;
+        if (u.d.cur_cb[S][slot] != ids[i] || u.d.cur_cb_off[S][slot] != offs[i]) {
+            u.d.cur_cb[S][slot] = ids[i];
+            u.d.cur_cb_off[S][slot] = offs[i];
+            if (lo == n) lo = i;
+            hi = i + 1;
+        }
     }
+    if (lo >= hi) return;
+    const UINT m = hi - lo;
+    bool any_off = false;
+    for (UINT i = lo; i < hi; ++i) any_off |= offs[i] != 0;
+    auto& k = u.add<BindCmd>(Op::Constants, m * (any_off ? 8 : 4));
+    k.stage = S, k.start = start + lo, k.count = m, k.parts = any_off;
+    auto* p = reinterpret_cast<u32*>(&k + 1);
+    memcpy(p, ids + lo, m * 4);
+    if (any_off) memcpy(p + m, offs + lo, m * 4);
     u.c.push();
 }
+template <StageNumber S>
+void WINAPI set_constants0(Handle h, UINT start, UINT n, const Handle* o) {
+    set_constants_range<S>(h, start, n, o, nullptr, nullptr);
+}
+template <StageNumber S>
+void WINAPI set_constants(Handle h, UINT start, UINT n, const Handle* o, const UINT* first, const UINT* count) {
+    set_constants_range<S>(h, start, n, o, first, count);
+}
 
-void WINAPI set_layout(Handle h, Handle o) { Use(h).object(Op::Layout, id_of(o)); }
-void WINAPI set_topology(Handle h, UINT t) { Use(h).object(Op::Topology, t); }
-void WINAPI set_raster(Handle h, Handle o) { Use(h).object(Op::Raster, id_of(o)); }
-void WINAPI set_depth(Handle h, Handle o, UINT ref) { Use(h).object(Op::DepthState, id_of(o), ref); }
+void WINAPI set_layout(Handle h, Handle o) {
+    Use u(h);
+    const u32 id = id_of(o);
+    if (u.d.cur_layout == id) return;
+    u.d.cur_layout = id;
+    u.object(Op::Layout, id);
+}
+void WINAPI set_topology(Handle h, UINT t) {
+    Use u(h);
+    if (u.d.cur_topology == t) return;
+    u.d.cur_topology = t;
+    u.object(Op::Topology, t);
+}
+void WINAPI set_raster(Handle h, Handle o) {
+    Use u(h);
+    const u32 id = id_of(o);
+    if (u.d.cur_raster == id) return;
+    u.d.cur_raster = id;
+    u.object(Op::Raster, id);
+}
+void WINAPI set_depth(Handle h, Handle o, UINT ref) {
+    Use u(h);
+    const u32 id = id_of(o);
+    if (u.d.cur_depth == id && u.d.cur_depth_ref == ref) return;
+    u.d.cur_depth = id, u.d.cur_depth_ref = ref;
+    u.object(Op::DepthState, id, ref);
+}
 void WINAPI set_blend(Handle h, Handle o, const float* f, UINT mask) {
     Use u(h);
+    const u32 id = id_of(o);
+    const float factor[4] = {f ? f[0] : 1.f, f ? f[1] : 1.f, f ? f[2] : 1.f, f ? f[3] : 1.f};
+    if (u.d.cur_blend == id && u.d.cur_blend_mask == mask && !memcmp(u.d.cur_blend_factor, factor, sizeof factor)) return;
+    u.d.cur_blend = id, u.d.cur_blend_mask = mask;
+    memcpy(u.d.cur_blend_factor, factor, sizeof factor);
     auto& k = u.add<BlendStateCmd>(Op::Blend);
-    k.id = id_of(o), k.mask = mask;
-    for (int i = 0; i < 4; ++i) k.factor[i] = f ? f[i] : 1;
+    k.id = id, k.mask = mask;
+    memcpy(k.factor, factor, sizeof factor);
     u.c.push();
 }
 void WINAPI set_vertex_buffers(Handle h, UINT start, UINT n, const Handle* o, const UINT* strides, const UINT* offsets) {
-    if (!n) return;
+    if (!n || start >= 32) return;
+    if (n > 32 - start) n = 32 - start;
     Use u(h);
-    auto& k = u.add<VertexBuffersCmd>(Op::VertexBuffers, n * sizeof(VertexBuffer));
-    k.start = start, k.count = n;
-    auto* p = reinterpret_cast<VertexBuffer*>(&k + 1);
-    for (UINT i = 0; i < n; ++i) p[i] = {id_of(o[i]), strides[i], offsets[i]};
-    u.c.push();
     if (!start) u.d.vertices = static_cast<Resource*>(o[0].p), u.d.vertex_stride = strides[0], u.d.vertex_offset = offsets[0];
+    VertexBuffer vbs[32];
+    UINT lo = n, hi = 0;
+    for (UINT i = 0; i < n; ++i) {
+        vbs[i] = {id_of(o[i]), strides[i], offsets[i]};
+        auto& cur = u.d.cur_vb[start + i];
+        if (cur.buffer != vbs[i].buffer || cur.stride != vbs[i].stride || cur.offset != vbs[i].offset) {
+            cur = vbs[i];
+            if (lo == n) lo = i;
+            hi = i + 1;
+        }
+    }
+    if (lo >= hi) return;
+    const UINT m = hi - lo;
+    auto& k = u.add<VertexBuffersCmd>(Op::VertexBuffers, m * sizeof(VertexBuffer));
+    k.start = start + lo, k.count = m;
+    memcpy(&k + 1, vbs + lo, m * sizeof(VertexBuffer));
+    u.c.push();
 }
 void WINAPI set_index_buffer(Handle h, Handle o, UINT format, UINT offset) {
     Use u(h);
+    const u32 id = id_of(o);
+    if (u.d.cur_ib == id && u.d.cur_ib_fmt == format && u.d.cur_ib_off == offset) return;
+    u.d.cur_ib = id, u.d.cur_ib_fmt = format, u.d.cur_ib_off = offset;
     auto& k = u.add<IndexBufferCmd>(Op::IndexBuffer);
-    k.buffer = id_of(o), k.format = format, k.offset = offset;
+    k.buffer = id, k.format = format, k.offset = offset;
     u.c.push();
 }
 void WINAPI set_viewports(Handle h, UINT n, UINT, const float (*v)[6]) {
     Use u(h);
+    const u32 count = min_u(n, 16);
+    if (u.d.cur_vp_count == count && (!count || !memcmp(u.d.cur_vp, v, count * sizeof u.d.cur_vp[0]))) return;
+    u.d.cur_vp_count = count;
+    if (count) memcpy(u.d.cur_vp, v, count * sizeof u.d.cur_vp[0]);
     auto& k = u.add<ViewportsCmd>(Op::Viewports);
-    k.count = min_u(n, 16);
-    memcpy(k.v, v, k.count * sizeof k.v[0]);
+    k.count = count;
+    if (count) memcpy(k.v, v, count * sizeof k.v[0]);
     u.c.push();
 }
 void WINAPI set_scissors(Handle h, UINT n, UINT, const RECT* r) {
     Use u(h);
+    const u32 count = min_u(n, 16);
+    if (u.d.cur_scissor_count == count && (!count || !memcmp(u.d.cur_scissor, r, count * sizeof u.d.cur_scissor[0]))) return;
+    u.d.cur_scissor_count = count;
+    if (count) memcpy(u.d.cur_scissor, r, count * sizeof u.d.cur_scissor[0]);
     auto& k = u.add<ScissorsCmd>(Op::Scissors);
-    k.count = min_u(n, 16);
-    memcpy(k.r, r, k.count * sizeof k.r[0]);
+    k.count = count;
+    if (count) memcpy(k.r, r, count * sizeof k.r[0]);
     u.c.push();
 }
 void WINAPI set_targets(Handle h, const Handle* t, UINT n, UINT, Handle depth, const Handle* uav, const UINT* counts, UINT uav_start, UINT uav_count, UINT, UINT) {
     Use u(h);
+    u32 target[8] = {};
+    for (UINT i = 0; i < n && i < 8; ++i) target[i] = id_of(t[i]);
+    const u32 dsv = id_of(depth), uc = min_u(uav_count, 64);
+    if (!uc && !u.d.cur_targets_uav && u.d.cur_targets_valid && u.d.cur_dsv == dsv && !memcmp(u.d.cur_rtv, target, sizeof target)) return;
+    memcpy(u.d.cur_rtv, target, sizeof target);
+    u.d.cur_dsv = dsv;
+    u.d.cur_targets_valid = true;
+    u.d.cur_targets_uav = uc != 0;
     auto& k = u.add<TargetsCmd>(Op::Targets);
     memset(k.target, 0, sizeof k - sizeof(Command));
-    for (UINT i = 0; i < n && i < 8; ++i) k.target[i] = id_of(t[i]);
-    k.depth = id_of(depth);
-    k.uav_start = uav_start, k.uav_count = min_u(uav_count, 64);
-    for (UINT i = 0; i < k.uav_count; ++i) {
+    memcpy(k.target, target, sizeof target);
+    k.depth = dsv;
+    k.uav_start = uav_start, k.uav_count = uc;
+    for (UINT i = 0; i < uc; ++i) {
         k.uav[i] = id_of(uav[i]);
         k.counts[i] = counts ? counts[i] : ~0u;
         if (uav[i].p) static_cast<ViewObject*>(uav[i].p)->of->gpu_writes = true;
@@ -1086,11 +1224,11 @@ void WINAPI format_support(Handle h, UINT f, UINT* caps) {
     if (x & Blendable) r |= 4;
     if (x & Vertex) r |= 0x100;
     if (x & Storage) r |= 0x200;
-    if (x & (Vertex | Sampled)) r |= 0x400;
-    if (is_biplanar(f)) r &= ~(8u | 0x10u | 0x100u | 0x200u);  // NV12/P010/P016 are non-MSAA, non-VB, non-UAV
+    if (x & (Vertex | Sampled) && !(x & NoBuffers)) r |= 0x400;
+    if (planar(f)) r &= ~(8u | 0x10u | 0x100u | 0x200u);  // NV12/P010/P016 are non-MSAA, non-VB, non-UAV
     // D3D11_1DDI_FORMAT_SUPPORT: 0x20 = DECODER_OUTPUT, 0x40 = VIDEO_PROCESSOR_OUTPUT, 0x80 = VIDEO_PROCESSOR_INPUT
     if (r && is_vp_format(f)) r |= 0x40u | 0x80u;
-    if (r && is_biplanar(f)) r |= 0x20u;
+    if (r && planar(f)) r |= 0x20u;
     *caps = r ? r : 0x80000000;
 }
 void WINAPI sample_quality(Handle h, UINT f, UINT count, UINT* levels) {
@@ -1169,18 +1307,51 @@ struct PresentCallbackArgs {  // DXGIDDICB_PRESENT
     UINT interval;
 };
 
+// Has a picture copied to where the kernel can read it.
+HRESULT copy_out(Device& d, Resource& r, UINT sub) {
+    if (!r.surface)
+        if (HRESULT e = make_surface(d, r, nullptr); e < 0) return e;
+    Use u(d);
+    auto& k = u.add<PresentCmd>(Op::Present);
+    k.image = r.id, k.layer = sub / r.mips, k.to = r.surface->memory.place(), k.pitch = r.surface->pitch, k.width = r.width, k.height = r.height;
+    u.c.push();
+    return S_OK;
+}
 HRESULT WINAPI present(PresentArgs* a) {
     Device& d = dev(a->device);
     auto& r = *static_cast<Resource*>(a->from.p);
-    if (!r.surface)
-        if (HRESULT e = make_surface(d, r, nullptr); e < 0) return e;
-    {
-        Use u(d);
-        auto& k = u.add<PresentCmd>(Op::Present);
-        k.image = r.id, k.layer = a->from_sub / r.mips, k.to = r.surface->memory.place(), k.pitch = r.surface->pitch, k.width = r.width, k.height = r.height;
-        u.c.push();
-        if (!u.c.wait(u.c.serial())) return HRESULT(0x887A0005);
+    // The GPU starts on the frame, and nobody waits for it here: the kernel does, in the call or after it (NtGdiDdDDIPresent), while
+    // the program records the next frame. There is one copy for the kernel to read, so the frame before has to be read first.
+    d.pace.before(*d.client);
+    const auto& hdr = d.client->header();
+    const u32 active_swap = hdr.direct_swap_id;
+    const bool fmt_ok = (r.format >= 87 && r.format <= 88) || (r.format >= 90 && r.format <= 93) || (r.format >= 27 && r.format <= 29);
+    const bool use_direct = active_swap != 0 && fmt_ok && !a->to.p &&
+                            r.width == hdr.direct_width && r.height == hdr.direct_height;
+    if (use_direct) {
+        if (!r.surface)
+            if (HRESULT e = make_surface(d, r, nullptr); e < 0) return e;
+        const u32 slot = d.direct_slot++ % kDirectSlots;
+        {
+            Use u(d);
+            auto& k = u.add<DirectPresentCmd>(Op::DirectPresent);
+            k.image = r.id;
+            k.layer = a->from_sub / r.mips;
+            k.width = r.width;
+            k.height = r.height;
+            k.slot = slot;
+            k.swap_id = active_swap;
+            u.c.push();
+            r.surface->serial = u.c.flush();
+            if (u.c.lost()) return HRESULT(0x887A0005);
+        }
+        *r.surface->direct = {r.surface->serial, active_swap, slot, r.surface->memory.place(), r.surface->pitch, r.width, r.height};
+    } else {
+        if (HRESULT e = copy_out(d, r, a->from_sub); e < 0) return e;
+        r.surface->direct->serial = 0;
+        if (Use u(d); r.surface->serial = u.c.flush(), u.c.lost()) return HRESULT(0x887A0005);
     }
+    const LONGLONG sent = ticks();
     PresentCallbackArgs p;
     memset(&p, 0, sizeof p);
     p.from = r.surface->allocation;
@@ -1190,7 +1361,9 @@ HRESULT WINAPI present(PresentArgs* a) {
     }
     p.dxgi = a->context;
     p.context = d.present;
-    return reinterpret_cast<HRESULT (WINAPI*)(HANDLE, PresentCallbackArgs*)>(d.dxgi[0])(d.runtime.p, &p);
+    const HRESULT e = reinterpret_cast<HRESULT (WINAPI*)(HANDLE, PresentCallbackArgs*)>(d.dxgi[0])(d.runtime.p, &p);
+    d.pace.after(*d.client, sent);
+    return e;
 }
 struct Surface1 { Handle resource; UINT sub; };
 struct Present1Args {  // DXGI_DDI_ARG_PRESENT1
@@ -1203,9 +1376,20 @@ struct Present1Args {  // DXGI_DDI_ARG_PRESENT1
     UINT flags, interval;
 };
 HRESULT WINAPI present1(Present1Args* a) {
+    // DirectComposition shows all textures that it has drawn on at once. The kernel hears of the last, and reads the others too.
     const Surface1& last = a->from[a->count - 1];
+    for (const Surface1* s = a->from; s != &last; ++s)
+        if (HRESULT e = copy_out(dev(a->device), *static_cast<Resource*>(s->resource.p), s->sub); e < 0) return e;
     PresentArgs p{a->device, last.resource, last.sub, a->to, a->to_sub, a->context, a->flags, a->interval};
     return present(&p);
+}
+struct RotateArgs { Handle device; const Handle* resources; UINT count; };
+HRESULT WINAPI rotate(RotateArgs* a) {
+    // A present copies, so the first buffer stays what is drawn to. The last one is now the frame that was shown: if the next one is
+    // new in parts only, Direct3D takes from there what else has changed since the buffer was drawn to.
+    auto &first = *static_cast<Resource*>(a->resources[0].p), &last = *static_cast<Resource*>(a->resources[a->count - 1].p);
+    if (&first != &last && first.surface) last.shown = first.surface->memory, last.shown_busy = first.surface->serial;
+    return S_OK;
 }
 struct GammaCaps { BOOL scale; float max, min; UINT points; float at[1025]; };
 struct GammaArgs { Handle device; GammaCaps* caps; };
@@ -1462,8 +1646,8 @@ HRESULT WINAPI vp_blt(Handle h, Handle vp_h, Handle out_h, UINT, UINT count, con
     else if (vp && vp->has_target_rect) clamp_rect(vp->target_rect, tw, th, dx0, dy0, dx1, dy1);
 
     auto& k = u.add<VideoBlitCmd>(Op::VideoBlit);
-    k.to = dst.id, k.to_mip = out->mip, k.to_layer = out->layer;
-    k.from = src.id, k.from_mip = in->mip, k.from_layer = in->layer;
+    k.to = dst.id, k.to_uv = dst.colors, k.to_mip = out->mip, k.to_layer = out->layer;
+    k.from = src.id, k.from_uv = src.colors, k.from_mip = in->mip, k.from_layer = in->layer;
     k.sx0 = sx0, k.sy0 = sy0, k.sx1 = sx1, k.sy1 = sy1;
     k.dx0 = dx0, k.dy0 = dy0, k.dx1 = dx1, k.dy1 = dy1;
     k.color_space = vp ? vp->color_space : 1u;
@@ -1558,6 +1742,7 @@ HRESULT WINAPI create_device(Handle, CreateDeviceArgs* a) {
     if (!client) return E_FAIL;
     auto& d = *static_cast<Device*>(a->device.p);
     memset(static_cast<void*>(&d), 0, sizeof d);
+    d.reset_cached_state();
     d.client = client;
     d.runtime = a->runtime;
     d.core = a->core;
@@ -1587,7 +1772,7 @@ HRESULT WINAPI create_device(Handle, CreateDeviceArgs* a) {
     const bool later = a->interface_version >= k11_1;
     t[DefaultConstantBufferUpdateSubresourceUP] = t[ResourceUpdateSubresourceUP] = later ? fn(update1) : fn(update);
 #define STAGE(p, S)                                                       \
-    t[p##SetConstantBuffers] = later ? fn(set_constants<S>) : fn(set_slots<Op::Constants, S>); \
+    t[p##SetConstantBuffers] = later ? fn(set_constants<S>) : fn(set_constants0<S>); \
     t[p##SetShaderResources] = fn(set_slots<Op::Textures, S>);            \
     t[p##SetSamplers] = fn(set_slots<Op::Samplers, S>);                   \
     t[p##SetShader] = fn(set_shader<S>);                                  \
@@ -1657,7 +1842,7 @@ HRESULT WINAPI create_device(Handle, CreateDeviceArgs* a) {
     t[DestroyBlendState] = fn(destroy_small<Blends, Op::DestroyBlend>);
     t[CreateDepthStencilState] = fn(create_depth);
     t[DestroyDepthStencilState] = fn(destroy_small<Depths, Op::DestroyDepth>);
-    t[CreateRasterizerState] = fn(create_raster);
+    t[CreateRasterizerState] = later ? fn(create_raster<RasterArgs1>) : fn(create_raster<RasterArgs>);
     t[DestroyRasterizerState] = fn(destroy_small<Rasters, Op::DestroyRaster>);
     t[CreateSampler] = fn(create_sampler);
     t[DestroySampler] = fn(destroy_small<Samplers, Op::DestroySampler>);
@@ -1702,7 +1887,7 @@ HRESULT WINAPI create_device(Handle, CreateDeviceArgs* a) {
     g[2] = fn(fine);       // SetDisplayMode
     g[3] = fn(fine);       // SetResourcePriority
     g[4] = fn(residency);
-    g[5] = fn(fine);       // RotateResourceIdentities: a present copies, so the first buffer stays what is drawn to
+    g[5] = fn(rotate);
     g[6] = fn(blt);
     g[7] = fn(fine);       // ResolveSharedResource
     if (later) {
@@ -1730,7 +1915,12 @@ HRESULT WINAPI versions(Handle, UINT32* n, UINT64* v) {
 }
 HRESULT WINAPI caps(Handle, const CapsArgs* a) {
     memset(a->data, 0, a->size);
-    if (a->type == 130) *static_cast<UINT*>(a->data) = 0x7;  // 3DPIPELINESUPPORT: 10.0, 10.1, 11.0
+    const bool more = Client::get()->header().level_11_1;
+    if (a->type == 130) *static_cast<UINT*>(a->data) = more ? 0xF : 0x7;  // 3DPIPELINESUPPORT: 10.0, 10.1, 11.0, 11.1
+    if (a->type == 131) *static_cast<UINT*>(a->data) = more;              // D3D11_OPTIONS: logic operations, without which there is no 11.1
+    // ARCHITECTURE_INFO: it draws in tiles. Direct2D asks for that before it draws with more samples than its target has, which 11.1
+    // promises and no phone's GPU can do.
+    if (a->type == 132) *static_cast<UINT*>(a->data) = 1;
     if (a->type == 145) *static_cast<UINT*>(a->data) = 1;    // MEMORY_ARCHITECTURE: one memory for both
     if (a->type == 153) *static_cast<UINT*>(a->data) = 40;   // GPUVA_CAPS: address bits of a resource
     if (a->type == 129) *static_cast<UINT*>(a->data) = 0x2;  // SHADER: compute shaders

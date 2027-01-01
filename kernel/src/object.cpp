@@ -13,7 +13,7 @@ namespace pn {
 const char* type_name(ObjType t) {
     static const char* names[] = {"File", "Directory", "SymbolicLink", "Event", "Mutant", "Semaphore", "Timer",
                                   "Section", "Key", "Process", "Thread", "Token", "IoCompletion", "KeyedEvent",
-                                  "TpWorkerFactory", "Job", "ALPC Port", "WaitCompletionPacket", "DxgkSharedResource", "Other"};
+                                  "TpWorkerFactory", "Job", "ALPC Port", "WaitCompletionPacket", "DxgkSharedResource", "Driver", "Other"};
     return names[static_cast<int>(t)];
 }
 
@@ -29,14 +29,22 @@ std::condition_variable& wait_cv() {
 
 static std::vector<ObjectWakeup*> g_wakeups;  // guarded by wait_mutex()
 
-ObjectWakeup::ObjectWakeup(std::atomic<u32>* s) : seq(s) {
+static void count_waits(const std::vector<std::shared_ptr<Object>>* objects, u32 by) {
+    if (objects)
+        for (auto& o : *objects) o->waits += by;
+}
+
+ObjectWakeup::ObjectWakeup(std::atomic<u32>* s, const std::vector<std::shared_ptr<Object>>* objs, Thread* a)
+    : seq(s), objects(objs), alert(a) {
     std::lock_guard lk(wait_mutex());
     g_wakeups.push_back(this);
+    count_waits(objects, 1);
 }
 
 ObjectWakeup::~ObjectWakeup() {
     std::lock_guard lk(wait_mutex());
     std::erase(g_wakeups, this);
+    count_waits(objects, ~0u);
 }
 
 std::condition_variable& async_cv() {
@@ -44,13 +52,14 @@ std::condition_variable& async_cv() {
     return cv;
 }
 
-static Waiter* g_waiters = nullptr;  // guarded by wait_mutex(); the newest first
+static Waiter *g_waiters = nullptr, *g_oldest = nullptr;  // guarded by wait_mutex(); the newest first
 
 void Waiter::leave() {
     if (!listed) return;
     listed = false;
     (prev ? prev->next : g_waiters) = next;
-    if (next) next->prev = prev;
+    (next ? next->prev : g_oldest) = prev;
+    count_waits(objects, ~0u);
 }
 
 void Waiter::wait(std::unique_lock<std::mutex>& lk, const std::chrono::steady_clock::time_point* deadline) {
@@ -58,8 +67,9 @@ void Waiter::wait(std::unique_lock<std::mutex>& lk, const std::chrono::steady_cl
         listed = true;
         prev = nullptr;
         next = g_waiters;
-        if (next) next->prev = this;
+        (next ? next->prev : g_oldest) = this;
         g_waiters = this;
+        count_waits(objects, 1);
     }
     woken = false;
     if (deadline) cv.wait_until(lk, *deadline);
@@ -73,11 +83,13 @@ static void wake(Waiter& w) {
     w.cv.notify_one();
 }
 
+static void bump_one(ObjectWakeup& w) {
+    w.seq->fetch_add(1);
+    futex_wake(w.seq, 0x7FFFFFFFu);
+}
+
 static void bump_wakeups() {
-    for (ObjectWakeup* w : g_wakeups) {
-        w->seq->fetch_add(1);
-        futex_wake(w->seq, 0x7FFFFFFFu);
-    }
+    for (ObjectWakeup* w : g_wakeups) bump_one(*w);
 }
 
 void wake_waiters() {
@@ -98,20 +110,57 @@ void wake_shared() {
     }
     wait_cv().notify_all();
     if (async_shared()) async_cv().notify_all();
-    bump_wakeups();
+    for (ObjectWakeup* w : g_wakeups) {
+        bool shared = !w->objects && !w->alert;
+        if (w->objects)
+            for (auto& x : *w->objects) shared |= x->shared();
+        if (shared) bump_one(*w);
+    }
+}
+
+bool take_signaled(const std::vector<std::shared_ptr<Object>>& objects, bool all, Thread* thread, NTSTATUS& result) {
+    bool shared = false;
+    for (auto& o : objects) shared |= o->cell != nullptr;
+    ke::Guard g(shared);  // looking and taking are one step for every process
+    auto ready = [&](Object* o) { return !o->waitable() || o->signaled(thread); };
+    if (all) {
+        for (auto& o : objects)
+            if (!ready(o.get())) return false;
+        for (auto& o : objects) o->consume(thread);
+        result = st::SUCCESS;
+        return true;
+    }
+    for (size_t i = 0; i < objects.size(); ++i) {
+        if (!ready(objects[i].get())) continue;
+        objects[i]->consume(thread);
+        result = static_cast<NTSTATUS>(i);
+        return true;
+    }
+    return false;
 }
 
 void wake_object(Object& o) {
-    for (Waiter* w = g_waiters; w; w = w->next) {
-        if (w->woken || !w->objects) continue;
-        for (auto& x : *w->objects)
-            if (x.get() == &o || (o.cell && x->cell == o.cell)) {
-                wake(*w);
-                break;
-            }
+    // Most signals are for nobody. Another object may stand for the same one of another process: then it is not known.
+    u32 left = o.cell ? ~0u : o.waits;
+    auto among = [&](auto& objects) {
+        return std::any_of(objects.begin(), objects.end(), [&](auto& x) { return x.get() == &o || (o.cell && x->cell == o.cell); });
+    };
+    for (ObjectWakeup* w : g_wakeups) {
+        if (!w->objects) {
+            if (!w->alert) bump_one(*w);
+        } else if (left && among(*w->objects)) {
+            --left;
+            bump_one(*w);
+        }
+    }
+    // The only one is mostly a thread with much to do, which has not waited for long.
+    const bool one = left == 1;
+    for (Waiter* w = one ? g_waiters : g_oldest; w && left; w = one ? w->next : w->prev) {
+        if (!w->objects || w->taken || !among(*w->objects)) continue;
+        --left;
+        if (!w->takes || (w->taken = take_signaled(*w->objects, w->all, w->thread, w->result))) wake(*w);
     }
     if (o.watched || o.cell) async_cv().notify_all();
-    bump_wakeups();
 }
 
 void wake_port(Object& port) {
@@ -126,6 +175,8 @@ void wake_port(Object& port) {
 void wake_alerted(Thread& t) {
     for (Waiter* w = g_waiters; w; w = w->next)
         if (w->alert == &t) wake(*w);
+    for (ObjectWakeup* w : g_wakeups)
+        if (w->alert == &t) bump_one(*w);
 }
 
 Object::~Object() {
@@ -360,7 +411,7 @@ bool Namespace::insert(const std::u16string& path, std::shared_ptr<Object> obj, 
         }
     }
     obj->name = path;
-    if (obj->type == ObjType::Directory || obj->type == ObjType::SymbolicLink)
+    if (obj->type == ObjType::Directory || obj->type == ObjType::SymbolicLink || obj->type == ObjType::Driver)
         permanent_[key] = obj;
     else
         names_[key] = obj;

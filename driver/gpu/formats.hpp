@@ -1,31 +1,40 @@
 // DXGI formats and what Vulkan calls them.
 #pragma once
 #include <vulkan/vulkan.h>
-
 #ifndef VK_KHR_maintenance5
 #ifndef VK_FORMAT_A8_UNORM_KHR
 #define VK_FORMAT_A8_UNORM_KHR static_cast<VkFormat>(1000470000)
 #endif
 #endif
 
+#include <algorithm>
 #include <cstdint>
+#include <iterator>
+#include <vector>
 
 namespace gpu {
 
 inline bool g_decode_bptc = false;  // the GPU has no BC6H and BC7: their images are of plain texels
 inline bool g_decode_bc = false;    // the same for BC1, BC2 and BC3 (Mali)
+inline bool g_astc_bc1 = false;     // but those of BC1 are of ASTC 4x4, which it has
 inline bool g_decode_rgtc = false;  // and for BC4 and BC5 (Mali, Xclipse)
+inline bool g_no_a8 = false;        // the GPU has no texels of alpha alone: they are of red alone (Vulkan before maintenance5)
+inline bool g_no_4444 = false;      // the GPU has no A4R4G4B4: its texels are of B4G4R4A4, the same bits for other colours (Vulkan before 1.3)
 inline bool g_no_d24 = false;       // the GPU has no 24 bits of depth with a stencil: they are 32 (Xclipse)
+inline bool g_no_rgb32 = false;     // the GPU has no images of three 32-bit numbers: theirs have a fourth (Adreno). Buffers have three
 
 struct Format {
-    VkFormat color = VK_FORMAT_UNDEFINED;  // as a colour or vertex format (plane 0 for biplanar YUV)
+    VkFormat color = VK_FORMAT_UNDEFINED;  // as a colour or vertex format
     VkFormat depth = VK_FORMAT_UNDEFINED;  // for an image that can be a depth buffer
-    uint8_t bytes = 0;                     // of a texel or block (plane 0 bytes/texel for biplanar)
+    uint8_t bytes = 0;                     // of a texel or block
     uint8_t type = 0;                      // to shaders: 0 float, 1 unsigned, 2 signed
     uint8_t block = 1;
-    uint8_t view = 0;                      // 1: alpha reads as one; 2: the depth, 3: the stencil of a depth buffer
-    uint8_t decode = 0;                    // 1 to 7: from BC1 to BC7, unpacked on their way
+    uint8_t view = 0;                      // 1: alpha reads as one; 2: the depth, 3: the stencil of a depth buffer, 4: red is the alpha,
+                                           // 5: red, green, blue and alpha are in green, red, alpha and blue
+    uint8_t decode = 0;                    // 1 to 7: from BC1 to BC7, unpacked on their way; 8: of three 32-bit numbers, a fourth is added
+    bool astc = false;                     // made into blocks of ASTC 4x4 instead, of 16 bytes
     uint8_t planar = 0;                    // 1: NV12 (R8 + R8G8); 2: P010/P016 (R16 + R16G16)
+    bool blocks() const { return block > 1 && (!decode || astc); }  // as the GPU has it
 };
 
 inline Format format_of(uint32_t dxgi) {
@@ -53,7 +62,7 @@ inline Format format_of(uint32_t dxgi) {
     D(53, R16_UNORM, D16_UNORM, 2, 0, 0) F(54, R16_SFLOAT, 2, 0) D(55, R16_UNORM, D16_UNORM, 2, 0, 0) D(56, R16_UNORM, D16_UNORM, 2, 0, 0)
     F(57, R16_UINT, 2, 1) F(58, R16_SNORM, 2, 0) F(59, R16_SINT, 2, 2)
     F(60, R8_UNORM, 1, 0) F(61, R8_UNORM, 1, 0) F(62, R8_UINT, 1, 1) F(63, R8_SNORM, 1, 0) F(64, R8_SINT, 1, 2)
-    F(65, A8_UNORM_KHR, 1, 0)
+    case 65: return g_no_a8 ? Format{VK_FORMAT_R8_UNORM, VK_FORMAT_UNDEFINED, 1, 0, 1, 4} : Format{VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_UNDEFINED, 1};
     F(67, E5B9G9R9_UFLOAT_PACK32, 4, 0)
 #define P(id, name, bytes, plain, which) \
     case id: return (which > 3 ? g_decode_rgtc : g_decode_bc) ? Format{VK_FORMAT_##plain, VK_FORMAT_UNDEFINED, bytes, 0, 4, 0, which} : Format{VK_FORMAT_##name, VK_FORMAT_UNDEFINED, bytes, 0, 4};
@@ -71,16 +80,33 @@ inline Format format_of(uint32_t dxgi) {
     P(94, BC6H_UFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6) P(95, BC6H_UFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6) P(96, BC6H_SFLOAT_BLOCK, R16G16B16A16_SFLOAT, 6)
     P(97, BC7_UNORM_BLOCK, R8G8B8A8_UNORM, 7) P(98, BC7_UNORM_BLOCK, R8G8B8A8_UNORM, 7) P(99, BC7_SRGB_BLOCK, R8G8B8A8_SRGB, 7)
 #undef P
-    // Biplanar 4:2:0 video formats: backed by two independent Vulkan images (Plane 0 Y + Plane 1 UV)
-    // so every Vulkan driver (incl. MoltenVK/Metal) supports per-plane R8/R8G8 & R16/R16G16 SRV/RTV views.
-    case 103: return {VK_FORMAT_R8_UNORM,  VK_FORMAT_UNDEFINED, 1, 0, 1, 0, 0, 1};  // DXGI_FORMAT_NV12
-    case 104: return {VK_FORMAT_R16_UNORM, VK_FORMAT_UNDEFINED, 2, 0, 1, 0, 0, 2};  // DXGI_FORMAT_P010
-    case 105: return {VK_FORMAT_R16_UNORM, VK_FORMAT_UNDEFINED, 2, 0, 1, 0, 0, 2};  // DXGI_FORMAT_P016
-    F(115, A4R4G4B4_UNORM_PACK16, 2, 0)
+    case 103: return {VK_FORMAT_R8_UNORM,  VK_FORMAT_UNDEFINED, 1, 0, 1, 0, 0, false, 1};  // DXGI_FORMAT_NV12
+    case 104: return {VK_FORMAT_R16_UNORM, VK_FORMAT_UNDEFINED, 2, 0, 1, 0, 0, false, 2};  // DXGI_FORMAT_P010
+    case 105: return {VK_FORMAT_R16_UNORM, VK_FORMAT_UNDEFINED, 2, 0, 1, 0, 0, false, 2};  // DXGI_FORMAT_P016
+    case 115: return g_no_4444 ? Format{VK_FORMAT_B4G4R4A4_UNORM_PACK16, VK_FORMAT_UNDEFINED, 2, 0, 1, 5} : Format{VK_FORMAT_A4R4G4B4_UNORM_PACK16, VK_FORMAT_UNDEFINED, 2};
     }
 #undef F
 #undef D
     return {};
+}
+
+// The same for an image, where three 32-bit numbers may be four. The program sees nothing of the fourth. And BC1 may be ASTC.
+inline Format image_format(uint32_t dxgi, bool astc = false) {
+    Format f = format_of(dxgi);
+    if (astc && g_astc_bc1 && f.decode == 1) f.color = dxgi == 72 ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK, f.astc = true;
+    if (g_no_rgb32 && f.bytes == 12) f.color = format_of(dxgi - 4).color, f.view = 1, f.decode = 8;
+    return f;
+}
+
+// What views of an image may have for a format: those with the same typeless one, which is the first of them in DXGI's order.
+inline std::vector<VkFormat> formats_of_views(uint32_t dxgi) {
+    constexpr uint32_t kFirst[] = {1, 5, 9, 15, 19, 23, 26, 27, 33, 39, 44, 48, 53, 60, 65};
+    std::vector<VkFormat> all{format_of(dxgi).color};
+    const uint32_t* end = std::upper_bound(std::begin(kFirst), std::end(kFirst), dxgi);
+    if (end == std::end(kFirst)) return all;
+    for (uint32_t k = end[-1]; k < *end; ++k)
+        if (const VkFormat f = format_of(k).color; f && std::find(all.begin(), all.end(), f) == all.end()) all.push_back(f);
+    return all;
 }
 
 }  // namespace gpu

@@ -29,6 +29,11 @@ compute: same
 append: same
 indirect: same
 stream output: same
+primitives: same
+layered: same
+clipped: same
+culled: same
+streamed: same
 queries: same
 dynamic: same
 copies: same
@@ -37,8 +42,18 @@ volume: same
 layers: same
 targets: same
 buffers: same
+large buffer: same
 arithmetic: same
 deferred: same
-41 of 41 scenes are the same
+again: same
+passed on: same
+cleared: same
+logic: same
+no target: same
+alpha only: same
+four bits: same
+three numbers: same
+rebound: same
+56 of 56 scenes are the same
 exit code 0
 [exit 0]

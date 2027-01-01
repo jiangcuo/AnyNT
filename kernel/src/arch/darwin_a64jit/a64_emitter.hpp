@@ -237,10 +237,14 @@ inline uint32_t eor_lsr_x(uint32_t rd, uint32_t rn, uint32_t rm, uint32_t shift)
          | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu);
 }
 
-/* AND Xd, Xn, #A64JIT_IBTC_MASK (16-bit IBTC mask 0xFFFF, no flags!) */
+/* AND Xd, Xn, #A64JIT_IBTC_MASK (contiguous N-bit IBTC mask, no flags!) */
 inline uint32_t and_imm_ibtc_mask(uint32_t rd, uint32_t rn) {
-    static_assert(A64JIT_IBTC_MASK == 0xFFFFu, "IBTC mask must be 16 bits");
-    return 0x92403C00u | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu);
+    static_assert(A64JIT_IBTC_BITS >= 8 && A64JIT_IBTC_BITS <= 20,
+                  "A64JIT_IBTC_BITS must be in [8, 20]");
+    static_assert(A64JIT_IBTC_MASK == ((1u << A64JIT_IBTC_BITS) - 1u),
+                  "A64JIT_IBTC_MASK mismatch");
+    constexpr uint32_t kImms = (A64JIT_IBTC_BITS - 1u) & 0x3Fu;
+    return 0x92400000u | (kImms << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu);
 }
 
 /* ADD Xd, Xn, Xm, LSL #shift (no flags!) */
@@ -362,7 +366,7 @@ struct Emitter {
             uint32_t max_bytes,
             std::vector<PendingTsReload>* reloads = nullptr)
         : buf(out_buf),
-          cap_words(max_bytes >> 2),
+          cap_words(((max_bytes >> 2) > 65535u) ? 65535u : (max_bytes >> 2)),
           count(0),
           overflow(false),
           ts_reloads(reloads),

@@ -71,6 +71,12 @@ i32 sys_metric(int i, u32 dpi) {
     case 62: return h + s(16);
     case 63: return 3;
     case 71: case 72: return s(15);
+    case 74:  // SM_MIDEASTENABLED: editors use this to enable bidirectional controls
+        for (u32 k = 0; k < layout_count(); ++k) {
+            const u16 language = layout_at(k).lang & 0x3FF;
+            if (language == 0x0D || language == 0x01) return 1;  // Hebrew or Arabic
+        }
+        return 0;
     case 92: return s(4);
     default: return 0;
     }
@@ -79,40 +85,25 @@ i32 sys_metric(int i) { return sys_metric(i, system_dpi()); }
 
 u32 sys_color(int i) { return i >= 0 && i < 31 ? kColors[i] : 0; }
 
+// user32 answers SM_MIDEASTENABLED from a flag, not from the table of metrics.
+static void set_right_to_left(u64 psi) {
+    constexpr u32 kMidEast = 8;
+    const i32 on = sys_metric(74);
+    *gp<i32>(psi + srv::aiSysMet + 4 * 74) = on;
+    *gp<u32>(psi) = (*gp<u32>(psi) & ~kMidEast) | (on ? kMidEast : 0);
+}
+
+// The host can create the desktop before a Windows process has read the keyboard preload list.
+void update_keyboard_metric() {
+    if (!session_has(SLOT_SHARED)) return;
+    set_right_to_left(server_info());
+}
+
 void fill_screen_metrics(u64 psi) {
     for (int i : {0, 1, 16, 17, 59, 60, 61, 62, 78, 79}) *gp<i32>(psi + srv::aiSysMet + 4u * i) = sys_metric(i);
 }
 
 static u32 step_dpi(u32 k) { return k ? 96 + 24 * (k - 1) : system_dpi(); }
-
-void fill_server_metrics(u64 psi) {
-    for (int i = 0; i < 0x60; ++i) *gp<i32>(psi + srv::aiSysMet + 4u * i) = sys_metric(i);
-    for (u32 k = 0; k < srv::dpiSteps; ++k)
-        for (auto& m : kDpiMetric)
-            *gp<i32>(psi + srv::aiSysMetDpi + u64(k) * srv::dpiMetrics * 4 + 4u * m[1]) = sys_metric(m[0], step_dpi(k));
-    for (int i = 0; i < 31; ++i) *gp<u32>(psi + srv::argbSystem + 4u * i) = kColors[i];
-    *gp<u16>(psi + srv::dpiSystem) = static_cast<u16>(system_dpi());
-    *gp<u16>(psi + srv::dpiSystem2) = static_cast<u16>(system_dpi());
-    for (u32 k = 0; k < srv::dpiSteps; ++k) {
-        const u64 e = psi + srv::dpiInfo + k * srv::dpiInfoSize;
-        const u32 dpi = step_dpi(k);
-        *gp<i32>(e + srv::dpiInfo_iBorder) = 1;
-        // The system font: 16 high (13 above the baseline, 3 below), 7 wide on average, 14 at most, bold.
-        gp<i32>(e + srv::dpiInfo_cxSysFontChar)[0] = at_dpi(8, dpi);
-        gp<i32>(e + srv::dpiInfo_cxSysFontChar)[1] = at_dpi(16, dpi);
-        const i32 up = at_dpi(13, dpi), all = at_dpi(16, dpi), inner = at_dpi(3, dpi), aspect = static_cast<i32>(system_dpi());
-        const i32 metrics[11] = {all, up, all - up, inner, 0, at_dpi(7, dpi), at_dpi(14, dpi), 700, 0, aspect, aspect};
-        std::memcpy(gp<void>(e + srv::dpiInfo_tmSysFont), metrics, sizeof metrics);
-    }
-    fill_message_box_strings(psi);
-}
-
-void fill_server_brushes(u64 psi, const std::function<u64(u32)>& make) {
-    for (int i = 0; i < 31; ++i) *gp<u64>(psi + srv::ahbrSystem + 8u * i) = make(kColors[i]);
-}
-
-// NtUserGetSysColorBrush... are client-side. NtUserSetSysColors: accepted, not kept.
-NTSYS(NtUserSetSysColors) { return 1; }
 
 namespace {
 
@@ -126,6 +117,37 @@ void logfont(u64 p, i32 height, i32 weight, const char16_t* face) {
 }
 
 }  // namespace
+
+void fill_server_metrics(u64 psi) {
+    for (int i = 0; i < 0x60; ++i) *gp<i32>(psi + srv::aiSysMet + 4u * i) = sys_metric(i);
+    set_right_to_left(psi);
+    for (u32 k = 0; k < srv::dpiSteps; ++k)
+        for (auto& m : kDpiMetric)
+            *gp<i32>(psi + srv::aiSysMetDpi + u64(k) * srv::dpiMetrics * 4 + 4u * m[1]) = sys_metric(m[0], step_dpi(k));
+    for (int i = 0; i < 31; ++i) *gp<u32>(psi + srv::argbSystem + 4u * i) = kColors[i];
+    *gp<u16>(psi + srv::dpiSystem) = static_cast<u16>(system_dpi());
+    *gp<u16>(psi + srv::dpiSystem2) = static_cast<u16>(system_dpi());
+    *gp<u16>(psi + srv::bitsPixel) = 32;
+    logfont(psi + srv::lfMessage, -at_dpi(12, system_dpi()) - 1, 400, u"Segoe UI");  // user32 rounds the height up, which makes it 1 less high
+    for (u32 k = 0; k < srv::dpiSteps; ++k) {
+        const u64 e = psi + srv::dpiInfo + k * srv::dpiInfoSize;
+        const u32 dpi = step_dpi(k);
+        *gp<i32>(e + srv::dpiInfo_iBorder) = 1;
+        // The system font: 16 high (13 above the baseline, 3 below), 7 wide on average, 14 at most, bold.
+        gp<i32>(e + srv::dpiInfo_cxSysFontChar)[0] = at_dpi(8, dpi);
+        gp<i32>(e + srv::dpiInfo_cxSysFontChar)[1] = at_dpi(16, dpi);
+        const i32 up = at_dpi(13, dpi), all = at_dpi(16, dpi), inner = at_dpi(3, dpi), aspect = static_cast<i32>(system_dpi());
+        const i32 metrics[11] = {all, up, all - up, inner, 0, at_dpi(7, dpi), at_dpi(14, dpi), 700, 0, aspect, aspect};
+        std::memcpy(gp<void>(e + srv::dpiInfo_tmSysFont), metrics, sizeof metrics);
+    }
+}
+
+void fill_server_brushes(u64 psi, const std::function<u64(u32)>& make) {
+    for (int i = 0; i < 31; ++i) *gp<u64>(psi + srv::ahbrSystem + 8u * i) = make(kColors[i]);
+}
+
+// NtUserGetSysColorBrush... are client-side. NtUserSetSysColors: accepted, not kept.
+NTSYS(NtUserSetSysColors) { return 1; }
 
 // NtUserSystemParametersInfo(action, uiParam, pvParam, fWinIni)
 // A number that Control Panel\\Desktop has as text.
@@ -194,8 +216,11 @@ static u64 parameters(Call& c, u32 dpi) {
         if (r.empty()) return 0;
         work_area() = r;
         if (c.arg32(3) & 2)  // SPIF_SENDCHANGE
-            for (Window* w = desktop()->first_child(); w; w = w->next())
-                if (!w->server_proc) send_notify(w, 0x1A /*WM_SETTINGCHANGE*/, action, 0);
+            for (Window* w = desktop()->first_child(); w; w = w->next()) {
+                if (w->server_proc) continue;
+                if (w->style() & WS_MAXIMIZE) fit_later(w);
+                send_notify(w, 0x1A /*WM_SETTINGCHANGE*/, action, 0);
+            }
         return 1;
     }
     case 0x14: {  // SPI_SETDESKWALLPAPER: a UNICODE_STRING; none or an empty one is no picture. Our shell paints it (shell/wallpaper.cpp).
@@ -288,7 +313,7 @@ static u64 parameters(Call& c, u32 dpi) {
         if (pv) *gp<u32>(pv) = 10;
         return 1;
     case 0x59:  // SPI_GETDEFAULTINPUTLANG
-        if (pv) *gp<u64>(pv) = layout_handle();
+        if (pv) *gp<u64>(pv) = layout_handle_of(layout_default());
         return 1;
     case 0x38: {  // SPI_GETANIMATION
         if (pv) gp<u32>(pv)[1] = 0;

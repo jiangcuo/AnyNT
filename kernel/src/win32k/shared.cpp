@@ -8,6 +8,7 @@
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "gdi.hpp"
+#include "keyboard.hpp"
 #include "window.hpp"
 
 namespace pn::win32k {
@@ -56,8 +57,10 @@ struct Shared {
         *gp<u64>(server_info + srv::cHandleEntries) = 1;
         // No thread's copies are ever filled, so these make user32 ask every time.
         for (u64 at : {srv::dwKeyCache, srv::dwAsyncKeyCache, srv::cCaptures}) *gp<u32>(server_info + at) = 1;
+        *gp<u32>(server_info + srv::dwLastInput) = tick_count();  // who starts Windows is there
         fill_code_page_tables(server_info);
         fill_server_metrics(server_info);
+        fill_message_box_strings(server_info);
     }
 };
 
@@ -305,6 +308,7 @@ void screen_in_monitor() {
     the_monitor();
     Shared& s = shared();
     const u64 m = *gp<u64>(s.disp_info + 8);
+    *gp<u16>(m + 0x3c) = *gp<u16>(m + 0x3e) = static_cast<u16>(system_dpi());
     for (u64 at : {m + 0x1c, s.disp_info + 0x18}) *gp<Rect>(at) = Rect{0, 0, screen_w(), screen_h()};
 }
 
@@ -322,6 +326,11 @@ NTSYS(NtUserGetHDevName) {
 }
 
 NTSTATUS user_connect(u64 info, u32 size) {
+    // A process can connect to the user server before its first GUI thread is attached.
+    {
+        UserGuard g;
+        layouts_init();
+    }
     gdi_connect();
     the_monitor();
     // USERCONNECT {u32 ulVersion, ulCurrentVersion; SHAREDINFO siClient}
@@ -341,6 +350,7 @@ NTSTATUS user_connect(u64 info, u32 size) {
     *gp<u64>(sh + si::pDispInfo) = s.disp_info + delta;
     *gp<u64>(sh + si::ulSharedDelta) = delta;
     fill_default_message_maps(sh);
+    user32_loaded();
     PN_INFO("[win32k] process connected to the user server");
     return st::SUCCESS;
 }

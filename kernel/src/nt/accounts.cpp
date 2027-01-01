@@ -31,8 +31,7 @@ std::shared_ptr<RegNode> open(const char16_t* path) {
 
 void each_node(RegNode& n, const std::function<void(RegNode&)>& f) {
     reg_load(n);
-    auto kids = n.kids;  // f may move them
-    for (auto& k : kids) each_node(*k, f);
+    for (auto& k : reg_kids(n)) each_node(*k, f);  // f may move them
     f(n);
 }
 
@@ -122,5 +121,8 @@ void accounts_event(const std::u16string& name) {
 void wait_for_logon() {
     for (int i = 0; i < 700 && win32k::display().accounts != win32k::kAccountsReady; ++i) ::usleep(10000);
 }
+
+void user_announced() { win32k::display().logged_on = 1; }
+bool user_is_announced() { return win32k::display().logged_on; }
 
 }  // namespace pn

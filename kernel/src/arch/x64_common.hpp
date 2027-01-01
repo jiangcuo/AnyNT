@@ -55,7 +55,7 @@ void x64_merge_context(const Context& from, Context& to);
 bool x64_write_exception_frame(const Context& ctx, const ExceptionRecord& rec, u64& out_sp);
 
 // Prepares a KiUserApcDispatcher stack frame; returns false if no pending APC or stack unwritable.
-bool x64_prepare_apc_frame(Context& ctx, u32 status_for_rax, u64& out_sp);
+bool x64_prepare_apc_frame(Context& ctx, u64 status_for_rax, u64& out_sp);
 
 // Prepares a KiUserCallbackDispatcher stack frame (including MACHINE_FRAME at +0x30);
 // returns st::SUCCESS or st::STACK_OVERFLOW.

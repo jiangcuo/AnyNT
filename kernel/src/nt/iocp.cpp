@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../boot.hpp"
@@ -217,7 +218,7 @@ void* async_main(void*) {
         bool changed = poll(next, spawn, tell);
         if (!tell.empty()) {
             lk.unlock();
-            for (u64 window : tell) win32k::post_dispatch(window);
+            for (u64 window : tell) win32k::tell_when_idle(window);
             lk.lock();
             changed = true;
         }
@@ -322,7 +323,7 @@ NTSTATUS remove_packets(Call& c, IoCompletion& port, u64 out, u32 max, u32* got,
             *got = 1;
             break;
         }
-        if (c.th && c.th->ending) {
+        if (c.th && ends_in_call(*c.th)) {
             result = st::THREAD_IS_TERMINATING;
             break;
         }
@@ -356,7 +357,7 @@ NTSTATUS remove_packets(Call& c, IoCompletion& port, u64 out, u32 max, u32* got,
 void post(IoCompletion& port, const Packet& p) {  // wait_mutex() held
     port.queue.push_back(p);
     wake_port(port);
-    if (auto f = port.factory.lock(); f && !f->waiting) kick();
+    if (auto f = port.factory.lock(); (f && !f->waiting) || (port.window && !port.told)) kick();
 }
 
 }  // namespace
@@ -385,32 +386,34 @@ NTSYS(NtCreateIoCompletion) {
 // CoreMessaging runs its work on a thread that also has windows. The thread's message queue gets a
 // completion port; when packets arrive there, a window of CoreMessaging's gets a message to look.
 //
-// NtUserInitThreadCoreMessagingIocp2(window, key*) -> the port
+// NtUserInitThreadCoreMessagingIocp2(window, number*) -> the port. A thread can have two: Windows' and a program's own CoreMessaging.
 NTSYS(NtUserInitThreadCoreMessagingIocp2) {
     auto port = std::make_shared<IoCompletion>();
     port->window = c.arg(0);
-    if (c.arg(1)) *gp<u32>(c.arg(1)) = 0;
     u64 h = handles().insert(port, 0x1F0003);
     std::lock_guard lk(wait_mutex());
+    const u32 number = c.th->message_ports[0].expired() ? 0 : 1;
+    c.th->message_ports[number] = port;
+    if (c.arg(1)) *gp<u32>(c.arg(1)) = number;
     async().queues.push_back(port);
     kick();
     return h;
 }
 
-// NtUserDrainThreadCoreMessagingCompletions2(window): it has heard. The packets carry nothing.
+// NtUserDrainThreadCoreMessagingCompletions2(window): hands the packets over. The key of each is the address of {u64 next, ...}: it goes
+// in front of the port's list, one of two after the first u64 of what Win32ClientInfo[61] points to.
 NTSYS(NtUserDrainThreadCoreMessagingCompletions2) {
+    const u64 lists = *gp<u64>(c.th->teb + 0x9E8);
     std::lock_guard lk(wait_mutex());
-    for (auto& weak : async().queues)
-        if (auto q = weak.lock(); q && q->window == c.arg(0)) {
+    for (u32 i = 0; i < 2; ++i)
+        if (auto q = std::static_pointer_cast<IoCompletion>(c.th->message_ports[i].lock()); q && q->window == c.arg(0)) {
+            for (const Packet& p : q->queue)
+                if (p.key && lists) *gp<u64>(p.key) = std::exchange(gp<u64>(lists)[1 + i], p.key);
             q->queue.clear();
             q->told = false;
         }
     return 1;
 }
-
-// NtUserScheduleDispatchNotification(window): its owner has work for when no input is left. 2: it
-// should set itself a timer, whose messages come last.
-NTSYS(NtUserScheduleDispatchNotification) { return 2; }
 
 NTSYS(NtOpenIoCompletion) {
     std::u16string path;
@@ -748,8 +751,10 @@ NTSYS(NtQueryInformationWorkerFactory) {
         return st::INVALID_INFO_CLASS;
     }
     constexpr u32 n = 0x78;
+    if (c.arg(4)) *gp<u32>(c.arg(4)) = n;
     if (c.arg32(3) < n) return st::INFO_LENGTH_MISMATCH;
     u64 b = c.arg(2);
+    if (!b) return st::ACCESS_VIOLATION;
     std::memset(gp<void>(b), 0, n);
     std::lock_guard lk(wait_mutex());
     *gp<u8>(b + 0x1B) = 1;  // MayCreate
@@ -765,7 +770,6 @@ NTSYS(NtQueryInformationWorkerFactory) {
     *gp<u64>(b + 0x60) = f->stack_reserve;
     *gp<u64>(b + 0x68) = f->stack_commit;
     *gp<u32>(b + 0x70) = f->last_create;
-    if (c.arg(4)) *gp<u32>(c.arg(4)) = n;
     return st::SUCCESS;
 }
 

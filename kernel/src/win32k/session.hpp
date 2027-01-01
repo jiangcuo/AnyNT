@@ -30,8 +30,9 @@ constexpr int kSessionFd = 180, kLivenessFd = 181, kFrameFd = 182, kSoundFd = 18
 // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
 void session_register();
 
-// Asks a window of CoreMessaging's to run what is waiting on its thread's completion port.
-void post_dispatch(u64 window);
+// A window of CoreMessaging's gets message 0x60 with 0 once nothing else is left in its thread's queue: it does what could wait.
+void tell_when_idle(u64 window);
+void tell_of_devices();  // all windows: there are more or fewer than before (WM_DEVICECHANGE)
 
 // ---- shared memory ------------------------------------------------------------------------
 
@@ -51,6 +52,8 @@ u64 session_kernel_va(u64 p);
 
 u64 shm_alloc(u64 size);  // zeroed, 16-byte aligned; whole pages for large blocks
 void shm_free(u64 p);     // ignores what shm_alloc did not return
+// True if a part of a block is zeros for sure, as nobody has written to its whole pages yet. Reading them would give them memory, asking does not.
+bool shm_untouched(const void* at, u64 size);
 
 template <typename T>
 struct ShmAlloc {
@@ -133,8 +136,8 @@ enum Slot {
     SLOT_SHARED, SLOT_USER_ATOMS, SLOT_GLOBAL_ATOMS, SLOT_CLASSES, SLOT_WINDOWS, SLOT_QUEUES, SLOT_MENUS,
     SLOT_CURSORS, SLOT_INPUT, SLOT_CARET, SLOT_ACCELS, SLOT_SCROLL, SLOT_CLIPBOARD, SLOT_DISPLAY, SLOT_HOOKS, SLOT_MSGMAPS,
     SLOT_SOCKETS, SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
-    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_STANDALONE,
-    SLOT_COUNT = 32,
+    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_STANDALONE, SLOT_DEVICES, SLOT_PADS,
+    SLOT_GPU_STATS, SLOT_KEYBOARD, SLOT_COUNT,
 };
 u64& session_slot(int i);
 template <typename T>
@@ -157,10 +160,18 @@ u64 session_id();   // random, the same in all its processes
 bool want_services();
 void want_event_log();  // after want_services
 void want_workstation();
+void want_translations();
+bool has_translations();
+bool want_scheduler();  // whether it runs by now
+void want_service(const std::u16string& name);  // one that has a trigger (nt/triggers.cpp)
+void user_manager_starts();
+bool user_manager_ready();  // it does not start just now
+bool want_user_manager();   // whether it runs by now
 // Waits until the desktop's visual style is loaded, which the host has UXInit.dll do when a program
 // first looks for it. Without a theme in the image it does nothing.
 void want_theme();
 bool theme_loader();  // whether this process is the one doing it
+bool on_desktop();    // the display is that of a Linux desktop, which has a tray, notifications and a file manager of its own
 
 // A thread or a process of the session ended: its windows, classes, menus... go (window.cpp).
 void thread_gone(u32 tid);

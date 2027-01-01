@@ -115,6 +115,22 @@ u32 cursor_shape(u64 h) {
     return ci && ci->res_id >= 32512 && ci->res_id <= 32651 ? ci->res_id : 1;
 }
 
+u32 pointer_shape() {
+    const Input& in = input_state();
+    Window* w = window(in.capture);
+    if (!w) w = window(in.over);
+    if (const Queue* q = w && w->tid ? find_queue(w->tid) : nullptr; q && q->cursor_count < 0) return 0;
+    return cursor_shape(in.cursor);
+}
+
+bool pointer_held() {
+    const Input& in = input_state();
+    if (pointer_shape() != 0) return false;
+    const Rect r = cursor_clip();
+    if (r.width() < screen_w() || r.height() < screen_h()) return true;
+    return in.warps >= 3 && now_ms() - in.warped < 2000;
+}
+
 i32 icon_pixels(u64 h, std::vector<u32>& out) {
     CurIcon* ci = find(h);
     if (!ci || ci->frame.color.empty() || ci->frame.cx != ci->frame.cy || ci->frame.cx > 256) return 0;
@@ -254,7 +270,8 @@ static u64 set_icon_data(Call& c) {
     // hbmColor@0x28, hbmAlpha@0x30, ...}
     u32 flags = *gp<u32>(p + 0x18);
     ci->shared = (flags & 0x80 /*CURSORF_LRSHARED*/) || (flags & 0x8);
-    if (!(flags & 0x2)) {}  // CURSORF_ICON is told when the object is made
+    // What it is, whatever was said as the object was made: a class's small icon, which user32 copies from the large one.
+    if (const u16 rt = *gp<u16>(p + 0x10); rt == 1 /*RT_CURSOR*/ || rt == 3 /*RT_ICON*/) ci->icon = rt == 3;
     ci->hot_x = *gp<i16>(p + 0x1c);
     ci->hot_y = *gp<i16>(p + 0x1e);
     if (ci->shared && !ci->res_id && ci->res_name.empty()) ci->shared = false;

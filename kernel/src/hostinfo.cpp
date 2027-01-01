@@ -89,6 +89,15 @@ bool stat_fields(const char* s, size_t len, char& state, u64 (&f)[53]) {
     return true;
 }
 
+#if !defined(__APPLE__)
+// The time of a process or a thread by its own clock, which has no steps. Linux tells a process' to all, a thread's to its process only.
+u64 cpu_time(int id, bool thread, u64 otherwise) {
+    timespec t;
+    if (clock_gettime(static_cast<clockid_t>(~static_cast<u32>(id) << 3 | (thread ? 6 : 2)), &t) != 0) return otherwise;
+    return static_cast<u64>(t.tv_sec) * 10'000'000 + static_cast<u64>(t.tv_nsec) / 100;
+}
+#endif
+
 u64 number_after(const char* s, const char* name) {
     const char* p = std::strstr(s, name);
     return p ? strtoull(p + std::strlen(name), nullptr, 10) : 0;
@@ -301,6 +310,17 @@ u32 host_cpu_max_mhz(u32 i) {
             at = static_cast<size_t>(end - list.c_str());
         }
     }
+#ifdef __x86_64__
+    // A virtual machine says nothing of that. BogoMIPS are twice the clock that the time is counted with, which is the nominal one.
+    if (!mhz) {
+        static const u32 nominal = [] {
+            const std::string info = slurp("/proc/cpuinfo");
+            const size_t at = info.find("bogomips"), colon = at == std::string::npos ? at : info.find(':', at);
+            return colon == std::string::npos ? 0u : static_cast<u32>(std::strtod(info.c_str() + colon + 1, nullptr) / 2 + 0.5);
+        }();
+        mhz = nominal;
+    }
+#endif
     return mhz;
 #endif
 }
@@ -399,6 +419,7 @@ bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
         out.user = mach_ticks_to_100ns(tai.ptinfo.pti_total_user);
         out.kernel = mach_ticks_to_100ns(tai.ptinfo.pti_total_system);
         out.created = created;
+        out.cpu = out.user + out.kernel;
         out.virtual_size = tai.ptinfo.pti_virtual_size;
         out.faults = static_cast<u32>(tai.ptinfo.pti_faults);
     }
@@ -430,18 +451,17 @@ bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
                                     4ull;
                 if (proc_pidinfo(pid, PROC_PIDTHREADINFO, tids[i], &ti, sizeof(ti)) ==
                     static_cast<int>(sizeof(ti))) {
-                    out.threads.push_back({win_tid, mach_ticks_to_100ns(ti.pth_user_time),
-                                           mach_ticks_to_100ns(ti.pth_system_time),
-                                           created, ti.pth_run_state == TH_STATE_RUNNING});
+                    const u64 tu = mach_ticks_to_100ns(ti.pth_user_time), tk = mach_ticks_to_100ns(ti.pth_system_time);
+                    out.threads.push_back({win_tid, tu, tk, created, ti.pth_run_state == TH_STATE_RUNNING, tu + tk});
                 } else {
-                    out.threads.push_back({win_tid, 0, 0, created, false});
+                    out.threads.push_back({win_tid, 0, 0, created, false, 0});
                 }
             }
         }
         if (out.threads.empty()) {
             const u64 win_tid = (((static_cast<u64>(pid) & 0xFFFFFu) << 11) | 1ull) * 8ull + 4ull;
-            out.threads.push_back({win_tid, mach_ticks_to_100ns(tai.ptinfo.pti_total_user),
-                                   mach_ticks_to_100ns(tai.ptinfo.pti_total_system), created, true});
+            const u64 tu = mach_ticks_to_100ns(tai.ptinfo.pti_total_user), tk = mach_ticks_to_100ns(tai.ptinfo.pti_total_system);
+            out.threads.push_back({win_tid, tu, tk, created, true, tu + tk});
         }
     }
     return true;
@@ -457,6 +477,7 @@ bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
         out.user = ticks(f[14]);
         out.kernel = ticks(f[15]);
         out.created = created_at(f[22]);
+        out.cpu = cpu_time(pid, false, out.user + out.kernel);
         out.virtual_size = f[23];
         out.faults = static_cast<u32>(f[10] + f[12]);
         any = true;
@@ -506,11 +527,17 @@ bool host_process(int pid, HostProcess& out, bool with_threads, u32 fields) {
 #endif
 }
 
+HostUsage host_usage(int host_pid, u32 fields) {
+    HostProcess h;
+    host_process(host_pid, h, false, fields);
+    return h;
+}
+
 bool host_thread(int host_pid, u64 win_tid, HostThread& out) {
 #if defined(__APPLE__)
     HostProcess hp{};
     if (!host_process(host_pid, hp, false, HP_STAT)) return false;
-    out = {win_tid, hp.user, hp.kernel, hp.created, true};
+    out = {win_tid, hp.user, hp.kernel, hp.created, true, hp.cpu};
     return true;
 #else
     char path[64], buf[1024], state;
@@ -520,7 +547,8 @@ bool host_thread(int host_pid, u64 win_tid, HostThread& out) {
     ssize_t n = slurp_buf(path, buf, sizeof buf);
     u64 g[53] = {};
     if (n <= 0 || !stat_fields(buf, static_cast<size_t>(n), state, g)) return false;
-    out = {win_tid, ticks(g[14]), ticks(g[15]), created_at(g[22]), state == 'R'};
+    out = {win_tid, ticks(g[14]), ticks(g[15]), created_at(g[22]), state == 'R', 0};
+    out.cpu = cpu_time(tid, true, out.user + out.kernel);
     return true;
 #endif
 }
@@ -556,13 +584,14 @@ HostMemory host_memory() {
     sysctlbyname("hw.memsize", &total, &sz, nullptr, 0);
     if (!total) total = pages_bytes(_SC_PHYS_PAGES);
 
-    u64 available = total / 2;
+    u64 available = total / 2, mem_free = 0;
     vm_size_t page_size = 16384;
     host_page_size(mach_host_self(), &page_size);
     vm_statistics64_data_t vmstat{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
                           reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
+        mem_free = std::min(total, static_cast<u64>(vmstat.free_count) * static_cast<u64>(page_size));
         u64 avail_pages = static_cast<u64>(vmstat.free_count) +
                           static_cast<u64>(vmstat.inactive_count) +
                           static_cast<u64>(vmstat.purgeable_count);
@@ -576,31 +605,71 @@ HostMemory host_memory() {
         swap = xsu.xsu_total;
         used_swap = xsu.xsu_used;
     }
-    return {total, available, total - available + used_swap, total + swap};
+    return {total, available, total - available + used_swap, total + swap, std::min(available, mem_free), 0};
 #else
-    u64 total = pages_bytes(_SC_PHYS_PAGES), available = 0, swap = 0, unused = 0;
+    u64 total = pages_bytes(_SC_PHYS_PAGES), available = 0, swap = 0, unused = 0, mem_free = 0, dirty = 0;
     bool have_available = false;
     if (FILE* f = std::fopen("/proc/meminfo", "re")) {
         char line[128];
         unsigned long long kb;
         while (std::fgets(line, sizeof line, f)) {
             if (std::sscanf(line, "MemTotal: %llu", &kb) == 1) total = kb * 1024;
-            if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) {
+            else if (std::sscanf(line, "MemFree: %llu", &kb) == 1) mem_free = kb * 1024;
+            else if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) {
                 available = kb * 1024;
                 have_available = true;
-            }
-            if (std::sscanf(line, "SwapTotal: %llu", &kb) == 1) swap = kb * 1024;
-            if (std::sscanf(line, "SwapFree: %llu", &kb) == 1) unused = kb * 1024;
+            } else if (std::sscanf(line, "Dirty: %llu", &kb) == 1) dirty = kb * 1024;
+            else if (std::sscanf(line, "SwapTotal: %llu", &kb) == 1) swap = kb * 1024;
+            else if (std::sscanf(line, "SwapFree: %llu", &kb) == 1) unused = kb * 1024;
         }
         std::fclose(f);
     }
     if (!have_available) available = pages_bytes(_SC_AVPHYS_PAGES);
     available = std::min(total, available);
+    mem_free = std::min(available, mem_free);
     // Approximate Windows commit by memory in use plus occupied swap, not Linux overcommit reservations.
-    return {total, available, total - available + (swap - std::min(swap, unused)), total + swap};
+    return {total, available, total - available + (swap - std::min(swap, unused)), total + swap, mem_free, dirty};
 #endif
 }
 
 u64 available_memory() { return host_memory().available; }
+
+u32 host_gpu_temp_deci_c() {
+#if defined(__APPLE__)
+    return 0;
+#else
+    static const std::string zone_temp = [] {
+        std::string found;
+        if (DIR* d = opendir("/sys/class/thermal")) {
+            while (dirent* e = readdir(d)) {
+                if (std::strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
+                std::string dir = std::string("/sys/class/thermal/") + e->d_name;
+                std::string type = slurp((dir + "/type").c_str());
+                for (char& ch : type)
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                if (type.find("gpu") != std::string::npos || type.find("adreno") != std::string::npos ||
+                    type.find("mali") != std::string::npos) {
+                    std::string p = dir + "/temp";
+                    char buf[32];
+                    if (slurp_buf(p.c_str(), buf, sizeof buf) > 0) {
+                        found = std::move(p);
+                        if (type == "gpu\n" || type == "gpu") break;  // prefer exact "gpu" zone over sub-zones
+                    }
+                }
+            }
+            closedir(d);
+        }
+        return found;
+    }();
+    if (zone_temp.empty()) return 0;
+    char buf[32];
+    if (slurp_buf(zone_temp.c_str(), buf, sizeof buf) <= 0) return 0;
+    long raw = std::strtol(buf, nullptr, 10);
+    if (raw <= 0) return 0;
+    // Linux thermal_zone temp is in millidegrees Celsius (e.g. 43400 = 43.4 C -> 434 deci-C).
+    u32 deci = raw >= 1000 ? static_cast<u32>(raw / 100) : static_cast<u32>(raw * 10);
+    return deci < 1500 ? deci : 0;
+#endif
+}
 
 }  // namespace pn

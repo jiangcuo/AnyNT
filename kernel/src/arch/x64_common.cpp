@@ -106,7 +106,7 @@ bool x64_write_exception_frame(const Context& ctx, const ExceptionRecord& rec, u
     return true;
 }
 
-bool x64_prepare_apc_frame(Context& ctx, u32 status_for_rax, u64& out_sp) {
+bool x64_prepare_apc_frame(Context& ctx, u64 status_for_rax, u64& out_sp) {
     Thread* th = t_self;
     if (!th || !g_ntdll.KiUserApcDispatcher) return false;
     Apc apc;

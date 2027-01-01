@@ -1,5 +1,6 @@
 #include "fs.hpp"
 #include "image.hpp"
+#include "log.hpp"
 #include "os_compat.hpp"
 
 #include <dirent.h>
@@ -11,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <shared_mutex>
@@ -19,6 +21,18 @@
 #include <vector>
 
 namespace pn {
+
+const std::string& host_name() {
+    static const std::string name = [] {
+        const char* given = getenv("POCKETNT_HOST");  // on a Mac the Linux below is only a part of it (macos/guest/init.c)
+#if defined(__APPLE__)
+        return std::string(given && *given ? given : "Mac").substr(0, 7);
+#else
+        return std::string(given && *given ? given : access("/system/build.prop", F_OK) == 0 ? "Android" : "Linux").substr(0, 7);
+#endif
+    }();
+    return name;
+}
 
 static std::string g_root;
 static std::vector<Volume> g_volumes = {{u'C', 3, "", u"Windows", false, true}, {u'Z', 9, "", u"Android", false, true}};
@@ -32,6 +46,8 @@ void fs_init(const std::string& root) {
     g_root = root;
     while (g_root.size() > 1 && g_root.back() == '/') g_root.pop_back();
     g_volumes[0].host = g_root;
+    g_volumes.back().label = widen(host_name());
+    if (!read_case_table(g_root + "/Windows/System32/l_intl.nls")) PN_INFO("[fs] no l_intl.nls: only a to z are the same in any case");
     if (access("/", R_OK) != 0) g_volumes.back().listed = false;  // an app may not look there
 }
 
@@ -78,12 +94,8 @@ const std::string& fs_root() { return g_root; }
 
 static bool ieq(std::u16string_view a, std::u16string_view b) {
     if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        char16_t x = a[i], y = b[i];
-        if (x >= u'a' && x <= u'z') x -= 32;
-        if (y >= u'a' && y <= u'z') y -= 32;
-        if (x != y) return false;
-    }
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i] && fold(a[i]) != fold(b[i])) return false;
     return true;
 }
 
@@ -91,13 +103,20 @@ static bool starts_with_i(std::u16string_view s, std::u16string_view prefix) {
     return s.size() >= prefix.size() && ieq(s.substr(0, prefix.size()), prefix);
 }
 
-// ASCII-only case folding directly on UTF-8 bytes: bytes 0x61..0x7A never appear inside
-// multi-byte UTF-8 sequences, so this is equivalent to folding UTF-16 while avoiding widen().
+// A name as the cache has it for finding: the same whatever the case of its letters. Most names are ASCII, and need no detour.
 static std::string fold_ascii(std::string_view s) {
     std::string out(s);
-    for (char& c : out)
-        if (c >= 'a' && c <= 'z') c -= 32;
+    for (char& c : out) {
+        if (static_cast<unsigned char>(c) >= 0x80) return narrow(fold(widen(out)));
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+    }
     return out;
+}
+
+static bool has_invalid_name_char(std::u16string_view s) {
+    return std::any_of(s.begin(), s.end(), [](char16_t c) {
+        return c < 32 || std::u16string_view(u"\"*<>?|").find(c) != std::u16string_view::npos;
+    });
 }
 
 static std::string join_path(const std::string& dir, const std::string& name) {
@@ -457,8 +476,23 @@ int fs_dir_has_entry_cached(const std::string& dir, const struct stat& sb, const
     return it->second.names.count(fold_ascii(name)) ? 1 : 0;
 }
 
+bool entry_named(const std::string& dir, const std::string& name, std::vector<std::string>& found) {
+    const std::string key_dir = dir == "/" ? "" : dir;
+    struct stat sb;
+    if (stat(key_dir.empty() ? "/" : key_dir.c_str(), &sb) != 0) return false;
+    std::string real;
+    const bool there = find_entry(key_dir, sb, name, real);
+    {
+        std::shared_lock lk(g_listings_mu);
+        const auto l = g_listings.find(key_dir);
+        if (l == g_listings.end() || l->second.twins || l->second.names.empty()) return false;
+    }
+    if (there) found.push_back(real);
+    return true;
+}
+
 static bool device_name(const std::u16string& name, std::u16string& dev) {
-    static const char16_t* devs[] = {u"NUL", u"CON", u"CONIN$", u"CONOUT$", u"CONERR$", u"Nsi", u"MountPointManager", u"PntSound", u"PntAndroid"};
+    static const char16_t* devs[] = {u"NUL", u"CON", u"CONIN$", u"CONOUT$", u"CONERR$", u"Nsi", u"MountPointManager", u"PntSound", u"PntAndroid", u"FltMgr", u"WFPDev", u"NXTIPSECDevice", u"IPSECDOSPDevice", u"MPSDevice", u"WfpAle"};
     for (auto* d : devs) {
         if (ieq(name, d)) {
             dev = d;
@@ -583,7 +617,11 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
                     if (k >= nt_in.size()) break;
                     size_t seg_start = k;
                     while (k < nt_in.size() && nt_in[k] != u'\\' && nt_in[k] != u'/') {
-                        if (nt_in[k] >= 0x80) { fast_ok = false; break; }
+                        if (nt_in[k] >= 0x80 || nt_in[k] < 32 ||
+                            std::u16string_view(u"\"*<>?|").find(nt_in[k]) != std::u16string_view::npos) {
+                            fast_ok = false;
+                            break;
+                        }
                         ++k;
                     }
                     if (!fast_ok) break;
@@ -668,6 +706,10 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
             p = u"\\??\\C:";
             out.disk = true;
         }
+        if (starts_with_i(rest, u"USB#VID_") || starts_with_i(rest, u"HID#VID_")) {  // game controllers (nt/pad.cpp)
+            out.device = rest;
+            return st::SUCCESS;
+        }
         // The names the mount manager gives volumes (nt/mount.cpp).
         if (starts_with_i(rest, u"Volume{"))
             for (auto& v : g_volumes)
@@ -725,14 +767,17 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     }
 
     // Windows' sxs.dll installs assemblies with a service that is not here: who loads it gets ours (driver/sxs), which
-    // passes the rest on to it, by the name pntsxs1.dll.
+    // passes the rest on to it, by the name pntsxs1.dll. So with winmmbase.dll (driver/audio), by the name pntwinmm1.dll,
+    // and wincredui.dll by pntwincredui1.dll.
     const bool system = drive == u'C' && comps.size() == 3 && (ieq(comps[1], u"System32") || ieq(comps[1], u"SysWOW64"));
-    const bool windows_own = system && ieq(comps[2], u"pntsxs1.dll");
-    if (windows_own) comps[2] = u"sxs.dll";
-    const bool sxs = system && ieq(comps[2], u"sxs.dll");
+    const bool own_sxs = system && ieq(comps[2], u"pntsxs1.dll"), own_winmm = system && ieq(comps[2], u"pntwinmm1.dll");
+    if (own_sxs) comps[2] = u"sxs.dll";
+    if (own_winmm) comps[2] = u"winmmbase.dll";
+    const bool sxs = system && !own_sxs && ieq(comps[2], u"sxs.dll");
+    const bool audio = system && !own_winmm && (ieq(comps[2], u"MMDevAPI.dll") || ieq(comps[2], u"winmmbase.dll"));
     const bool wincredui_own = system && ieq(comps[2], u"pntwincredui1.dll");
     if (wincredui_own) comps[2] = u"wincredui.dll";
-    const bool wincredui = system && ieq(comps[2], u"wincredui.dll");
+    const bool wincredui = system && !wincredui_own && ieq(comps[2], u"wincredui.dll");
 
     // Fast path using cached canonical parent directory + optimistic spelling hint.
     std::string cur = volume->host == "/" && !comps.empty() ? "" : volume->host;
@@ -764,6 +809,7 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
             const char* pdir = raw_dir.empty() ? "/" : raw_dir.c_str();
             if (stat(pdir, &parent) == 0 && S_ISDIR(parent.st_mode)) {
                 if (is_dev_case_insensitive(pdir, parent.st_dev)) {
+                    if (has_invalid_name_char(comps.back())) return st::OBJECT_NAME_INVALID;
                     out.host = std::move(cur);
                     out.parent_exists = true;
                     return st::SUCCESS;
@@ -772,9 +818,18 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
                 struct stat vol_sb{};
                 const char* vdir = volume->host.empty() ? "/" : volume->host.c_str();
                 if (stat(vdir, &vol_sb) == 0 && is_dev_case_insensitive(vdir, vol_sb.st_dev)) {
-                    out.host = std::move(cur);
-                    out.parent_exists = false;
-                    return st::OBJECT_PATH_NOT_FOUND;
+                    bool any_invalid = false;
+                    for (const auto& comp : comps) {
+                        if (has_invalid_name_char(comp)) {
+                            any_invalid = true;
+                            break;
+                        }
+                    }
+                    if (!any_invalid) {
+                        out.host = std::move(cur);
+                        out.parent_exists = false;
+                        return st::OBJECT_PATH_NOT_FOUND;
+                    }
                 }
             }
         }
@@ -851,6 +906,11 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
                 if (!have_parent || !find_entry(dir, parent, name, real)) {
                     out.host = std::move(cur);
                     out.parent_exists = k + 1 == comps.size();
+                    // Not "not found": of a name with * cmd's copy looks for the files only after this answer.
+                    if (has_invalid_name_char(comps[k])) {
+                        out.host.clear();
+                        return st::OBJECT_NAME_INVALID;
+                    }
                     return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
                 }
                 cur = join_path(dir, real);
@@ -877,19 +937,14 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     // Windows' own library for audio devices needs its audio service, and that a sound card's driver:
     // who loads it gets ours (driver/audio).
     // An x64 program gets the x64 ones of our libraries.
-    if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"SysWOW64") && ieq(comps[2], u"MMDevAPI.dll")) {
-        const std::string ours = cur.substr(0, cur.rfind('/') + 1) + "pntaudio.dll";
-        redirect(ours);
-    }
+    if (audio && ieq(comps[1], u"SysWOW64")) redirect(cur.substr(0, cur.rfind('/') + 1) + "pntaudio.dll");
     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"System32")) {
-        const bool audio = ieq(comps[2], u"MMDevAPI.dll") || (g_ec && ieq(comps[2], u"pntaudio.dll"));
-        if (audio || (g_ec && ieq(comps[2], u"pntd3d.dll"))) {
-            std::string ours = cur.substr(0, cur.rfind('/') + 1) + (audio ? "pntaudio" : "pntd3d") + (g_ec ? "64.dll" : ".dll");
-            redirect(ours);
-        }
+        if (audio) redirect(cur.substr(0, cur.rfind('/') + 1) + (ec_view() ? "pntaudio64.dll" : "pntaudio.dll"));
+        else if (ec_view() && starts_with_i(comps[2], u"pnt") && comps[2].size() > 4 && ieq(comps[2].substr(comps[2].size() - 4), u".dll"))
+            redirect(cur.substr(0, cur.rfind('.')) + "64.dll");  // if there is one
     }
-    if (sxs && !windows_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec && ieq(comps[1], u"System32") ? "pntsxs64.dll" : "pntsxs.dll"));
-    if (wincredui && !wincredui_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec && ieq(comps[1], u"System32") ? "pntwincredui64.dll" : "pntwincredui.dll"));
+    if (sxs) redirect(cur.substr(0, cur.rfind('/') + 1) + (ec_view() && ieq(comps[1], u"System32") ? "pntsxs64.dll" : "pntsxs.dll"));
+    if (wincredui) redirect(cur.substr(0, cur.rfind('/') + 1) + (ec_view() && ieq(comps[1], u"System32") ? "pntwincredui64.dll" : "pntwincredui.dll"));
     // The Windows Update Agent ends the program that asks it if its other files are missing, as in a root made before 0.2.6:
     // there, there is no such agent, which programs take for an answer.
     struct stat agent;
@@ -898,6 +953,12 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
         out.exists = false;
     out.host = std::move(cur);
     return st::SUCCESS;
+}
+
+void make_folders(const std::u16string& nt) {
+    ResolvedPath at;
+    do resolve_nt_path(nt, at);  // to the first one that is missing
+    while (!at.exists && mkdir(at.host.c_str(), 0755) == 0);
 }
 
 bool read_link(const std::string& host, Link& out) {

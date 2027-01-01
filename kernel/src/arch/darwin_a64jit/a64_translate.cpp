@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace a64jit {
@@ -98,7 +99,6 @@ struct SuperblockScratch {
     std::vector<PendingIbtcMiss>  ibtc_misses;
     std::vector<PendingRasCall>   ras_calls;
     std::vector<PendingTsReload>  ts_reloads;
-    std::vector<uint16_t>         target_slots;
 
     SuperblockScratch() {
         fixups.reserve(128);
@@ -107,7 +107,6 @@ struct SuperblockScratch {
         ibtc_misses.reserve(32);
         ras_calls.reserve(32);
         ts_reloads.reserve(64);
-        target_slots.reserve(64);
     }
 
     void reset() {
@@ -126,8 +125,48 @@ struct SuperblockScratch {
         ibtc_misses.clear();
         ras_calls.clear();
         ts_reloads.clear();
-        target_slots.clear();
     }
+};
+
+/* Process-wide bounded pool of SuperblockScratch (~42 KiB each; max 4 retained)
+ * so 100+ idle Windows worker threads never pin megabytes of thread-local MALLOC_MEDIUM! */
+struct SuperblockScratchPool {
+    static constexpr size_t kMaxPooled = 4;
+    std::mutex         mu;
+    SuperblockScratch* free_list[kMaxPooled]{};
+    size_t             count{0};
+
+    SuperblockScratch* acquire() {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (count > 0) {
+                return free_list[--count];
+            }
+        }
+        return new SuperblockScratch();
+    }
+
+    void release(SuperblockScratch* sc) {
+        if (!sc) return;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            if (count < kMaxPooled) {
+                free_list[count++] = sc;
+                return;
+            }
+        }
+        delete sc;
+    }
+};
+
+SuperblockScratchPool g_superblock_scratch_pool;
+
+struct ScopedSuperblockScratch {
+    SuperblockScratch* ptr;
+    ScopedSuperblockScratch() : ptr(g_superblock_scratch_pool.acquire()) {}
+    ~ScopedSuperblockScratch() { g_superblock_scratch_pool.release(ptr); }
+    ScopedSuperblockScratch(const ScopedSuperblockScratch&) = delete;
+    ScopedSuperblockScratch& operator=(const ScopedSuperblockScratch&) = delete;
 };
 
 /* Filter out obvious dead/padding words after noreturn calls before speculative continuation enqueue */
@@ -173,11 +212,27 @@ inline void record_pcmap(std::vector<PcMapEntry>& pc_map,
                          uint8_t spill0 = 0xFFu,
                          uint8_t spill1 = 0xFFu,
                          uint16_t flags = A64JIT_PCMAP_NONE) {
-    if (!pc_map.empty() && pc_map.back().host_off == host_off) {
-        pc_map.back() = PcMapEntry{host_off, guest_off, spill0, spill1, flags};
-        return;
+    const uint16_t hw = static_cast<uint16_t>(host_off >> 2);
+    const int16_t  go = static_cast<int16_t>(static_cast<int32_t>(guest_off));
+    if (!pc_map.empty()) {
+        const PcMapEntry& back = pc_map.back();
+        if (back.host_word_off == hw) {
+            pc_map.back() = PcMapEntry{hw, go, spill0, spill1, flags};
+            return;
+        }
+        /* RLE-compress contiguous 1:1 native passthrough runs (4B host == 4B guest):
+         * cuts PcMapEntry count while keeping exact O(log N) reverse lookup! */
+        if (flags == A64JIT_PCMAP_NONE && spill0 == 0xFFu && spill1 == 0xFFu &&
+            back.flags == A64JIT_PCMAP_NONE && back.spill_reg0 == 0xFFu && back.spill_reg1 == 0xFFu &&
+            hw > back.host_word_off) {
+            const int64_t dh = static_cast<int64_t>(hw - back.host_word_off) * 4LL;
+            const int64_t dg = static_cast<int64_t>(go) - static_cast<int64_t>(back.guest_off);
+            if (dh == dg) {
+                return;
+            }
+        }
     }
-    pc_map.push_back(PcMapEntry{host_off, guest_off, spill0, spill1, flags});
+    pc_map.push_back(PcMapEntry{hw, go, spill0, spill1, flags});
 }
 
 /* Emit a chainable exit slot (`b L_stub`, patched later to `b target_direct`). */
@@ -204,7 +259,7 @@ void emit_pending_ras_calls(Emitter& em,
                             uint32_t gen,
                             std::vector<PendingChainStub>& pending_stubs,
                             std::vector<PendingIbtcMiss>& ibtc_misses,
-                            std::vector<PcMapEntry>& pc_map,
+                            std::vector<PcMapEntry>& /*pc_map*/,
                             uint32_t ts_tsd_off) {
     static_assert(A64JIT_TS_OFF_SPILL_X0 == A64JIT_TS_OFF_SPILL_X17 + 8,
                   "SPILL_X0 must immediately follow SPILL_X17 for STP");
@@ -214,7 +269,6 @@ void emit_pending_ras_calls(Emitter& em,
         em.patch_word(c.bl_word, enc::bl(bl_delta));
 
         em.cur_guest_off = c.guest_off;
-        record_pcmap(pc_map, em.cur_byte(), c.guest_off, 0xFFu, 0xFFu, A64JIT_PCMAP_BRANCH_STUB);
 
         if (!c.is_blr) {
             /* Zero spills, zero memory ops! `bl L_tramp` already primed M4 HW RAS with &L_ret_prelude;
@@ -301,10 +355,9 @@ void emit_pending_ras_calls(Emitter& em,
  * Only ever executed once right after an XNU timer IRQ or sigreturn (0 SIGSEGV!). */
 void emit_pending_ts_reloads(Emitter& em,
                              const std::vector<PendingTsReload>& reloads,
-                             std::vector<PcMapEntry>& pc_map,
+                             std::vector<PcMapEntry>& /*pc_map*/,
                              uint32_t ts_tsd_off) {
     for (const auto& r : reloads) {
-        record_pcmap(pc_map, em.cur_byte(), r.guest_off, 0xFFu, 0xFFu, A64JIT_PCMAP_X18_REWRITE);
         if (r.cbz_before_word != 0xFFFFFFFFu) {
             const uint32_t before_word = em.cur_word();
             em.patch_word(r.cbz_before_word,
@@ -330,7 +383,7 @@ void emit_pending_ts_reloads(Emitter& em,
 /* Emit deferred lazy IBTC-miss stubs at the tail of the superblock (keeps hot path compact!). */
 void emit_pending_ibtc_misses(Emitter& em,
                               const std::vector<PendingIbtcMiss>& misses,
-                              std::vector<PcMapEntry>& pc_map) {
+                              std::vector<PcMapEntry>& /*pc_map*/) {
     for (const auto& m : misses) {
         const uint32_t miss_word = em.cur_word();
         const int32_t d_zero = static_cast<int32_t>(miss_word - m.br_zero_word) * 4;
@@ -338,7 +391,6 @@ void emit_pending_ibtc_misses(Emitter& em,
         em.patch_word(m.br_zero_word, enc::cbz(true, false, m.target_reg, d_zero));
         em.patch_word(m.br_tag_word,  enc::cbz(true, true, m.scratch_tag_reg, d_tag));
 
-        record_pcmap(pc_map, em.cur_byte(), m.guest_off, 0xFFu, 0xFFu, A64JIT_PCMAP_BRANCH_STUB);
         em.emit(enc::str_uoff_x(m.target_reg, 16u, A64JIT_TS_OFF_TARGET_PC));
         if (m.set_lr_pc != 0ULL) {
             em.emit_mov_imm64(30u, m.set_lr_pc);
@@ -354,36 +406,79 @@ void emit_pending_ibtc_misses(Emitter& em,
 }
 
 /* Emit deferred lazy chain-resolution stubs at the tail of the block and
- * patch each `patch_word_idx` to branch to its stub. */
+ * patch each `patch_word_idx` to branch to its stub.
+ * For blocks with >=2 exits, emit ONE shared 14-insn (56 B) L_chain_common tail
+ * plus ultra-compact 24-byte per-exit stubs (3 insns + 12 B PIC literal) using
+ * Case 1B self-healing `str x16/x17, [x18]` — cutting chain-stub MAP_JIT code ~2.5x! */
 void emit_pending_chain_stubs(Emitter& em,
                               const std::vector<PendingChainStub>& stubs,
                               std::vector<ChainPatchSite>& chain_sites,
-                              std::vector<PcMapEntry>& pc_map,
+                              std::vector<PcMapEntry>& /*pc_map*/,
                               uint32_t ts_tsd_off) {
-    /* Cold one-shot chain stubs use compact inline 7-insn spill (no PendingTsReload tail!) */
+    if (stubs.empty()) return;
+
     auto* const saved_reloads = em.ts_reloads;
     em.ts_reloads = nullptr;
+
+    if (stubs.size() == 1u) {
+        const auto& s = stubs[0];
+        const uint32_t stub_word = em.cur_word();
+        const int32_t fwd_delta = static_cast<int32_t>(stub_word - s.patch_word_idx) * 4;
+        em.patch_word(s.patch_word_idx, enc::b(fwd_delta));
+        chain_sites.push_back(ChainPatchSite{s.patch_word_idx * 4u, s.target_guest_pc});
+
+        /* Compact 13-insn single-exit stub (Case 1B self-healing spill of x16) */
+        em.emit(enc::str_uoff_x(16u, 18u, A64JIT_TS_OFF_SPILL_X16));
+        em.emit(enc::mrs_tpidrro_el0(16u));
+        em.emit(enc::and_imm_align8(16u, 16u));
+        em.emit(enc::ldr_uoff_x(16u, 16u, ts_tsd_off));
+        em.emit(enc::str_uoff_x(17u, 16u, A64JIT_TS_OFF_SPILL_X17));
+        const int32_t adr_delta = static_cast<int32_t>(s.patch_word_idx - em.cur_word()) * 4;
+        em.emit(enc::adr(17u, adr_delta));
+        em.emit(enc::str_uoff_x(17u, 16u, A64JIT_TS_OFF_CHAIN_PATCH_SITE));
+        em.emit_mov_imm64(17u, s.target_guest_pc);
+        em.emit(enc::str_uoff_x(17u, 16u, A64JIT_TS_OFF_TARGET_PC));
+        em.emit(enc::ldr_uoff_x(17u, 16u, A64JIT_TS_OFF_FN_CHAIN_MISS));
+        em.emit(enc::br(17u));
+        em.ts_reloads = saved_reloads;
+        return;
+    }
+
+    /* Shared 14-insn (56 B) L_chain_common for all >=2 exits in this block.
+     * Entry: guest x16 already in ts->spill_x16; x16 == &L_stub_lit[k] {target_pc, patch_delta};
+     * all other GPRs & NZCV live! */
+    const uint32_t common_word = em.cur_word();
+    em.emit(enc::str_uoff_x(17u, 18u, A64JIT_TS_OFF_SPILL_X17));  /* Case 1B self-healing! */
+    em.emit(enc::mrs_tpidrro_el0(17u));
+    em.emit(enc::and_imm_align8(17u, 17u));
+    em.emit(enc::ldr_uoff_x(17u, 17u, ts_tsd_off));               /* x17 = ts */
+    em.emit(enc::str_uoff_x(0u, 17u, A64JIT_TS_OFF_SPILL_X0));    /* spill guest x0 */
+    em.emit(enc::ldr_uoff_x(0u, 16u, 0u));                        /* x0 = target_guest_pc */
+    em.emit(enc::str_uoff_x(0u, 17u, A64JIT_TS_OFF_TARGET_PC));
+    em.emit(enc::ldrsw_uoff(0u, 16u, 8u));                        /* x0 = sign_extend(patch_delta) */
+    em.emit(enc::add_lsl_x(16u, 16u, 0u, 0u));                    /* x16 = exact host patch_site */
+    em.emit(enc::str_uoff_x(16u, 17u, A64JIT_TS_OFF_CHAIN_PATCH_SITE));
+    em.emit(enc::ldr_uoff_x(0u, 17u, A64JIT_TS_OFF_SPILL_X0));    /* restore guest x0 */
+    em.emit(enc::mov_x(16u, 17u));                                /* x16 = ts */
+    em.emit(enc::ldr_uoff_x(17u, 16u, A64JIT_TS_OFF_FN_CHAIN_MISS));
+    em.emit(enc::br(17u));
+
+    /* Per-exit 24-byte (6-word) stubs */
     for (const auto& s : stubs) {
         const uint32_t stub_word = em.cur_word();
         const int32_t fwd_delta = static_cast<int32_t>(stub_word - s.patch_word_idx) * 4;
         em.patch_word(s.patch_word_idx, enc::b(fwd_delta));
         chain_sites.push_back(ChainPatchSite{s.patch_word_idx * 4u, s.target_guest_pc});
 
-        record_pcmap(pc_map, em.cur_byte(), s.guest_off, 0xFFu, 0xFFu, A64JIT_PCMAP_BRANCH_STUB);
-        /* 1. Spill x16 via self-healing hw x18 & load ThreadState* into x16 */
-        em.emit_spill_and_load_ts(16u, ts_tsd_off, A64JIT_TS_OFF_SPILL_X16);
-        /* 2. Spill x17 */
-        em.emit(enc::str_uoff_x(17u, 16u, A64JIT_TS_OFF_SPILL_X17));
-        /* 3. Compute exact runtime address of patch_site via PIC `adr x17, patch_site` */
-        const int32_t adr_delta = static_cast<int32_t>(s.patch_word_idx - em.cur_word()) * 4;
-        em.emit(enc::adr(17u, adr_delta));
-        em.emit(enc::str_uoff_x(17u, 16u, A64JIT_TS_OFF_CHAIN_PATCH_SITE));
-        /* 4. Store target_guest_pc */
-        em.emit_mov_imm64(17u, s.target_guest_pc);
-        em.emit(enc::str_uoff_x(17u, 16u, A64JIT_TS_OFF_TARGET_PC));
-        /* 5. Jump to _a64jit_chain_miss (x16 = ts, x17 = fn) */
-        em.emit(enc::ldr_uoff_x(17u, 16u, A64JIT_TS_OFF_FN_CHAIN_MISS));
-        em.emit(enc::br(17u));
+        em.emit(enc::str_uoff_x(16u, 18u, A64JIT_TS_OFF_SPILL_X16)); /* +0x00: Case 1B self-healing! */
+        em.emit(enc::adr(16u, 8));                                   /* +0x04: x16 = PC + 8 = &lit (+0x0C) */
+        const int32_t back_delta = static_cast<int32_t>(common_word - em.cur_word()) * 4;
+        em.emit(enc::b(back_delta));                                 /* +0x08: jump to L_chain_common */
+        const uint32_t lit_word = em.cur_word();                     /* +0x0C: 12-byte PIC literal */
+        em.emit(static_cast<uint32_t>(s.target_guest_pc & 0xFFFFFFFFULL));
+        em.emit(static_cast<uint32_t>(s.target_guest_pc >> 32));
+        const int32_t patch_delta = static_cast<int32_t>(s.patch_word_idx - lit_word) * 4;
+        em.emit(static_cast<uint32_t>(patch_delta));
     }
     em.ts_reloads = saved_reloads;
 }
@@ -1804,8 +1899,10 @@ bool a64jit_translate_block(const TranslateInput& in,
                             TranslateOutput& out) {
     using namespace a64jit;
 
-    out.guest_size = 0;
-    out.host_size  = 0;
+    out.min_guest_pc     = in.guest_pc;
+    out.max_guest_pc_end = in.guest_pc;
+    out.guest_size       = 0;
+    out.host_size        = 0;
     out.pc_map.clear();
     out.chain_sites.clear();
     out.sub_entries.clear();
@@ -1840,7 +1937,8 @@ bool a64jit_translate_block(const TranslateInput& in,
     constexpr uint32_t kMaxBodyWords      = 5120u;
     constexpr uint32_t kMaxFixupsAndStubs = 384u;
 
-    static thread_local SuperblockScratch sc;
+    ScopedSuperblockScratch sc_guard;
+    SuperblockScratch& sc = *sc_guard.ptr;
     sc.reset();
     const uint32_t gen = sc.gen;
 
@@ -1868,18 +1966,18 @@ bool a64jit_translate_block(const TranslateInput& in,
     constexpr uint32_t kMaxLocalWorklist    = 48u;
     constexpr int32_t  kMaxShortBranchSlots = 128;
     constexpr uint32_t kMaxBlCont           = 64u;
-    auto enqueue_slot = [&](uint32_t s) {
+    auto enqueue_slot = [&](uint32_t s, bool need_sub = false) {
         if (s < region_words && slot_gen[s] != gen && sc.queued_gen[s] != gen &&
             work_tail < kMaxLocalWorklist) {
             sc.queued_gen[s] = gen;
-            sc.worklist[work_tail++] = static_cast<uint16_t>(s);
+            sc.worklist[work_tail++] = static_cast<uint16_t>(s | (need_sub ? 0x8000u : 0u));
         }
     };
 
     auto maybe_enqueue_short_branch = [&](uint32_t from_slot, uint32_t t_slot) {
         const int32_t diff = static_cast<int32_t>(t_slot) - static_cast<int32_t>(from_slot);
         if (diff >= -kMaxShortBranchSlots && diff <= kMaxShortBranchSlots) {
-            enqueue_slot(t_slot);
+            enqueue_slot(t_slot, false); /* Internal CFG target: zero global SubEntry overhead! */
         }
     };
 
@@ -1888,33 +1986,30 @@ bool a64jit_translate_block(const TranslateInput& in,
             const uint64_t ret_pc = page_base + (static_cast<uint64_t>(ret_slot) << 2);
             const uint32_t ret_insn = *reinterpret_cast<const uint32_t*>(guest_to_host(ret_pc));
             if (is_plausible_continuation(ret_insn)) {
-                enqueue_slot(ret_slot);
+                enqueue_slot(ret_slot, true); /* BLR/SVC return continuation: register SubEntry! */
             }
         }
     };
 
     auto mark_target = [&](uint32_t s) {
-        if (target_gen[s] != gen) {
-            target_gen[s] = gen;
-            sc.target_slots.push_back(static_cast<uint16_t>(s));
-        }
+        target_gen[s] = gen;
     };
 
+    uint64_t min_guest_pc  = in.guest_pc;
     uint64_t max_guest_end = in.guest_pc;
     uint32_t total_insns   = 0u;
     uint32_t exit_count    = 0u;
     uint32_t bl_cont_count = 0u;
-    uint32_t tail_reserve  = 220u; /* 180 worst-case insn + 2*18 fallthrough exits */
+    uint32_t tail_reserve  = 220u;
     uint32_t body_limit    = (em.cap_words > tail_reserve)
                                  ? std::min<uint32_t>(kMaxBodyWords, em.cap_words - tail_reserve)
                                  : 0u;
 
     auto update_budget = [&]() {
-        tail_reserve = (exit_count + 2u) * 18u
+        tail_reserve = (exit_count + 2u) * 8u + 16u
                      + static_cast<uint32_t>(sc.ras_calls.size() + 1u) * 34u
                      + static_cast<uint32_t>(sc.ibtc_misses.size() + 1u) * 9u
                      + static_cast<uint32_t>(sc.ts_reloads.size() + 2u) * 9u
-                     + static_cast<uint32_t>(sc.target_slots.size() + 1u) * 3u
                      + 180u;
         body_limit = (exit_count < kMaxFixupsAndStubs && em.cap_words > tail_reserve)
                          ? std::min<uint32_t>(kMaxBodyWords, em.cap_words - tail_reserve)
@@ -1925,20 +2020,22 @@ bool a64jit_translate_block(const TranslateInput& in,
         return total_insns < max_insns && em.count < body_limit;
     };
 
-    enqueue_slot(entry_slot);
+    enqueue_slot(entry_slot, false);
 
     /* =====================================================================
      * Stage 2C Intra-page Multi-Entry Superblock Worklist Loop:
      * Translates connected forward & backward CFGs + BL/BLR/SVC continuations
      * inside [page_base, stop_va), stops cleanly on already-compiled blocks
-     * via lock-free a64jit_codecache_has_block(), and registers all secondary
-     * entry points in out.sub_entries so each 4 KiB page compiles ONCE (O(1))!
+     * via lock-free a64jit_codecache_has_block(), and registers ONLY return
+     * continuations in out.sub_entries (keeping ValidTable & sub_arena lean!).
      * ===================================================================== */
     while (work_head < work_tail) {
         if (total_insns > 0u && (total_insns >= max_insns || em.count + 2u >= body_limit)) {
             break;
         }
-        uint32_t cur_slot = sc.worklist[work_head++];
+        const uint16_t wl_item = sc.worklist[work_head++];
+        uint32_t cur_slot      = wl_item & 0x7FFFu;
+        const bool need_sub    = (wl_item & 0x8000u) != 0u;
         if (slot_gen[cur_slot] == gen) {
             continue;
         }
@@ -1949,9 +2046,8 @@ bool a64jit_translate_block(const TranslateInput& in,
 
         const uint32_t head_guest_off = static_cast<uint32_t>(
             static_cast<int32_t>(static_cast<int64_t>(head_pc) - static_cast<int64_t>(in.guest_pc)));
-        if (cur_slot != entry_slot) {
-            /* Inline 8-byte (+0 indirect / +8 direct) prelude for secondary entry point:
-             * zero extra branch on RET/IBTC/BLR and zero overhead on direct/local jumps! */
+        if (cur_slot != entry_slot && need_sub) {
+            /* Inline 8-byte (+0 indirect / +8 direct) prelude for BLR/SVC return continuation */
             const uint32_t sub_host_off = em.cur_byte();
             record_pcmap(out.pc_map, sub_host_off, head_guest_off, 0xFFu, 0xFFu, A64JIT_PCMAP_BRANCH_STUB);
             em.emit(enc::ldr_uoff_x(17u, 16u, A64JIT_TS_OFF_SPILL_X17));
@@ -2000,6 +2096,9 @@ bool a64jit_translate_block(const TranslateInput& in,
             slot_host_word[cur_slot] = em.count;
             if ((kusd_live_mask | low12_live_mask | high64_mask) != 0u) {
                 slot_kusd_dep[cur_slot] = gen;
+            }
+            if (cur_pc < min_guest_pc) {
+                min_guest_pc = cur_pc;
             }
             if (cur_pc + 4u > max_guest_end) {
                 max_guest_end = cur_pc + 4u;
@@ -3171,6 +3270,18 @@ bool a64jit_translate_block(const TranslateInput& in,
         return false;
     }
 
+    /* Single PcMap sentinel covers ALL tail stubs (tail_chains, ras_calls, ibtc_misses,
+     * ts_reloads, chain_stubs) — none access guest memory, and SIGUSR1 cleanly sees
+     * A64JIT_PCMAP_BRANCH_STUB for the entire tail with O(1) metadata cost! */
+    const uint32_t tail_sentinel_byte = em.cur_byte();
+    bool tail_sentinel_emitted = false;
+    auto ensure_tail_sentinel = [&]() {
+        if (!tail_sentinel_emitted) {
+            record_pcmap(out.pc_map, tail_sentinel_byte, 0u, 0xFFu, 0xFFu, A64JIT_PCMAP_BRANCH_STUB);
+            tail_sentinel_emitted = true;
+        }
+    };
+
     /* =====================================================================
      * Tail Step 1: Resolve all conditional/local branch fixups!
      * Intra-superblock targets patch to 1-insn native branches; external or
@@ -3183,7 +3294,7 @@ bool a64jit_translate_block(const TranslateInput& in,
                 return tc.chain_word;
             }
         }
-        record_pcmap(out.pc_map, em.cur_byte(), g_off, 0xFFu, 0xFFu, A64JIT_PCMAP_BRANCH_STUB);
+        ensure_tail_sentinel();
         const uint32_t cw = emit_chain_slot(em, sc.pending_stubs, target_pc, g_off);
         sc.tail_chains.push_back(TailChainEntry{target_pc, cw});
         return cw;
@@ -3211,26 +3322,9 @@ bool a64jit_translate_block(const TranslateInput& in,
         }
     }
 
-    /* Tail Step 1.5: Compact 3-word tail SubEntry trampolines for fallthrough-reached
-     * intra-page branch/loop targets (zero hot-path overhead; emitted after tail_chains so
-     * TBZ/TBNZ ±32 KiB offsets are unaffected!). */
-    for (uint16_t s : sc.target_slots) {
-        if (s != entry_slot &&
-            slot_gen[s] == gen &&
-            slot_kusd_dep[s] != gen &&
-            sub_reg_gen[s] != gen) {
-            const uint64_t sub_pc = page_base + (static_cast<uint64_t>(s) << 2);
-            const uint32_t sub_guest_off = static_cast<uint32_t>(
-                static_cast<int32_t>(static_cast<int64_t>(sub_pc) - static_cast<int64_t>(in.guest_pc)));
-            const uint32_t sub_host_off = em.cur_byte();
-            record_pcmap(out.pc_map, sub_host_off, sub_guest_off, 0xFFu, 0xFFu, A64JIT_PCMAP_BRANCH_STUB);
-            em.emit(enc::ldr_uoff_x(17u, 16u, A64JIT_TS_OFF_SPILL_X17));
-            em.emit(enc::ldr_uoff_x(16u, 16u, A64JIT_TS_OFF_SPILL_X16));
-            const int32_t delta = static_cast<int32_t>(slot_host_word[s] - em.cur_word()) * 4;
-            em.emit(enc::b(delta));
-            out.sub_entries.push_back(SubEntry{sub_guest_off, sub_host_off});
-            sub_reg_gen[s] = gen;
-        }
+    if (!sc.ras_calls.empty() || !sc.ibtc_misses.empty() ||
+        !sc.ts_reloads.empty() || !sc.pending_stubs.empty()) {
+        ensure_tail_sentinel();
     }
 
     /* Tail Step 1.7: Hardware-RAS-paired BL / BLR call trampolines */
@@ -3243,15 +3337,17 @@ bool a64jit_translate_block(const TranslateInput& in,
     /* Tail Step 2.5: Deferred cold ThreadState* reload stubs for fast hw-x18 spill/load */
     emit_pending_ts_reloads(em, sc.ts_reloads, out.pc_map, ts_off);
 
-    /* Tail Step 3: Deferred cold chain-resolution stubs (17 insns each, ±1 MiB ADR range) */
+    /* Tail Step 3: Deferred compact chain-resolution stubs (shared L_chain_common + 24 B/exit!) */
     emit_pending_chain_stubs(em, sc.pending_stubs, out.chain_sites, out.pc_map, ts_off);
 
     if (em.overflow) {
         return false;
     }
 
-    out.guest_size = static_cast<uint32_t>(max_guest_end - in.guest_pc);
-    out.host_size  = em.cur_byte();
-    out.ok         = true;
+    out.min_guest_pc     = min_guest_pc;
+    out.max_guest_pc_end = max_guest_end;
+    out.guest_size       = static_cast<uint32_t>(max_guest_end - in.guest_pc);
+    out.host_size        = em.cur_byte();
+    out.ok               = true;
     return true;
 }

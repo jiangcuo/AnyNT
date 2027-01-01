@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -144,6 +145,7 @@ std::string encode_spec(const BootSpec& s) {
     w.bytes(s.runtime_data);
     w.bytes(s.window);
     w.num(s.process_flags);
+    w.num(s.error_mode);
     w.num(s.machine);
     for (u64 v : {s.std_in, s.std_out, s.std_err, s.console, s.parent_pid, s.token, s.protection}) w.num(v);
     w.num<u32>(s.handles.size());
@@ -167,6 +169,7 @@ bool decode_spec(const std::string& data, BootSpec& s) {
     s.runtime_data = r.bytes();
     s.window = r.bytes();
     s.process_flags = r.num<u32>();
+    s.error_mode = r.num<u32>();
     s.machine = r.num<u16>();
     for (u64* v : {&s.std_in, &s.std_out, &s.std_err, &s.console, &s.parent_pid, &s.token, &s.protection}) *v = r.num<u64>();
     u32 n = r.num<u32>();
@@ -220,6 +223,9 @@ ssize_t recv_fds(int sock, void* data, size_t len, std::vector<int>& fds) {
     ssize_t n;
     do n = recvmsg_cloexec(sock, &m);
     while (n < 0 && errno == EINTR);
+    // An error leaves msg_controllen as it was, and ctl with what the stack had before: with a length of 0 there, the loop
+    // would never end. It happens when the other process ends before it has answered.
+    if (n < 0) return n;
     for (cmsghdr* c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
         size_t k = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -239,6 +245,7 @@ namespace {
 std::vector<std::string> g_child_args;  // argv for a child kernel
 std::string g_self;                    // this kernel's executable
 int g_ctl = -1;                        // in a child: the control socket to the parent
+bool g_in_prewarm = false;             // true during zygote_prewarm_host_state() before/inside zygote_main()
 
 [[noreturn]] void exec_child(std::vector<int>& fds, std::vector<std::string>& args) {
     // Move the descriptors to 0..n-1, above everything first so none is overwritten early.
@@ -447,6 +454,12 @@ static void find_self() {
 void zygote_prewarm_host_state(u32 acp_override) {
     const char* force_exec = std::getenv("POCKETNT_SPAWN_EXEC");
     if (force_exec && force_exec[0] == '1') return;
+    if (g_self.empty()) find_self();
+    struct PrewarmGuard {
+        bool prev;
+        PrewarmGuard() : prev(g_in_prewarm) { g_in_prewarm = true; }
+        ~PrewarmGuard() { g_in_prewarm = prev; }
+    } prewarm_guard;
     fs_prewarm_system_dirs();
     file_prewarm_xattr(fs_root());
     const char* no_prewarm = std::getenv("POCKETNT_NO_ZYGOTE_PREWARM");
@@ -503,9 +516,11 @@ void spawn_init(const std::vector<std::string>& kernel_args) {
 }
 
 bool gpu_available() {
-    static const bool yes = !gpu_program().empty();
+    static const bool yes = !gpu_program().empty() || std::getenv("POCKETNT_GPU_HOST");  // on the Mac around this Linux
     return yes;
 }
+
+bool gpu_tried() { return std::getenv("POCKETNT_GPU_HOST") || gpu_program().ends_with("/libpntgpu.so"); }
 
 static int request(decltype(Request::what) what, const std::vector<int>& fds) {
     if (win32k::session_stopping()) return -1;
@@ -549,8 +564,35 @@ static int request(decltype(Request::what) what, const std::vector<int>& fds) {
 }
 int spawn_child(const std::vector<int>& fds) { return request(Request::Child, fds); }
 int spawn_gpu(const std::vector<int>& fds) { return request(Request::Gpu, fds); }
-int spawn_gpu_info(const std::vector<int>& fds) { return request(Request::GpuInfo, fds); }
+int spawn_gpu_info(const std::vector<int>& fds) {
+    if (g_in_prewarm) {
+        if (g_self.empty()) find_self();
+        if (gpu_program().empty()) return -1;
+        // During prewarm, zygote_main() is either not forked yet (standalone) or IS the calling
+        // thread (--session), so sending over kZygoteFd would deadlock. Double-fork directly so
+        // the grandchild runs `pntgpu --info` cleanly with no zombie regardless of SIGCHLD disposition.
+        std::fflush(nullptr);
+        const pid_t mid = fork();
+        if (mid < 0) return -1;
+        if (mid == 0) {
+            const pid_t grand = fork();
+            if (grand == 0) {
+                for (int sig : {SIGINT, SIGQUIT, SIGCHLD, SIGPIPE, SIGTTOU, SIGTTIN}) signal(sig, SIG_DFL);
+                std::vector<int> own = fds;
+                exec_gpu_info(own);
+            }
+            _exit(grand < 0 ? 127 : 0);
+        }
+        while (waitpid(mid, nullptr, 0) < 0 && errno == EINTR) {}
+        return static_cast<int>(mid);
+    }
+    return request(Request::GpuInfo, fds);
+}
 bool vulkan_available() { return !vulkan_program().empty(); }
+bool vulkan_offered() {
+    const char* v = std::getenv("POCKETNT_VULKAN");
+    return v && *v == '1' && vulkan_available();
+}
 int spawn_vulkan(const std::vector<int>& fds) { return request(Request::Vulkan, fds); }
 
 // ---- in a child ----

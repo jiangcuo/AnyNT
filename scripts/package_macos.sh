@@ -216,16 +216,24 @@ copy_guest_pe() {
   install -m 0644 "$primary" "$STAGE_ROOT/share/anynt/guest/${sub}/${dst_name}"
 }
 
-# Windows 11 ARM64: 13 ARM64 + x64 PEs in System32, 6 x86 PEs (*32.dll -> *.dll) in SysWOW64
+# Windows 11 ARM64: 17 ARM64 + x64 PEs (+ pntvk.json) in System32, 8 x86 PEs (*32.dll -> *.dll) + pntvk.json in SysWOW64
 GUEST_ARM64_SYS32=(
-  pntshell.exe pntd3d.dll pntaudio.dll pntvk.dll pntsxs.dll pntwincredui.dll hevcdecoder.dll
-  pntd3d64.dll pntaudio64.dll pntvk64.dll pntsxs64.dll pntwincredui64.dll hevcdecoder64.dll
+  pntshell.exe pntd3d.dll pntaudio.dll pntvk.dll pntgl.dll pntsxs.dll pntui.dll pntwincredui.dll hevcdecoder.dll
+  pntd3d64.dll pntaudio64.dll pntvk64.dll pntgl64.dll pntsxs64.dll pntui64.dll pntwincredui64.dll hevcdecoder64.dll
 )
 for f in "${GUEST_ARM64_SYS32[@]}"; do
   copy_guest_pe System32 "$f" "$f"
 done
-for base in pntd3d pntaudio pntvk pntsxs pntwincredui hevcdecoder; do
+for base in pntd3d pntaudio pntvk pntgl pntsxs pntui pntwincredui hevcdecoder; do
   copy_guest_pe SysWOW64 "${base}32.dll" "${base}.dll"
+done
+# Vulkan ICD manifest for Windows vulkan-1.dll (System32 & SysWOW64)
+for vk_json in "${GUEST_DIR}/pntvk.json" "${BUILD_DIR}/guest/pntvk.json" "driver/vulkan/pntvk.json"; do
+  if [ -f "$vk_json" ]; then
+    install -m 0644 "$vk_json" "$STAGE_ROOT/share/anynt/guest/System32/pntvk.json"
+    install -m 0644 "$vk_json" "$STAGE_ROOT/share/anynt/guest/SysWOW64/pntvk.json"
+    break
+  fi
 done
 
 require_copy "LICENSE" "$STAGE_ROOT/share/anynt/LICENSE" 0644
@@ -242,6 +250,24 @@ find_moltenvk_dylib() {
     "/opt/homebrew/lib/libMoltenVK.dylib" \
     "/usr/local/opt/molten-vk/lib/libMoltenVK.dylib" \
     "/usr/local/lib/libMoltenVK.dylib"; do
+    if [ -n "$cand" ] && [ -f "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_vulkan_loader_dylib() {
+  local cand
+  for cand in \
+    "${VULKAN_LOADER_LIB:-}" \
+    "${BREW_PREFIX:+${BREW_PREFIX}/opt/vulkan-loader/lib/libvulkan.1.dylib}" \
+    "${BREW_PREFIX:+${BREW_PREFIX}/lib/libvulkan.1.dylib}" \
+    "/opt/homebrew/opt/vulkan-loader/lib/libvulkan.1.dylib" \
+    "/opt/homebrew/lib/libvulkan.1.dylib" \
+    "/usr/local/opt/vulkan-loader/lib/libvulkan.1.dylib" \
+    "/usr/local/lib/libvulkan.1.dylib"; do
     if [ -n "$cand" ] && [ -f "$cand" ]; then
       echo "$cand"
       return 0
@@ -401,8 +427,23 @@ bundle_and_sign_tree() {
   local flag_file
   flag_file="$(mktemp)"
 
-  # Bundle libMoltenVK.dylib + relocatable MoltenVK_icd.json whenever pntgpu or pntvk is packaged
+  # Bundle libvulkan.1.dylib + libMoltenVK.dylib + relocatable MoltenVK_icd.json whenever pntgpu or pntvk is packaged
+  # (explicitly bundled because upstream vk_loader.cpp loads libvulkan.1.dylib via dlopen at runtime)
   if [ -f "$libexec_dir/pntgpu" ] || [ -f "$libexec_dir/pntvk" ]; then
+    local vk_src=""
+    if vk_src="$(find_vulkan_loader_dylib)"; then
+      cp -L "$vk_src" "$lib_dir/libvulkan.1.dylib"
+      chmod 0755 "$lib_dir/libvulkan.1.dylib"
+      install_name_tool -id "@rpath/libvulkan.1.dylib" "$lib_dir/libvulkan.1.dylib"
+      ensure_clean_rpath "$lib_dir/libvulkan.1.dylib" "@loader_path"
+      echo "1" > "$flag_file"
+    elif [ "$REQUIRE_GPU" -eq 1 ]; then
+      rm -f "$flag_file"
+      echo "[pkg] ERROR: missing libvulkan.1.dylib required for self-contained GPU packaging" >&2
+      exit 1
+    else
+      echo "[pkg] WARNING: libvulkan.1.dylib not found; skipping bundled Vulkan loader for ${label}" >&2
+    fi
     local mvk_src=""
     if mvk_src="$(find_moltenvk_dylib)"; then
       cp -L "$mvk_src" "$lib_dir/libMoltenVK.dylib"
@@ -410,6 +451,7 @@ bundle_and_sign_tree() {
       install_name_tool -id "@rpath/libMoltenVK.dylib" "$lib_dir/libMoltenVK.dylib"
       ensure_clean_rpath "$lib_dir/libMoltenVK.dylib" "@loader_path"
       write_relocatable_icd_json "$icd_json_path" "$icd_rel_lib_path"
+      echo "1" > "$flag_file"
     elif [ "$REQUIRE_GPU" -eq 1 ]; then
       rm -f "$flag_file"
       echo "[pkg] ERROR: missing libMoltenVK.dylib required for self-contained GPU packaging" >&2

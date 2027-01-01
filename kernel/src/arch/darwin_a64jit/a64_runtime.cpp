@@ -219,6 +219,8 @@ struct HostPageEntry {
     uint64_t          host_page_va{0};
     uint8_t           sub_prot[4]{0, 0, 0, 0};
     uint8_t           present_mask{0};   /* bit i = sub-page i registered */
+    uint8_t           reserve_relaxed{0}; /* 1 = hot RW+RESERVE page promoted after >=64 valid hits */
+    uint16_t          reserve_split_hits{0};
     int               host_prot{PROT_READ | PROT_WRITE};
     mach_vm_address_t alias_va{0};       /* Permanent RW alias for split-page emulation */
 };
@@ -332,9 +334,10 @@ int compute_host_prot(const HostPageEntry& e) noexcept {
         if (p & A64JIT_PROT_GUARD) {
             any_guard = true;
         } else if (p == A64JIT_PROT_RESERVE) {
-            /* Uncommitted MEM_RESERVE/MEM_DECOMMIT sibling does not force PROT_NONE
-             * when sharing a 16 KiB host page with committed sub-pages. */
-            continue;
+            /* Uncommitted MEM_RESERVE/MEM_DECOMMIT sub-pages trap strictly by default (e.g. 40K-in-48K
+             * arenas), unless this 16 KiB host page was promoted after >=64 consecutive valid accesses
+             * to its committed RW sibling (e.g. ntdll RtlAllocateHeap 8K/12K heap headers). */
+            if (!e.reserve_relaxed) any_explicit_none = true;
         } else if (p == A64JIT_PROT_NONE) {
             any_explicit_none = true;
         } else {
@@ -1753,6 +1756,7 @@ int handle_shadow_vm_fault(mcontext_t mc,
                 if (!allowed) {
                     denied = true;
                     report_addr = (gp == first_gpage) ? access_start : gp;
+                    it->second.reserve_split_hits = 0;
                 }
             }
         } else if (uint8_t uprot = 0; find_uniform_range_locked(gp, &uprot)) {
@@ -1828,6 +1832,33 @@ int handle_shadow_vm_fault(mcontext_t mc,
                 bool ok = execute_memop_on_backing(op, mc, reinterpret_cast<uint8_t*>(host_ea));
                 mprotect(reinterpret_cast<void*>(host_hp), kHostPageSize, e.host_prot);
                 if (!ok) return 3;
+            }
+            /* Adaptive hot-heap promotion: if a PROT_NONE 16 KiB host page contains ONLY
+             * committed RW sub-pages + uncommitted RESERVE siblings (no GUARD, no NONE, no RO)
+             * and absorbs >=64 consecutive valid accesses (e.g. ntdll _HEAP 8K/12K headers),
+             * promote its hardware protection to RW to eliminate SIGBUS emulation storms. */
+            if (e.host_prot == PROT_NONE && !e.reserve_relaxed) {
+                bool has_res = false, clean_rw_only = true;
+                for (int i = 0; i < 4; ++i) {
+                    if (!(e.present_mask & (1u << i))) continue;
+                    uint8_t sp = e.sub_prot[i];
+                    if (sp == A64JIT_PROT_RESERVE) {
+                        has_res = true;
+                    } else if ((sp & A64JIT_PROT_GUARD) || sp == A64JIT_PROT_NONE ||
+                               !(sp & A64JIT_PROT_WRITE)) {
+                        clean_rw_only = false;
+                        break;
+                    }
+                }
+                if (has_res && clean_rw_only && ++e.reserve_split_hits >= 64u) {
+                    e.reserve_relaxed = 1u;
+                    int target = compute_host_prot(e);
+                    if (target == (PROT_READ | PROT_WRITE) &&
+                        mprotect(reinterpret_cast<void*>(a64jit_guest_to_host_va(e.host_page_va)),
+                                 kHostPageSize, target) == 0) {
+                        e.host_prot = target;
+                    }
+                }
             }
         }
     } else {
@@ -2268,7 +2299,7 @@ void a64jit_runtime_invalidate_ibtc_range_all(uint64_t addr, size_t size) {
     }
 }
 
-bool a64jit_signal_try_extract_regs(void* ucontext_ptr, a64jit_regs_t* out_regs) noexcept {
+bool a64jit_signal_try_extract_regs(void* ucontext_ptr, a64jit_regs_t* out_regs, bool allow_mid_insn) noexcept {
     if (!ucontext_ptr || !out_regs) return false;
     auto* uc = static_cast<ucontext_t*>(ucontext_ptr);
     if (!uc->uc_mcontext) return false;
@@ -2283,10 +2314,15 @@ bool a64jit_signal_try_extract_regs(void* ucontext_ptr, a64jit_regs_t* out_regs)
     PcMapEntry pcmap{};
     if (!a64jit_codecache_lookup_host_pc(host_pc, &blk, &guest_pc, &pcmap) || !blk) return false;
 
-    const uint32_t host_off = static_cast<uint32_t>(host_pc - reinterpret_cast<uintptr_t>(blk->host_code));
-    if (host_off < A64JIT_BLOCK_DIRECT_OFFSET) return false;
-    if (pcmap.flags != A64JIT_PCMAP_NONE || pcmap.spill_reg0 != 0xFFu || pcmap.spill_reg1 != 0xFFu) return false;
-    if (pcmap.host_off != host_off) return false;
+    if (!allow_mid_insn) {
+        const uint32_t host_off = static_cast<uint32_t>(host_pc - reinterpret_cast<uintptr_t>(blk->host_code));
+        if (host_off < A64JIT_BLOCK_DIRECT_OFFSET) return false;
+        if (pcmap.host_byte_off() != host_off) return false;
+        if (pcmap.spill_reg0 != 0xFFu || pcmap.spill_reg1 != 0xFFu) return false;
+        /* Accept exact instruction boundaries before any spill/side-effect (normal, x18/LL-SC, PC-rel).
+         * Exclude BRANCH_STUB so BL return preludes with live x16/x17 spills are never resumed mid-restore. */
+        if (pcmap.flags == A64JIT_PCMAP_BRANCH_STUB) return false;
+    }
 
     extract_guest_regs_from_mc(mc, ts, guest_pc, &pcmap, *out_regs);
     return true;
@@ -2375,8 +2411,32 @@ bool a64jit_vm_check_exec(uint64_t guest_pc,
                 if (out_exc_code) *out_exc_code = A64JIT_STATUS_ACCESS_VIOLATION;
                 return false;
             }
+            tl_exec_cache[slot_idx].gpage = gpage;
+            tl_exec_cache[slot_idx].gen   = locked_gen;
+            return true;
         }
-        /* Permitted uniform range or unregistered guest memory */
+        /* Unregistered guest address: never let the translator dereference unmapped memory
+         * (e.g. truncated 32-bit PC in __PAGEZERO or wild jump) and crash the host. */
+        const uint64_t wb = g_wow32_base.load(std::memory_order_relaxed);
+        if (gpage < 0x10000ULL || (wb == 0ULL && gpage < 0x100000000ULL)) {
+            if (out_exc_code) *out_exc_code = A64JIT_STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        const uint64_t host_pg = a64jit_guest_to_host_va(gpage) & kHostPageMask;
+        mach_vm_address_t reg_addr = host_pg;
+        mach_vm_size_t reg_size = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(mach_task_self(), &reg_addr, &reg_size,
+                                          VM_REGION_BASIC_INFO_64,
+                                          reinterpret_cast<vm_region_info_t>(&info), &count, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || reg_addr > host_pg || !(info.protection & VM_PROT_READ)) {
+            if (out_exc_code) *out_exc_code = A64JIT_STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        /* Readable unregistered memory (e.g. standalone unit tests without a64jit_vm_register) */
         tl_exec_cache[slot_idx].gpage = gpage;
         tl_exec_cache[slot_idx].gen   = locked_gen;
         return true;
@@ -2894,9 +2954,14 @@ static int vm_update_prot_impl(uint64_t addr, size_t size, uint32_t prot, bool s
 
             auto finish_entry = [&]() {
                 if (!cur_entry) return;
+                cur_entry->reserve_relaxed = 0;
+                cur_entry->reserve_split_hits = 0;
                 int target = compute_host_prot(*cur_entry);
                 if (needs_rw_alias(*cur_entry, target)) {
                     ensure_rw_alias_locked(*cur_entry);
+                } else if (cur_entry->alias_va != 0) {
+                    aliases_to_free.push_back(cur_entry->alias_va);
+                    cur_entry->alias_va = 0;
                 }
                 cur_entry->host_prot = target;
                 /* On protect(), skip redundant mprotect() when host 16 KiB prot is unchanged
@@ -3100,6 +3165,54 @@ int a64jit_vm_needs_bounce(uint64_t va, size_t len, int for_write) {
         if (hp == last_hp) break;
     }
     return 0;
+}
+
+/* Zero guest memory directly through split-page RW aliases (used by MEM_DECOMMIT
+ * for partial committed 4 KiB sub-pages sharing a 16 KiB host page, zero SIGBUS traps). */
+int a64jit_vm_zero(uint64_t dst_va, size_t len) {
+    if (len == 0) return 1;
+    uint64_t end = dst_va + len;
+    if (end < dst_va) return 0;
+
+    SpinLockGuard lock(g_vm_lock);
+    uint64_t cur = dst_va;
+    size_t rem = len;
+    while (rem > 0) {
+        uint64_t gp    = cur & kGuestPageMask;
+        uint64_t hp    = gp & kHostPageMask;
+        size_t   chunk = std::min<size_t>(rem, static_cast<size_t>((gp + kGuestPageSize) - cur));
+        auto it = g_vm_pages.find(hp);
+        if (it != g_vm_pages.end() && it->second.host_prot != (PROT_READ | PROT_WRITE)) {
+            HostPageEntry& e = it->second;
+            if (e.alias_va != 0) {
+                std::memset(reinterpret_cast<uint8_t*>(e.alias_va) + (cur - hp), 0, chunk);
+            } else {
+                const uint64_t host_hp  = a64jit_guest_to_host_va(hp);
+                const uint64_t host_cur = a64jit_guest_to_host_va(cur);
+                if (mprotect(reinterpret_cast<void*>(host_hp), kHostPageSize, PROT_READ | PROT_WRITE) != 0) {
+                    return 0;
+                }
+                std::memset(reinterpret_cast<uint8_t*>(host_cur), 0, chunk);
+                mprotect(reinterpret_cast<void*>(host_hp), kHostPageSize, e.host_prot);
+            }
+        } else {
+            const uint64_t host_hp = a64jit_guest_to_host_va(hp);
+            int uhprot = PROT_READ | PROT_WRITE;
+            if (it == g_vm_pages.end() && find_uniform_range_locked(gp, nullptr, &uhprot) &&
+                uhprot != (PROT_READ | PROT_WRITE)) {
+                if (mprotect(reinterpret_cast<void*>(host_hp), kHostPageSize, PROT_READ | PROT_WRITE) != 0) {
+                    return 0;
+                }
+                std::memset(reinterpret_cast<uint8_t*>(a64jit_guest_to_host_va(cur)), 0, chunk);
+                mprotect(reinterpret_cast<void*>(host_hp), kHostPageSize, uhprot);
+            } else {
+                std::memset(reinterpret_cast<uint8_t*>(a64jit_guest_to_host_va(cur)), 0, chunk);
+            }
+        }
+        cur += chunk;
+        rem -= chunk;
+    }
+    return 1;
 }
 
 /* Copy host -> guest respecting 4 KiB sub-page permissions and writing directly through

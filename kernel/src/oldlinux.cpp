@@ -20,14 +20,14 @@
 
 namespace pn {
 
-static bool pretend_old() {
+bool pretend_old_linux() {
     static const bool old = std::getenv("POCKETNT_OLD_LINUX") != nullptr;
     return old;
 }
 
 void* map_at(u64 at, u64 size, int prot, int flags, int fd, u64 offset) {
 #if defined(__linux__)
-    if (!pretend_old()) flags |= MAP_FIXED_NOREPLACE;
+    if (!pretend_old_linux()) flags |= MAP_FIXED_NOREPLACE;
     void* p = mmap(reinterpret_cast<void*>(at), size, prot, flags, fd, static_cast<off_t>(offset));
     if (p == MAP_FAILED || reinterpret_cast<u64>(p) == at) return p;
     munmap(p, size);
@@ -64,9 +64,9 @@ void close_from(int lowest, int keep, int keep_end) {
 long copy_range(int from, long long* in, int to, long long* out, u64 size) {
 #if defined(__linux__)
 #if defined(__ANDROID__)
-    static const bool known = !pretend_old() && android_get_device_api_level() >= 34;
+    static const bool known = !pretend_old_linux() && android_get_device_api_level() >= 34;
 #else
-    static const bool known = !pretend_old();
+    static const bool known = !pretend_old_linux();
 #endif
     if (!known) {
         errno = ENOSYS;

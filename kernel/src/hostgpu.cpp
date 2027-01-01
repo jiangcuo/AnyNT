@@ -16,6 +16,7 @@
 #include "log.hpp"
 #include "os_compat.hpp"
 #include "spawn.hpp"
+#include "win32k/gpu.hpp"
 #include "win32k/session.hpp"
 
 namespace pn {
@@ -31,6 +32,8 @@ struct Known {
 // The first process of a session that wants to know asks the driver, in a process of its own; the others read it here.
 bool ask(::gpu::DeviceInfo& info) {
     if (!gpu_available()) return false;
+    if (std::getenv("POCKETNT_GPU_HOST"))
+        return win32k::gpu_remote_info(info) && info.magic == ::gpu::DeviceInfo::kMagic && info.version == ::gpu::DeviceInfo::kVersion && info.valid;
     int sv[2];
     if (socketpair_msg(sv) != 0) return false;
     int null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -48,18 +51,19 @@ bool ask(::gpu::DeviceInfo& info) {
         return false;
     }
     pollfd p{sv[0], POLLIN, 0};
-    const int ready = poll(&p, 1, 5000);
-    size_t got = 0;
+    const int ready = poll(&p, 1, 20000);
+    ssize_t got = 0;
     if (ready > 0) {
-        while (got < sizeof info) {
-            ssize_t k = recv(sv[0], reinterpret_cast<char*>(&info) + got, sizeof info - got, 0);
-            if (k < 0 && errno == EINTR) continue;
-            if (k <= 0) break;
-            got += static_cast<size_t>(k);
+        auto* dst = reinterpret_cast<char*>(&info);
+        while (static_cast<size_t>(got) < sizeof info) {
+            const ssize_t r = recv(sv[0], dst + got, sizeof info - static_cast<size_t>(got), 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += r;
         }
     }
     ::close(sv[0]);
-    if (got != sizeof info || info.magic != ::gpu::DeviceInfo::kMagic ||
+    if (got != static_cast<ssize_t>(sizeof info) || info.magic != ::gpu::DeviceInfo::kMagic ||
         info.version != ::gpu::DeviceInfo::kVersion || !info.valid) {
         if (ready <= 0) PN_INFO("[gpu] pntgpu --info did not answer");
         return false;
@@ -116,6 +120,11 @@ HostGpuInfo probe() {
 const HostGpuInfo& host_gpu_info() {
     static const HostGpuInfo info = probe();
     return info;
+}
+
+bool gpu_usable() {
+    static const bool yes = gpu_available() && (gpu_tried() || host_gpu_info().valid);
+    return yes;
 }
 
 std::u16string host_gpu_name() {

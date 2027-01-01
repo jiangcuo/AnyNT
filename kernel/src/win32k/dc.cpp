@@ -5,6 +5,7 @@
 #include "../log.hpp"
 #include "../syscall.hpp"
 #include "draw.hpp"
+#include "refresh.hpp"
 #include "window.hpp"
 
 namespace pn::win32k {
@@ -56,7 +57,12 @@ void update_matrix(Dc& d) {
     fx[1] = static_cast<i32>(std::lround(m[5]));
     // scale only, unity, to fixed point; no translation
     *gp<u32>(d.user + dca::mxWorldToDevice + 0x20) = (d.mirrored() ? 0x9 : 0xB) | (fx[0] || fx[1] ? 0 : 0x40);
-    *gp<u32>(d.user + dca::flXform) &= ~0xE000u;
+    // Back from the device: gdi32 leaves points as they are if the matrix for that says so, and asks NtGdiTransformPoints
+    // if there is none. It does not notice one that was never filled in: everything would be at 0, 0.
+    const bool same = !d.mirrored() && !fx[0] && !fx[1];
+    *gp<u32>(d.user + dca::mxDeviceToWorld + 0x20) = same ? 0x4B : 0;
+    u32& flags = *gp<u32>(d.user + dca::flXform);
+    flags = (flags & ~0xE010u) | (same ? 0 : 0x10);
 }
 
 void set_layout(Dc& d, u32 layout) {
@@ -115,10 +121,13 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
             base.push_back(Rect{0, 0, screen()->width, screen()->height});
             d->wide = screen()->width;
         } else if (w) {
-            Window* t = w->top();
-            ensure_surface(t);
+            Window* t = w->canvas();
+            // Nothing can be drawn on a window that does not show, and many never do: its picture is made when it shows.
+            if (really_visible(w)) ensure_surface(t);
             gen = layout_generation();
-            if (!d->surface || d->surface->external != t->surf || d->surface->width != t->surf_w) {
+            if (!t->surf) {
+                d->surface = gdi_get_as<Bitmap>(stock_object(21), GDI_BITMAP);  // the least there is, as in a new memory DC
+            } else if (!d->surface || d->surface->external != t->surf || d->surface->width != t->surf_w) {
                 d->surface = std::make_shared<Bitmap>();
                 d->surface->width = t->surf_w;
                 d->surface->height = t->surf_h;
@@ -133,11 +142,20 @@ std::shared_ptr<Dc> dc_get(u64 hdc) {
             if (!t->own_picture)
                 base = intersect_with(shifted(visible_region(w, d->whole, d->clip_children, d->clip_siblings), -d->top_x, -d->top_y),
                                       Rect{0, 0, t->surf_w, t->surf_h});
+            // Themes can paint a Basic caption over the composed one using a window DC.
+            // Protect only standard dialog captions, leaving extended clients and menus alone.
+            if (d->whole && w->top_level() && (w->style() & WS_CAPTION) == WS_CAPTION &&
+                w->cls && w->cls->name == u"#32770" && !(w->style() & WS_MINIMIZE)) {
+                const i32 bottom = r.top + frame_width(w) + dp(23);
+                if (w->client().top >= bottom)
+                    subtract(base, offset(Rect{r.left, r.top, r.right, bottom}, -d->top_x, -d->top_y));
+            }
         }
     } else if (d->surface) {
         base.push_back(Rect{0, 0, d->surface->width, d->surface->height});
     }
     if (d->has_paint) base = intersect_with(base, offset(d->paint, d->base_x, d->base_y));
+    if (d->has_within) base = intersect_all(base, shifted(d->within, d->base_x, d->base_y));
     if (d->has_region) base = intersect_all(base, shifted(d->region, d->base_x, d->base_y));
     d->clips = std::move(base);
     d->layout = gen;
@@ -164,6 +182,7 @@ void release_dc(u64 hdc) {
     auto d = gdi_get_as<Dc>(hdc, GDI_DC);
     if (!d || d->memory) return;
     gdi_delete(hdc);
+    if (d->drew) painted(window(d->hwnd));
 }
 
 // NtUserWindowFromDC(hdc)
@@ -192,13 +211,14 @@ NTSYS(NtUserGetDCEx) {
     if (!w) return 0;
     u32 fl = c.arg32(2);
     u64 h = window_dc(w, (fl & 1) != 0, nullptr, fl);
-    // DCX_INTERSECTRGN 0x80: draw within the region (screen coordinates for a window DC).
+    // DCX_INTERSECTRGN 0x80: draw within the region (screen coordinates for a window DC). It is not the clip region the program
+    // selects: uxtheme sets that one back, and then draws an old edge where the region leaves out a control's own.
     if ((fl & 0x80) && c.arg(1) > 1)
         if (auto rg = get_region(c.arg(1))) {
             auto d = gdi_get_as<Dc>(h, GDI_DC);
             const Rect& r = (fl & 1) ? w->rect() : w->client();
-            d->region = shifted(rg->rects, -r.left, -r.top);
-            d->has_region = true;
+            d->within = shifted(rg->rects, -r.left, -r.top);
+            d->has_within = true;
             d->layout = ~0ull;
         }
     return h;
@@ -344,7 +364,7 @@ NTSYS(NtGdiModifyWorldTransform) {
         return 0;
     }
     if (std::fabs(d->world[0] - 1) + std::fabs(d->world[3] - 1) + std::fabs(d->world[1]) + std::fabs(d->world[2]) > 0.001f)
-        PN_INFO("[win32k] world transform %g %g %g %g: only the translation is applied, and the scale to text", d->world[0], d->world[1], d->world[2], d->world[3]);
+        PN_INFO("[win32k] world transform %g %g %g %g: applied to text, else only the translation", d->world[0], d->world[1], d->world[2], d->world[3]);
     update_matrix(*d);
     return 1;
 }
@@ -405,6 +425,15 @@ NTSYS(NtGdiSetBrushOrg) {
 
 // NtGdiGetDeviceCaps(hdc, index)
 NTSYS(NtGdiGetDeviceCaps) {
+    if (has_palette()) {  // DirectDraw sets one only where there is one
+        switch (c.arg32(1)) {
+        case 12: return 8;
+        case 38: return 0x7E99 | 0x100;  // RC_PALETTE
+        case 104: return 256;
+        case 106: return 20;  // NUMRESERVED
+        case 108: return 18;
+        }
+    }
     switch (c.arg32(1)) {
     case 0: return 0x4000;  // DRIVERVERSION
     case 2: return 1;     // TECHNOLOGY: DT_RASDISPLAY
@@ -428,7 +457,7 @@ NTSYS(NtGdiGetDeviceCaps) {
     case 90: return system_dpi();   // LOGPIXELSY
     case 104: return 0;   // SIZEPALETTE
     case 108: return 24;  // COLORRES
-    case 116: return 60;  // VREFRESH
+    case 116: return i32(refresh_rate());  // VREFRESH
     case 117: return static_cast<u64>(screen()->height);  // DESKTOPVERTRES
     case 118: return static_cast<u64>(screen()->width);   // DESKTOPHORZRES
     case 38: return 0x7E99;  // RASTERCAPS
@@ -442,17 +471,17 @@ NTSYS(NtUserBeginPaint) {
     if (!w) return 0;
     u64 ps = c.arg(1);
     if (w->ncpaint) {
-        w->ncpaint = false;
-        // Like DWM's, the frame does not depend on the program: themes leave it out where there is composition.
-        if (!w->child()) draw_frame(w);
-        send_message(c, w, 0x85 /*WM_NCPAINT*/, 1, 0);
+        paint_frame(c, w);
         if (w->dead) return 0;
     }
     Rect upd = intersect(w->update, w->client());
     bool erase = w->erase;
+    w->painting = true;
     w->set_update(Rect{});
     w->erase = false;
+    if (!upd.empty() && really_visible(w)) await_paint(w);
     repaint_children(w, upd);
+    erase_siblings(w, upd);
     u64 hdc = window_dc(w, false, &upd);
     if (erase) {
         erase = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0) == 0;
@@ -471,16 +500,22 @@ NTSYS(NtUserBeginPaint) {
 NTSYS(NtUserEndPaint) {
     u64 ps = c.arg(1);
     if (ps) release_dc(*gp<u64>(ps));
+    if (Window* w = window(c.arg(0))) {
+        w->painting = false;
+        painted(w);
+        match_scroll_bars(w);
+    }
     return 1;
 }
 
 NTSYS(NtGdiGetDCDpiScaleValue) { return 1; }
 
-// NtGdiGetDCDword(hdc, index, *result): 7 = LAYOUT_*, ...; the rest zero here
+// NtGdiGetDCDword(hdc, index, *result): 7 = whether it is a memory DC, which GetObjectType tells programs; the rest zero here.
+// GDI+ draws as far as the bitmap goes in a memory DC, and no further than the screen's size in any other.
 NTSYS(NtGdiGetDCDword) {
     auto d = dc_get(c.arg(0));
     if (!d || !c.arg(2)) return 0;
-    *gp<u32>(c.arg(2)) = c.arg32(1) == 7 ? d->dir : 0;
+    *gp<u32>(c.arg(2)) = c.arg32(1) == 7 && d->memory;
     return 1;
 }
 

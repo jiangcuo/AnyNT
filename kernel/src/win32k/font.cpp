@@ -17,6 +17,7 @@
 #include "../boot.hpp"
 #include "../log.hpp"
 #include "../nls.hpp"
+#include "../os_compat.hpp"
 
 namespace pn::win32k {
 
@@ -28,7 +29,10 @@ FontFile::~FontFile() = default;
 
 std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index, std::shared_ptr<Mapping> shared) {
     if (!shared) {
-        int fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
+        // One in memory by its descriptor: Android lets no app open such a file once more.
+        int fd = host_path.starts_with(kFontInMemory)
+                     ? fcntl(std::atoi(host_path.c_str() + kFontInMemory.size()), F_DUPFD_CLOEXEC, 0)
+                     : ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return nullptr;
         struct stat stt{};
         fstat(fd, &stt);
@@ -39,12 +43,14 @@ std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_
         shared = std::make_shared<Mapping>();
         shared->base = static_cast<const u8*>(p);
         shared->size = stt.st_size;
+        shared->written = nt_time(stat_mtime(stt));
     }
     auto f = std::make_shared<FontFile>();
     f->map_ = std::move(shared);
     f->base_ = f->map_->base;
     f->size_ = f->map_->size;
     f->path = host_path;
+    f->written = f->map_->written;
     f->index = face_index;
     u32 dir = 0;
     if (f->u32_(0) == 0x74746366) {  // 'ttcf'
@@ -145,7 +151,8 @@ void FontFile::read_names(u32 name) {
 }
 
 bool FontFile::table(u32 tag, u32& offset, u32& length) const {
-    if (!tag) {
+    // The whole file: with 0, or with 'ttcf' if it is a collection (GetFontData's documentation), which DirectWrite asks for first.
+    if (!tag || (tag == 0x74746366 && u32_(0) == tag)) {
         offset = 0;
         length = static_cast<u32>(size_);
         return true;
@@ -389,7 +396,7 @@ void rasterize(const std::vector<Edge>& edges, i32 w, i32 h, std::vector<u8>& ou
     for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<u8>(std::min(1.0f, acc[i]) * 255.0f + 0.5f);
 }
 
-Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic) {
+Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic, const float* turn) {
     Glyph gl;
     gl.advance = static_cast<i32>(std::lround(f.advance_units(g) * scale)) + (bold ? 1 : 0);
     std::vector<std::vector<FontFile::Point>> contours;
@@ -399,6 +406,7 @@ Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic) {
     for (auto& ct : contours)
         for (auto& p : ct) {
             if (italic) p.x += p.y * 0.2f;
+            p = {p.x * turn[0] - p.y * turn[2], p.y * turn[3] - p.x * turn[1], p.on};
             minx = std::min(minx, p.x); maxx = std::max(maxx, p.x);
             miny = std::min(miny, p.y); maxy = std::max(maxy, p.y);
         }
@@ -580,8 +588,8 @@ const Glyph& FontInstance::glyph_by_id(u16 id) {
     auto it = cache.find(id);
     if (it != cache.end()) return it->second;
     const LinkedGlyph other = is_linked(id) ? linked_glyph(id) : LinkedGlyph{nullptr, 0};
-    Glyph gl = other.file ? render(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth, italic)
-                      : render(*file, id, scale, bold_synth, italic && !file->italic);
+    Glyph gl = other.file ? render(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth, italic, turn)
+                      : render(*file, id, scale, bold_synth, italic && !file->italic, turn);
     return cache.emplace(id, std::move(gl)).first->second;
 }
 
@@ -687,7 +695,8 @@ std::shared_ptr<FontInstance> font_instance(const std::u16string& face, i32 heig
     if (!f) f = load("arial.ttf", 0);
     if (!f) return nullptr;
     std::string key = f->path + "#" + std::to_string(f->index) + "/" + std::to_string(height) + "/" +
-                      std::to_string(weight) + (italic ? "i" : "") + (underline ? "u" : "") + (strikeout ? "s" : "");
+                      std::to_string(weight) + (italic ? "i" : "") + (underline ? "u" : "") + (strikeout ? "s" : "") +
+                      "/" + std::to_string(charset);  // the character set is the instance's, not the face's
     std::lock_guard lk(g_mu);
     auto it = g_instances.find(key);
     if (it != g_instances.end()) return it->second;
@@ -722,6 +731,23 @@ std::shared_ptr<FontInstance> font_instance(const std::u16string& face, i32 heig
     in->id = static_cast<u32>(g_instances.size()) + 1;
     g_instances[key] = in;
     return in;
+}
+
+std::shared_ptr<FontInstance> turned_font(const std::shared_ptr<FontInstance>& f, const float turn[4]) {
+    // Only the last few: what a program turns bit by bit comes with ever new angles.
+    static std::vector<std::shared_ptr<FontInstance>> recent;
+    std::lock_guard lk(g_mu);
+    for (size_t i = 0; i < recent.size(); ++i) {
+        if (recent[i]->id != f->id || std::memcmp(recent[i]->turn, turn, sizeof recent[i]->turn)) continue;
+        std::rotate(recent.begin(), recent.begin() + static_cast<long>(i), recent.begin() + static_cast<long>(i) + 1);
+        return recent[0];
+    }
+    auto t = std::make_shared<FontInstance>(*f);
+    t->cache.clear();
+    std::memcpy(t->turn, turn, sizeof t->turn);
+    if (recent.size() == 16) recent.pop_back();
+    recent.insert(recent.begin(), t);
+    return t;
 }
 
 }  // namespace pn::win32k

@@ -32,9 +32,11 @@ struct RegNode {
     Hive* hive = nullptr;
     u32 nk = 0;
     bool meta_loaded = false;  // metadata, values, symlink target loaded from hive
-    bool loaded = false;       // all hive subkeys materialized in kids
-    std::vector<std::shared_ptr<RegNode>> kids;  // sorted by upcased name
-    std::unique_ptr<std::vector<std::u16string>> deleted_hive_kids;  // upcased names suppressed before kids load
+    bool loaded = false;       // all hive subkeys loaded
+    // The keys below, sorted by folded name: each is a cell of the hive as long as nobody has looked into it, or 1 + 2 * its
+    // place in `made`. Some keys have tens of thousands below them, of which a process opens a few.
+    std::vector<u32> kids;
+    std::vector<std::shared_ptr<RegNode>> made;
     std::vector<RegValue> values;
     std::u16string cls;
     u64 last_write = 0;
@@ -42,6 +44,7 @@ struct RegNode {
     bool deleted = false;
     std::vector<std::pair<u64, u64>> later;  // from, to: records of the journal that reg_load applies
     std::u16string link;  // symbolic link target (a full registry path), if this key is a link
+    std::string security;  // the descriptor that a program gave it (nt/security.cpp)
     std::shared_ptr<AppHive> app_hive;  // set on the root node of a dynamically loaded app/external hive
 };
 
@@ -71,6 +74,7 @@ void registry_prewarm_sync();
 bool registry_is_prewarmed();
 // The build number of the installed Windows, 0 if its registry has none.
 u32 installed_build();
+std::u16string computer_name();  // the one of this session
 
 // Loads a node's metadata and values from its hive without materializing all subkeys.
 void reg_load_meta(RegNode& n);
@@ -82,6 +86,12 @@ std::u16string reg_path(const RegNode& n);  // \REGISTRY\...
 // Whether lsass.exe has made its policy and accounts, which it does the first time it runs. Locked.
 bool security_database_exists();
 RegNode* reg_child(RegNode& n, const std::u16string& name);
+// The keys below a loaded node by their places in its `kids`, and all of them.
+std::shared_ptr<RegNode> reg_kid(RegNode& n, size_t i);
+std::vector<std::shared_ptr<RegNode>> reg_kids(RegNode& n);
+size_t reg_kid_name_size(const RegNode& n, size_t i);  // in characters
+// What the hive says of a key that nobody has looked into, without keeping it: its name, class and time. False if somebody has.
+bool reg_peek_kid(const RegNode& n, size_t i, RegNode& out);
 
 // Resolves a full path. Links are followed except for the final component when open_link.
 NTSTATUS reg_open(const std::u16string& path, bool open_link, std::shared_ptr<RegNode>& out);
@@ -89,21 +99,41 @@ NTSTATUS reg_open(const std::u16string& path, bool open_link, std::shared_ptr<Re
 NTSTATUS reg_create(const std::u16string& path, u32 options, const std::u16string& cls,
                     std::shared_ptr<RegNode>& out, bool& created);
 NTSTATUS reg_delete(RegNode& n);
+// A program's own hive, from its file on disk, under \REGISTRY\A\<id>.
+NTSTATUS reg_app_hive(const std::string& file, std::shared_ptr<RegNode>& out);
 // Whether a key is the root of the person's own registry, which is there from the start.
 bool reg_is_users(const RegNode& n);
+// Whether a key is the root of a program's own hive (\REGISTRY\A\<id>).
+bool reg_is_app_hive(const RegNode& n);
 NTSTATUS reg_load_hive(const std::u16string& target_path, const std::u16string& source_file, u32 flags,
                        std::shared_ptr<RegNode>& out);
 NTSTATUS reg_unload_hive(const std::u16string& target_path);
 void reg_flush(const RegNode& n);
 NTSTATUS reg_rename(RegNode& n, const std::u16string& name);
+NTSTATUS reg_set_security(RegNode& n, const std::string& descriptor);
 
 const RegValue* reg_value(RegNode& n, const std::u16string& name);
 NTSTATUS reg_set_value(RegNode& n, const std::u16string& name, u32 type, const u8* data, size_t size);
 NTSTATUS reg_delete_value(RegNode& n, const std::u16string& name);
 
+// Other devices than before (nt/devices.cpp): their keys change, where they were read already.
+void reg_devices_changed(const std::vector<struct ListedDevice>& before);
+
+// A key that somebody wants to hear about (nt/keywatch.cpp).
+struct RegWatch {
+    std::u16string path;
+    u32 filter = 0;  // REG_NOTIFY_CHANGE_*
+    bool tree = false, changed = false;
+};
+u64 reg_journal_end();
+// Marks those whose keys have changed in what the journal has from `from` on. Returns how far that is. Takes no lock.
+u64 reg_find_changes(u64 from, const std::vector<RegWatch*>& watches);
+void reg_wait_change(u64 end);  // until the journal ends somewhere else
+
 // Key objects (nt/registry.cpp) by path, to pass one to another process.
 struct Object;
 std::u16string key_path(Object* key);
+std::shared_ptr<RegNode> key_node(Object* key);
 std::shared_ptr<Object> open_key_path(const std::u16string& path);
 
 }  // namespace pn

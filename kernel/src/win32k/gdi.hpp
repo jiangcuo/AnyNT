@@ -37,6 +37,12 @@ struct GdiObject {
 };
 
 // Pixels are 32-bit BGRX, top-down, whatever the bitmap's nominal format.
+// A bitmap may be as long as it likes, for what matters is how much there is of it: an image list is one column of 128
+// pictures, which with large ones on a sharp screen is more than 16384 lines.
+inline bool bitmap_fits(i32 w, i32 h) {
+    return w > 0 && h > 0 && w <= 0x100000 && h <= 0x100000 && u64(w) * u64(h) <= u64(16384) * 16384;
+}
+
 struct Bitmap : GdiObject {
     Bitmap() : GdiObject(GDI_BITMAP) {}
     i32 width = 0, height = 0;
@@ -50,12 +56,18 @@ struct Bitmap : GdiObject {
     bool bottom_up = false, shadow = false;
     std::vector<u32> colors;  // of an indexed DIB, as pixels
     u32 masks[3] = {0x7C00, 0x3E0, 0x1F};
+    // What else GetObject says of it.
+    u32 compression = 0;     // BI_RGB 0, BI_BITFIELDS 3: the masks are the program's
+    i32 per_meter[2] = {};
+    u64 section = 0;         // the program's, if that is where the pixels are
+    u32 section_offset = 0;
     void load();
     void store(i32 top, i32 bottom);
     u64 selected_into = 0;  // HDC
     u32* bits() { return external ? external : pixels.data(); }
+    u8* dib_row(i32 y) const { return gp<u8>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride); }  // from the top
     u32* row(i32 y) {
-        if (dib_bits && !shadow) return gp<u32>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride);
+        if (dib_bits && !shadow) return reinterpret_cast<u32*>(dib_row(y));
         return bits() + size_t(y) * width;
     }
 };
@@ -92,11 +104,14 @@ struct Palette : GdiObject {
     Palette() : GdiObject(GDI_PALETTE) {}
     std::vector<u32> entries;
 };
+bool has_palette();                       // whether the screen has one, for this program
+std::array<u32, 256> screen_palette();    // its colours, 0xFFRRGGBB
 
 struct Dc : GdiObject {
     Dc() : GdiObject(GDI_DC) {}
     std::shared_ptr<Bitmap> surface;  // what it draws on
     u64 hwnd = 0;                     // a window DC
+    bool drew = false;                // on that window, since it last scrolled
     Rect bounds;                      // drawn on since the last reset, while bounds_on
     bool bounds_on = false;
     i32 base_x = 0, base_y = 0;       // device origin on the surface
@@ -114,12 +129,15 @@ struct Dc : GdiObject {
     bool has_region = false;
     Rect paint;  // BeginPaint: the update area, relative to the device origin
     bool has_paint = false;
+    std::vector<Rect> within;  // GetDCEx: the region it was asked for, relative to the device origin
+    bool has_within = false;
     bool whole = false, clip_children = false, clip_siblings = true;
     u64 layout = ~0ull;  // layout_generation the above was computed for
     i32 top_x = 0, top_y = 0;  // surface origin on the screen
     bool memory = false;
     u64 bitmap = 0;  // selected bitmap of a memory DC
     u64 font = 0;    // selected font
+    u64 palette = 0; // selected palette, only where the screen has one
     float world[6] = {1, 0, 0, 1, 0, 0};  // XFORM; its translation moves what is drawn, its scale sizes text
     struct Saved {
         std::vector<u8> attr;

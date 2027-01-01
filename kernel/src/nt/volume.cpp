@@ -27,6 +27,7 @@
 #include "../nls.hpp"
 #include "../os_compat.hpp"
 #include "afd.hpp"
+#include "token.hpp"
 
 namespace pn {
 
@@ -283,6 +284,11 @@ NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
     switch (c.arg32(5)) {
         case 0x90018: case 0x9001C: case 0x90020: case 0x90028:  // FSCTL_LOCK_, _UNLOCK_, _DISMOUNT_VOLUME, _IS_VOLUME_MOUNTED
             return finish(c, 0);
+        case 0x90078:  // FSCTL_IS_VOLUME_DIRTY: Android looks after the disk. For administrators only.
+            if (effective_token()->limited) return st::ACCESS_DENIED;
+            if (c.arg32(9) < 4) return st::BUFFER_TOO_SMALL;
+            *gp<u32>(c.arg(8)) = 0;
+            return finish(c, 4);
         case 0x900E7:  // FSCTL_CREATE_USN_JOURNAL
             begin(v);
             return Journal(v, O_RDONLY) ? finish(c, 0) : st::ACCESS_DENIED;
@@ -385,8 +391,6 @@ NTSTATUS volume_fsctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
     return st::INVALID_DEVICE_REQUEST;
 }
 
-namespace {
-
 // The disk's serial number: any, but the same as long as this Windows is installed. Programs know the computer by it.
 std::string disk_serial() {
     char s[17] = {};
@@ -411,6 +415,8 @@ std::string disk_serial() {
     return "0000000000000001";
 }
 
+namespace {
+
 // What an ATA disk says of itself, 512 bytes; its texts have the two letters of each word the other way round.
 void identify(u8* d, u64 bytes) {
     std::memset(d, 0, 512);
@@ -426,7 +432,7 @@ void identify(u8* d, u64 bytes) {
     word(6, 63, 1);
     text(10, 10, disk_serial());
     text(23, 4, "1.0");
-    text(27, 20, "Android Storage");
+    text(27, 20, (host_name() + " Storage").c_str());
     word(49, 0x300, 1);
     word(60, std::min<u64>(sectors, 0xFFFFFFF), 2);
     word(83, 0x4400, 1);
@@ -446,6 +452,7 @@ NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
             const u32 d[3] = {7, 0, f->disk ? 0 : v.number};
             return answer(c, d);
         }
+        case 0x530018: return answer(c, u32(0));  // IOCTL_VOLSNAP_QUERY_NAMES_OF_SNAPSHOTS {bytes of names}: there are none
         case 0x7405C: return answer(c, bytes);  // IOCTL_DISK_GET_LENGTH_INFO
         case 0x560000: {  // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS {number, {disk, from, length}[]}
             const u64 d[4] = {1, 0, 1 << 20, bytes};
@@ -484,8 +491,12 @@ NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
         case 0x2D1400: {  // IOCTL_STORAGE_QUERY_PROPERTY {property, query type}
             if (c.arg32(7) < 8) return st::INVALID_PARAMETER;
             const u32 what = *gp<u32>(c.arg(6)), type = *gp<u32>(c.arg(6) + 4);
-            const bool known = what == 0 || what == 7;
+            const bool known = what == 0 || what == 6 || what == 7;
             if (type == 1) return known ? finish(c, 0) : st::INVALID_DEVICE_REQUEST;  // PropertyExistsQuery
+            if (what == 6) {  // StorageAccessAlignmentProperty: cache line and its offset, logical and physical sector and their offset
+                const u32 d[7] = {28, 28, 64, 0, 512, 4096, 0};
+                return answer(c, d);
+            }
             if (what == 7) {  // StorageDeviceSeekPenaltyProperty: none, it is flash memory
                 const u32 d[3] = {12, 12, 0};
                 return answer(c, d);
@@ -496,7 +507,7 @@ NTSTATUS volume_ioctl(Call& c, const std::shared_ptr<File>& f, const Volume& v) 
                 const std::string serial = disk_serial();
                 std::memcpy(d + 0x38, serial.data(), std::min<size_t>(serial.size(), 0x17));
                 std::memcpy(d, head, sizeof head);
-                std::memcpy(d + 0x28, "Android", 8);
+                std::memcpy(d + 0x28, host_name().c_str(), host_name().size());
                 std::memcpy(d + 0x30, "Storage", 8);
                 const u32 n = std::min<u32>(c.arg32(9), sizeof d);
                 if (n < 8) return st::BUFFER_TOO_SMALL;

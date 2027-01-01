@@ -490,7 +490,7 @@ void raise_exception(TrapContext* uc, const ExceptionRecord& rec) {
     uc->uc_mcontext.gregs[REG_EFL] &= ~static_cast<greg_t>(0x500ull);
 }
 
-bool deliver_apc(TrapContext* uc, u32 status_for_rax) {
+bool deliver_apc(TrapContext* uc, u64 status_for_rax) {
     Context ctx;
     context_from_uc(uc, ctx);
     u64 sp = 0;

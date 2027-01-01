@@ -4,23 +4,35 @@
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #if defined(__linux__)
+#include <linux/if_link.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #endif
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <net/if_dl.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #include "../boot.hpp"
 #include "../log.hpp"
 #include "../os_compat.hpp"
 #include "../vm.hpp"
+#include "../win32k/window.hpp"
+#include "afd.hpp"
+#include "volume.hpp"
 
 namespace pn {
 
@@ -81,6 +93,74 @@ void find_gateway(std::vector<Interface>& all) {
 #endif
 }
 
+// What went through an interface, as Android's kernel counted it: all that the phone sent and received, as it is the phone's network
+// that Windows uses. An app cannot read /proc/net/dev or list the links, but it may ask for the counters of one. Zeros where not.
+struct LinkStats {
+    u64 rx_packets = 0, tx_packets = 0, rx_bytes = 0, tx_bytes = 0, rx_errors = 0, tx_errors = 0, rx_dropped = 0, tx_dropped = 0, multicast = 0;
+};
+
+LinkStats traffic(u32 index) {
+    LinkStats out{};
+#if defined(__linux__)
+    rtnl_link_stats64 all{};
+    int nl = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (nl < 0) return out;
+    struct {
+        nlmsghdr h;
+        if_stats_msg m;
+    } req{};
+    req.h.nlmsg_len = NLMSG_LENGTH(sizeof(if_stats_msg));
+    req.h.nlmsg_type = RTM_GETSTATS;
+    req.h.nlmsg_flags = NLM_F_REQUEST;
+    req.m.ifindex = index;
+    req.m.filter_mask = IFLA_STATS_FILTER_BIT(IFLA_STATS_LINK_64);
+    timeval tv{0, 200000};
+    setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    alignas(nlmsghdr) char buf[4096];
+    if (::send(nl, &req, req.h.nlmsg_len, 0) > 0) {
+        ssize_t n = ::recv(nl, buf, sizeof buf, 0);
+        auto* h = reinterpret_cast<nlmsghdr*>(buf);
+        if (n > 0 && h->nlmsg_type == RTM_NEWSTATS) {
+            int left = static_cast<int>(NLMSG_PAYLOAD(h, sizeof(if_stats_msg)));
+            auto* t = reinterpret_cast<rtattr*>(static_cast<char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(if_stats_msg)));
+            for (; RTA_OK(t, left); t = RTA_NEXT(t, left))
+                if (t->rta_type == IFLA_STATS_LINK_64) std::memcpy(&all, RTA_DATA(t), std::min<size_t>(sizeof all, RTA_PAYLOAD(t)));
+        }
+    }
+    ::close(nl);
+    out.rx_packets = all.rx_packets;
+    out.tx_packets = all.tx_packets;
+    out.rx_bytes = all.rx_bytes;
+    out.tx_bytes = all.tx_bytes;
+    out.rx_errors = all.rx_errors;
+    out.tx_errors = all.tx_errors;
+    out.rx_dropped = all.rx_dropped;
+    out.tx_dropped = all.tx_dropped;
+    out.multicast = all.multicast;
+#elif defined(__APPLE__)
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == 0) {
+        for (ifaddrs* a = list; a; a = a->ifa_next) {
+            if (!a->ifa_addr || a->ifa_addr->sa_family != AF_LINK || !a->ifa_data) continue;
+            if (if_nametoindex(a->ifa_name) != index) continue;
+            const auto* d = static_cast<const struct if_data*>(a->ifa_data);
+            out.rx_packets = d->ifi_ipackets;
+            out.tx_packets = d->ifi_opackets;
+            out.rx_bytes = d->ifi_ibytes;
+            out.tx_bytes = d->ifi_obytes;
+            out.rx_errors = d->ifi_ierrors;
+            out.tx_errors = d->ifi_oerrors;
+            out.rx_dropped = d->ifi_iqdrops;
+            out.tx_dropped = 0;
+            out.multicast = d->ifi_imcasts;
+            break;
+        }
+        freeifaddrs(list);
+    }
+#endif
+    return out;
+}
+
 u8 prefix_of(const sockaddr* mask) {
     if (!mask) return 0;
     const u8* p;
@@ -93,6 +173,19 @@ u8 prefix_of(const sockaddr* mask) {
 }
 
 }  // namespace
+
+// An adapter's hardware address. Android keeps the real ones from apps, but on Windows each network card and modem has one, and
+// programs tell cards or computers apart by it. So it is made up of the disk's serial number: another for each adapter and each
+// installed Windows, and the same every time. Its first byte says so: 2 is of an address that no manufacturer gave.
+static void hardware_address(Interface& n) {
+    if (n.type != 6 && n.type != 71 && n.type != 243) return;
+    static const std::string serial = disk_serial();
+    u64 h = 0xCBF29CE484222325ull;  // FNV-1a
+    for (const char c : serial + n.name) h = (h ^ static_cast<u8>(c)) * 0x100000001B3ull;
+    std::memcpy(n.address, &h, sizeof n.address);
+    n.address[0] = static_cast<u8>((n.address[0] & 0xFC) | 2);
+    n.address_length = sizeof n.address;
+}
 
 std::vector<Interface> interfaces() {
     std::vector<Interface> all;
@@ -120,6 +213,7 @@ std::vector<Interface> interfaces() {
             char t[48];
             std::snprintf(t, sizeof t, "{504E5400-0000-4000-8000-%012X}", n.index);
             n.guid = widen(t);
+            hardware_address(n);
             all.push_back(std::move(n));
             it = all.end() - 1;
         }
@@ -132,6 +226,10 @@ std::vector<Interface> interfaces() {
     freeifaddrs(list);
     find_gateway(all);
     return all;
+}
+
+std::u16string interface_description(const Interface& i) {
+    return i.type == 24 ? u"Software Loopback Interface 1" : u"PocketNT network interface (" + widen(i.name) + u")";
 }
 
 // ---- tables -------------------------------------------------------------------------------
@@ -166,12 +264,18 @@ std::u16string shown_name(const Interface& i) {
     }
 }
 
+void put_hardware_address(std::string& s, size_t at, const Interface& i) {  // {USHORT bytes; UCHAR[32]}
+    put<u16>(s, at, i.address_length);
+    put_bytes(s, at + 2, i.address, i.address_length);
+}
+
 void interface_row(const Interface& i, Row& r) {
     put(r.part[0], 0, i.luid());
     std::string& rw = r.part[1];
     rw.resize(0x444);
     put<u32>(rw, 16, 1);  // up, as the administrator has it
     put_counted(rw, 20, shown_name(i));
+    put_hardware_address(rw, 0x218, i);
     std::string& dy = r.part[2];
     dy.resize(0xD8);
     put<u32>(dy, 0, i.up ? 1 : 2);
@@ -180,22 +284,39 @@ void interface_row(const Interface& i, Row& r) {
     u64 speed = i.type == 24 ? 1073741824ull : 1000000000ull;
     put(dy, 24, speed);
     put(dy, 32, speed);
+    // The counters. wininet takes an interface that no packet ever went through for one without a network, and programs that ask it
+    // whether they are online then do not even try. Linux does not tell a broadcast from other packets, nor the bytes of each kind.
+    const LinkStats t = traffic(i.index);
+    const u64 many = std::min<u64>(t.multicast, t.rx_packets);
+    put<u64>(dy, 0x40, t.rx_dropped);
+    put<u64>(dy, 0x48, t.rx_errors);
+    put<u64>(dy, 0x50, t.rx_bytes);
+    put<u64>(dy, 0x58, t.rx_packets - many);
+    put<u64>(dy, 0x60, many);  // to more than one
+    put<u64>(dy, 0x70, t.tx_bytes);
+    put<u64>(dy, 0x78, t.tx_packets);
+    put<u64>(dy, 0x90, t.tx_errors);
+    put<u64>(dy, 0x98, t.tx_dropped);
+    put<u64>(dy, 0xA0, t.rx_bytes);  // of packets to one
+    put<u64>(dy, 0xB8, t.tx_bytes);
     put<u32>(dy, 0xD0, 1);  // the compartment
     std::string& st = r.part[3];
     st.resize(0x258);
     put<u32>(st, 0, i.index);
-    put_counted(st, 4, i.type == 24 ? u"Software Loopback Interface 1" : u"PocketNT network interface (" + widen(i.name) + u")");
+    put_counted(st, 4, interface_description(i));
     put<u32>(st, 520, i.type);
     put<u32>(st, 524, i.type == 24 ? 1 : 2);  // access: loopback, broadcast
     put<u32>(st, 532, 1);                      // a dedicated connection
     put_bytes(st, 536, i.guid_bytes, 16);
     put<u16>(st, 552, i.type != 24);
+    put_hardware_address(st, 0x22A, i);  // the one it was made with
     put<u32>(st, 588, i.type != 24);
     put<u32>(st, 592, 0);
     if (i.type == 71) put<u32>(st, 596, 9);  // NdisPhysicalMediumNative802_11
 }
 
-void adapter_row(const Interface& i, Row& r) {  // the same interface for GetAdaptersAddresses
+// The same interface for GetAdaptersAddresses, and for GetIfEntry2Ex when it is asked for all but the counters.
+void adapter_row(const Interface& i, Row& r) {
     put(r.part[0], 0, i.luid());
     std::string& dy = r.part[2];
     dy.resize(0x290);
@@ -203,17 +324,24 @@ void adapter_row(const Interface& i, Row& r) {  // the same interface for GetAda
     put_counted(dy, 0x14, shown_name(i));
     put<u32>(dy, 0x218, i.up ? 1 : 2);
     put<u32>(dy, 0x220, i.mtu);
+    put_hardware_address(dy, 0x224, i);
+    put_hardware_address(dy, 0x246, i);  // the one it was made with
     u64 speed = i.type == 24 ? 1073741824ull : 1000000000ull;
+    put<u32>(dy, 0x268, 1);  // up, as the administrator has it
     put(dy, 0x270, speed);
     put(dy, 0x278, speed);
+    put<u32>(dy, 0x284, i.up ? 1 : 2);  // media connected
     std::string& st = r.part[3];
     st.resize(0x238);
     put<u32>(st, 0, i.index);
-    put_counted(st, 4, i.type == 24 ? u"Software Loopback Interface 1" : u"PocketNT network interface (" + widen(i.name) + u")");
+    put_counted(st, 4, interface_description(i));
     put<u16>(st, 0x208, static_cast<u16>(i.type));
     put<u32>(st, 0x20C, i.type == 24 ? 1 : 2);
     put<u32>(st, 0x214, 1);  // a dedicated connection
     put_bytes(st, 0x218, i.guid_bytes, 16);
+    put<u32>(st, 0x228, i.type != 24);  // has a connector
+    put<u32>(st, 0x22C, i.type != 24);  // is hardware
+    if (i.type == 71) put<u32>(st, 0x234, 9);  // NdisPhysicalMediumNative802_11
 }
 
 void address_row(const Interface& i, const Interface::Address& a, bool v6, Row& r) {
@@ -533,6 +661,103 @@ NTSTATUS nsi_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info
         }
     }
     return st::NOT_SUPPORTED;
+}
+
+// ---- changes ------------------------------------------------------------------------------
+
+namespace {
+
+enum Change : u16 { CHANGED = 0, ADDED = 1, GONE = 2 };
+
+// Tells the NSI service of a row, as the driver does, and it tells the programs that have asked (NotifyAddrChange and the like).
+bool tell(u32 module, u32 table, const std::string& key, Change what) {
+    std::vector<u8> n;
+    auto add = [&](auto x) {
+        while (n.size() % sizeof x) n.push_back(0);
+        auto* p = reinterpret_cast<const u8*>(&x);
+        n.insert(n.end(), p, p + sizeof x);
+    };
+    u8 guid[16] = {0x00, 0x4A, 0x00, 0xEB, 0x1A, 0x9B, 0xD4, 0x11, 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xBC};  // NPI_MODULEID
+    guid[0] = static_cast<u8>(module);
+    add(u32(0)), add(u32(0x20000)), add(table);  // object: {flags, -> module, table}
+    add(u16(0x18)), add(u16(1)), add(u32(1));
+    n.insert(n.end(), guid, guid + 16);
+    add(u32(0x20004)), add(static_cast<u32>(key.size()));  // key: {-> bytes, size}
+    add(static_cast<u32>(key.size()));
+    n.insert(n.end(), key.begin(), key.end());
+    add(u16(0)), add(u32(0)), add(u32(0)), add(u32(0));  // data: {kind, -> bytes, size, offset}: none, whoever hears of it asks
+    add(u32(0));                                         // whom it concerns: everybody
+    add(static_cast<u16>(what));
+    return alpc_nsi_notify(n);
+}
+
+constexpr u32 kTold[] = {7, 10, 16};  // IP's interfaces, addresses and routes
+
+}  // namespace
+
+void network_changed(u64 network) {
+    using Keys = std::vector<std::string>;
+    static std::mutex one;
+    static bool looked;
+    static u64 last;
+    static Keys before[std::size(kTold)][2];
+    std::lock_guard lk(one);
+    const bool first = !looked, other = network != last;
+    looked = true, last = network;
+    Keys now[std::size(kTold)][2];
+    bool same = true;
+    for (size_t t = 0; t < std::size(kTold); ++t)
+        for (int v6 = 0; v6 < 2; ++v6) {
+            std::vector<Row> rows;
+            table_rows(v6 ? MOD_IPV6 : MOD_IPV4, kTold[t], rows);
+            for (Row& r : rows) now[t][v6].push_back(std::move(r.part[0]));
+            std::sort(now[t][v6].begin(), now[t][v6].end());
+            same &= now[t][v6] == before[t][v6];
+        }
+    // Another Wi-Fi may well give the same address: then everything has gone and come.
+    const bool all = same && other;
+    int told = 0;
+    for (size_t t = 0; t < std::size(kTold); ++t)
+        for (int v6 = 0; v6 < 2; ++v6) {
+            Keys &is = now[t][v6], &was = before[t][v6];
+            const u32 module = v6 ? MOD_IPV6 : MOD_IPV4;
+            if (!first && !(same && !other)) {
+                for (auto& k : was)
+                    if (all || !std::binary_search(is.begin(), is.end(), k)) told += tell(module, kTold[t], k, GONE);
+                for (auto& k : is)
+                    if (all || !std::binary_search(was.begin(), was.end(), k)) told += tell(module, kTold[t], k, ADDED);
+                    else if (t == 0) told += tell(module, kTold[t], k, CHANGED);  // the way out may be another
+            }
+            was = std::move(is);
+        }
+    if (same && !other && !first) return;
+    // For the logs that people send: what there is, without an address.
+    for (const Interface& i : interfaces()) {
+        const auto six = std::count_if(i.addresses.begin(), i.addresses.end(), [](auto& a) { return a.a.sin6_family == AF_INET6; });
+        PN_INFO("[nsi] %s is %u, type %u, %s, %d and %d addresses%s", i.name.c_str(), i.index, i.type, i.up ? "up" : "down",
+                static_cast<int>(i.addresses.size()) - static_cast<int>(six), static_cast<int>(six), i.gateway ? ", the way out" : "");
+    }
+    if (first) return;
+    PN_INFO("[nsi] the phone has another network: told of %d rows", told);
+    std::atomic<u32>& count = win32k::display().networks;
+    ++count;
+    futex_wake(&count, INT_MAX);
+}
+
+u32 networks_seen() {
+    static std::once_flag once;
+    std::atomic<u32>& count = win32k::display().networks;
+    std::call_once(once, [&] {
+        std::thread([&count, seen = count.load()]() mutable {
+            for (;;) {
+                futex_wait(&count, seen);
+                if (count == seen) continue;
+                seen = count;
+                retry_io();
+            }
+        }).detach();
+    });
+    return count;
 }
 
 }  // namespace pn

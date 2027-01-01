@@ -129,18 +129,20 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
     qci.pQueuePriorities = &qprio;
 
     std::vector<const char*> dev_exts;
-    uint32_t dext_count = 0;
-    if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &dext_count, nullptr) == VK_SUCCESS && dext_count) {
-        std::vector<VkExtensionProperties> dexts(dext_count);
-        if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &dext_count, dexts.data()) == VK_SUCCESS) {
-            for (const auto& ext : dexts) {
-                if (std::strcmp(ext.extensionName, "VK_KHR_portability_subset") == 0) {
-                    dev_exts.push_back("VK_KHR_portability_subset");
-                    break;
-                }
+#if defined(__APPLE__)
+    {
+        uint32_t ext_cnt = 0;
+        vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr);
+        std::vector<VkExtensionProperties> exts(ext_cnt);
+        if (ext_cnt) vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, exts.data());
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) {
+                dev_exts.push_back("VK_KHR_portability_subset");
+                break;
             }
         }
     }
+#endif
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -155,6 +157,12 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
         if (out) out->vk_result = static_cast<i32>(r);
         return fail("vkCreateDevice", r);
     }
+#ifdef __ANDROID__
+    if (!pnt_vk_loader::load_device(dev)) {
+        if (out) out->vk_result = static_cast<i32>(VK_ERROR_INITIALIZATION_FAILED);
+        return fail("load_device");
+    }
+#endif
 
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, static_cast<uint32_t>(qfam), 0, &queue);

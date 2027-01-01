@@ -66,6 +66,7 @@ struct Config {
     std::string session = "pocketnt";
     i32 width = 1280;
     i32 height = 720;
+    u32 dpi = 0;
     std::string title = "PocketNT";
     u64 view_hwnd = 0;
     std::vector<std::string> run_cmd;
@@ -417,9 +418,13 @@ public:
         return true;
     }
 
-    void send_size(i32 w, i32 h) {
+    void send_size(i32 w, i32 h, u32 dpi = 0) {
         if (cfg_.view_hwnd) {
             send_line("v " + std::to_string(cfg_.view_hwnd) + " " + std::to_string(w) + " " + std::to_string(h));
+        } else if (dpi >= 96 && dpi <= 480) {
+            send_line("z " + std::to_string(w) + " " + std::to_string(h) + " " + std::to_string(dpi));
+        } else if (cfg_.dpi >= 96 && cfg_.dpi <= 480) {
+            send_line("z " + std::to_string(w) + " " + std::to_string(h) + " " + std::to_string(cfg_.dpi));
         } else {
             send_line("z " + std::to_string(w) + " " + std::to_string(h));
         }
@@ -605,6 +610,20 @@ public:
         return true;
     }
 
+    bool take_mouse_held_locked(bool& held) {
+        if (!mouse_held_dirty_) return false;
+        mouse_held_dirty_ = false;
+        held = mouse_held_;
+        return true;
+    }
+
+    bool take_keep_awake_locked(bool& awake) {
+        if (!keep_awake_dirty_) return false;
+        keep_awake_dirty_ = false;
+        awake = keep_awake_;
+        return true;
+    }
+
     void clear_wake_pending() { wake_pending_.store(false, std::memory_order_release); }
 
 private:
@@ -687,6 +706,27 @@ private:
 
         const char* a = line.c_str() + 2;
         switch (line[0]) {
+        case 'm': {
+            int held = 0;
+            if (std::sscanf(a, "%d", &held) == 1) {
+                std::lock_guard lk(mu_);
+                mouse_held_ = (held != 0);
+                mouse_held_dirty_ = true;
+                if (cfg_.verbose) fprintf(stderr, "[pntview] pointer lock: %d\n", held);
+            }
+            wake_ui();
+            break;
+        }
+        case 'y': {
+            int awake = 0;
+            if (std::sscanf(a, "%d", &awake) == 1) {
+                std::lock_guard lk(mu_);
+                keep_awake_ = (awake != 0);
+                keep_awake_dirty_ = true;
+            }
+            wake_ui();
+            break;
+        }
         case 'd': {
             int x = 0, y = 0, w = 0, h = 0;
             if (std::sscanf(a, "%d %d %d %d", &x, &y, &w, &h) == 4 && w > 0 && h > 0) {
@@ -903,6 +943,10 @@ private:
     bool title_dirty_ = false;
     Rect caret_{};
     bool caret_dirty_ = false;
+    bool mouse_held_ = false;
+    bool mouse_held_dirty_ = false;
+    bool keep_awake_ = false;
+    bool keep_awake_dirty_ = false;
 };
 
 int run_script_commands(const std::string& script_path, SessionClient& client, bool verbose) {
@@ -1046,6 +1090,7 @@ void usage(const char* prog) {
             "  --max-wait-ms <ms>         Max total wait ms in dump mode (default: 10000)\n"
             "  --min-dirty <n>            Minimum dirty rect updates before dump (default: 1)\n"
             "  --scale <linear|nearest>   Texture scaling filter (default: linear)\n"
+            "  --dpi <96..480>            Live Windows DPI sent in z <w> <h> <dpi>\n"
             "  --hidpi                    Send Retina physical pixel size to Windows (auto when POCKETNT_DPI>=144)\n"
             "  -v, --verbose              Verbose logging\n",
             prog);
@@ -1180,6 +1225,7 @@ int run_sdl(const Config& cfg, SessionClient& client) {
     u64 last_key_ms = 0;
     bool ime_composing = false;
     bool window_focused = true;
+    bool mouse_held = false;
     u64 last_clip_poll_ms = 0;
     std::set<SDL_Scancode> suppressed_scancodes;
     std::set<u32> held_vks;
@@ -1293,10 +1339,12 @@ int run_sdl(const Config& cfg, SessionClient& client) {
                         need_present = true;
                     } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                         window_focused = true;
+                        if (mouse_held) SDL_SetRelativeMouseMode(SDL_TRUE);
                         client.send_line("f");
                         sync_clipboard_to_host();
                     } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                         window_focused = false;
+                        if (mouse_held) SDL_SetRelativeMouseMode(SDL_FALSE);
                         release_all_held();
                     } else if (e.window.event == SDL_WINDOWEVENT_ENTER) {
                         sync_clipboard_to_host();
@@ -1305,9 +1353,16 @@ int run_sdl(const Config& cfg, SessionClient& client) {
                 case SDL_MOUSEMOTION: {
                     i32 dx = 0, dy = 0;
                     to_desktop(e.motion.x, e.motion.y, dx, dy);
+                    i32 rx = e.motion.xrel, ry = e.motion.yrel;
+                    i32 fw = tex_w > 0 ? tex_w : win_w;
+                    i32 fh = tex_h > 0 ? tex_h : win_h;
+                    if (win_w > 0 && win_h > 0 && (win_w != fw || win_h != fh)) {
+                        rx = static_cast<i32>(std::lround(static_cast<double>(rx) * fw / win_w));
+                        ry = static_cast<i32>(std::lround(static_cast<double>(ry) * fh / win_h));
+                    }
                     client.send_line("m " + std::to_string(dx) + " " + std::to_string(dy) + " " +
-                                     std::to_string(buttons) + " " + std::to_string(e.motion.xrel) + " " +
-                                     std::to_string(e.motion.yrel));
+                                     std::to_string(buttons) + " " + std::to_string(rx) + " " +
+                                     std::to_string(ry));
                     break;
                 }
                 case SDL_MOUSEBUTTONDOWN:
@@ -1455,6 +1510,10 @@ int run_sdl(const Config& cfg, SessionClient& client) {
         bool has_title = false;
         Rect new_caret{};
         bool has_caret = false;
+        bool new_mouse_held = false;
+        bool has_mouse_held = false;
+        bool new_keep_awake = false;
+        bool has_keep_awake = false;
         bool ended = false, disc = false, s_quit = false;
         bool has_frame = false;
         u64 dirty_count = 0, last_dirty = 0;
@@ -1530,10 +1589,20 @@ int run_sdl(const Config& cfg, SessionClient& client) {
             has_clip = client.take_clipboard_locked(new_clip);
             has_title = client.take_title_locked(new_title);
             has_caret = client.take_caret_locked(new_caret);
+            has_mouse_held = client.take_mouse_held_locked(new_mouse_held);
+            has_keep_awake = client.take_keep_awake_locked(new_keep_awake);
         }
 
         if (has_cursor) apply_cursor(cursor_shape);
         if (has_caret) apply_caret(new_caret);
+        if (has_mouse_held) {
+            mouse_held = new_mouse_held;
+            SDL_SetRelativeMouseMode((mouse_held && window_focused) ? SDL_TRUE : SDL_FALSE);
+        }
+        if (has_keep_awake) {
+            if (new_keep_awake) SDL_DisableScreenSaver();
+            else SDL_EnableScreenSaver();
+        }
         if (has_clip) {
             std::string norm = normalize_clip(new_clip);
             if (norm != last_clip) {
@@ -1645,6 +1714,8 @@ int main(int argc, char** argv) {
             cfg.min_dirty = std::max(1, std::atoi(need(a.c_str()).c_str()));
         } else if (a == "--scale") {
             cfg.linear_scale = (need(a.c_str()) != "nearest");
+        } else if (a == "--dpi") {
+            cfg.dpi = static_cast<u32>(std::clamp(std::atoi(need(a.c_str()).c_str()), 96, 480));
         } else if (a == "--hidpi") {
             cfg.hidpi = true;
         } else if (a == "-v" || a == "--verbose") {

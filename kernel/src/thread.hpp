@@ -4,7 +4,6 @@
 // kernel's own code through and turns every other `svc` into SIGSYS. The SIGSYS handler
 // reads the Windows system service number from the `svc` immediate and dispatches it.
 #pragma once
-namespace pn { extern bool g_ec; }
 #include <setjmp.h>
 #include <signal.h>
 #if defined(POCKETNT_DARWIN_A64JIT)
@@ -14,12 +13,14 @@ namespace pn { extern bool g_ec; }
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <initializer_list>
 #include <memory>
 #include <vector>
 #include <string>
 
+#include "hostinfo.hpp"
 #include "image.hpp"
 #include "object.hpp"
 
@@ -30,12 +31,15 @@ struct Process : Object {
     u64 pid = 0;
     u64 peb = 0;
     u8 protection = 0;  // PS_PROTECTION
+    std::atomic<u32> error_mode{1};  // ProcessDefaultHardErrorMode; bit 0: NtRaiseHardError tells the user
     u64 image_base = 0;
     std::u16string image_path;  // NT path of the main image
+    u64 image_dev = 0, image_ino = 0;  // which file of the host's that is, whatever it is called by now
     std::atomic<u64> exiting{0};  // the thread that ends the process; the others are stopped
     u32 exit_status = st::PENDING;
     // A child process: another host process running its own kernel (see spawn.hpp).
     bool remote = false;
+    bool remote_started = false;
     bool stand_in = false;  // see ke::stand_ins()
     bool wow = false;       // runs 32-bit code under WOW64
     u32 session = 1;
@@ -65,12 +69,15 @@ struct Apc {
 struct Thread : Object {
     Thread() : Object(ObjType::Thread) {}
     u64 tid = 0;
-    u64 teb = 0;
+    u64 teb = 0;          // 0 once it has ended: others read it, and what it points to, with wait_mutex() held
+    u64 first_teb = 0;    // the same, and stays
     u64 stack_base = 0;   // high end
     u64 stack_alloc = 0;  // allocation base
     u64 start = 0, param = 0;
     u32 exit_status = st::PENDING;
     bool exited = false;
+    u64 ended = 0;    // when, and
+    HostThread used;  // what it had used by then
     std::atomic<bool> hidden{false};  // ThreadHideFromDebugger: once set, it stays
     bool alerted = false;        // NtAlertThread
     u32 execution_state = 0;     // SetThreadExecutionState's flags that last
@@ -83,6 +90,7 @@ struct Thread : Object {
     int suspend_count = 0;
     bool ending = false;                        // another thread terminated it
     u32 ending_status = 0;
+    bool terminates = false, doomed = false;    // it is about to terminate another one, or to be terminated (NtTerminateThread, 32-bit programs)
     std::atomic<TrapContext*> in_call{nullptr};  // of the system call it is in
     TrapContext* halted = nullptr;               // of where it is suspended
 #if defined(__loongarch64)
@@ -94,6 +102,7 @@ struct Thread : Object {
 #endif
     std::unique_ptr<Context> set_context;       // to go on with instead
     int rings = 0;                              // how often it was asked to come out of x64 code (trap.cpp)
+    std::chrono::steady_clock::time_point rung{};  // since when it is asked to come out of x64 code (trap.cpp)
     bool started = true;                        // false until a thread created here first runs
     Context first{};                            // what it starts with
     sigjmp_buf exit_jmp;
@@ -119,6 +128,7 @@ struct Thread : Object {
     bool remote_started = false;
     std::shared_ptr<Semaphore> frame_slot;  // DXGI's, that this thread took last: its next present gives it back
     std::weak_ptr<Semaphore> chain_slot;    // DXGI's for a swap chain that this thread is making (NtCreateCompositionSurfaceHandle)
+    std::weak_ptr<Object> message_ports[2];  // CoreMessaging's (nt/iocp.cpp)
 };
 
 Process& process();
@@ -144,6 +154,7 @@ struct Call {
     u64 return_address() const;
 #elif defined(POCKETNT_DARWIN_A64JIT)
     u64& x(int i) { return uc->x[i]; }
+    u64& result() { return x(0); }
     u64 sp() const { return uc->sp; }
     u64 arg(int i) {
         return i < 8 ? x(i) : *gp<u64>(uc->sp + static_cast<u64>(i - 8) * 8 + (g_ec ? 16 : 0));
@@ -155,6 +166,7 @@ struct Call {
     void set_return(u64 val) { x(0) = val; }
 #else
     u64& x(int i) { return reinterpret_cast<u64*>(uc->uc_mcontext.regs)[i]; }
+    u64& result() { return x(0); }
     u64 sp() const { return uc->uc_mcontext.sp; }
     u64 arg(int i) {
         return i < 8 ? x(i) : *reinterpret_cast<u64*>(uc->uc_mcontext.sp + static_cast<u64>(i - 8) * 8 + (g_ec ? 16 : 0));
@@ -169,6 +181,45 @@ struct Call {
 
 void context_from_uc(const TrapContext* uc, Context& c);
 void context_to_uc(const Context& c, TrapContext* uc);
+
+#if defined(POCKETNT_X64_GUEST)
+inline u64& ctx_pc(Context& c) { return c.Rip; }
+inline u64& ctx_sp(Context& c) { return c.Rsp; }
+inline u64& ctx_result(Context& c) { return c.Rax; }
+#else
+inline u64& ctx_pc(Context& c) { return c.Pc; }
+inline u64& ctx_sp(Context& c) { return c.Sp; }
+inline u64& ctx_result(Context& c) { return c.X[0]; }
+#endif
+
+inline u64 uc_result(const TrapContext* uc) {
+#if defined(POCKETNT_DARWIN_A64JIT)
+    return uc->x[0];
+#elif defined(POCKETNT_X64_GUEST)
+    Context cur;
+    context_from_uc(uc, cur);
+    return cur.Rax;
+#else
+    return reinterpret_cast<const u64*>(uc->uc_mcontext.regs)[0];
+#endif
+}
+
+inline void read_context(TrapContext* uc, u64 from) {
+    Context ctx;
+    std::memcpy(&ctx, gp<void>(from), sizeof ctx);
+    context_to_uc(ctx, uc);
+}
+
+inline void write_context(TrapContext* uc, u64 to, u32 flags, u64 result) {
+    Context cur;
+    context_from_uc(uc, cur);
+    ctx_result(cur) = result;
+    cur.ContextFlags = flags;
+    std::memcpy(gp<void>(to), &cur, sizeof cur);
+}
+
+inline bool cpu_x86_context(Thread&, u8*) { return false; }
+inline bool cpu_set_x86_context(Thread&, const u8*) { return false; }
 
 // Installs signal handlers and the seccomp filter. Call before mapping any Windows code.
 void trap_init();
@@ -190,12 +241,20 @@ NTSTATUS resume_thread(Thread& th, u32& previous);
 NTSTATUS thread_context(Thread& th, Context& out);
 NTSTATUS set_thread_context(Thread& th, const Context& in);
 void terminate_thread(const std::shared_ptr<Thread>& th, u32 status);
+// Another thread terminated it: its wait ends, unless it is the translator's, which must not keep its locks. wait_mutex() held.
+#if defined(POCKETNT_X64_GUEST)
+inline bool ends_in_call(const Thread& th) { return th.ending; }
+#else
+bool ends_in_call(const Thread& th);
+#endif
 [[noreturn]] void exit_process(u32 status);
 // Child processes (nt/spawn.cpp): a handle's remote process, or null; starts a child's thread.
 std::shared_ptr<Process> remote_process(u64 handle);
 std::shared_ptr<Thread> remote_thread(const std::shared_ptr<Process>& p, u64 tid);
 std::shared_ptr<Thread> open_thread(u64 pid, u64 tid);  // of any process; pid may be 0. Null if there is none
+bool resume_remote(Process& p);
 void resume_remote(Thread& th);
+void impersonate_as(Thread& th, std::shared_ptr<Object> token);  // null: as itself again
 // Logs a backtrace and the general registers of a trapped context (addr: a fault address to describe, or 0).
 void dump_state(TrapContext* uc, u64 addr);
 
@@ -212,19 +271,21 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
 u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args);
 
 // Delivers one pending user APC if any. Returns true when the context was redirected.
-bool deliver_apc(TrapContext* uc, u32 status_for_x0);
+bool deliver_apc(TrapContext* uc, u64 status_for_x0);
 
 #if defined(POCKETNT_X64_GUEST)
 // Synchronize AddressSpace changes into Box64 custommem/DynaRec.
 void vm_notify_protect(u64 addr, u64 size, int host_prot);
 void vm_notify_unmap(u64 addr, u64 size);
 void vm_notify_invalidate(u64 addr, u64 size);
+void vm_notify_zero(u64 addr, u64 size);
 #elif defined(POCKETNT_DARWIN_A64JIT)
 // Synchronize 4 KiB AddressSpace changes into anynt-a64jit shadow VM & MAP_JIT code cache.
 void vm_notify_register(u64 addr, u64 size, u32 win_prot);
 void vm_notify_protect(u64 addr, u64 size, u32 win_prot);
 void vm_notify_unmap(u64 addr, u64 size);
 void vm_notify_invalidate(u64 addr, u64 size);
+void vm_notify_zero(u64 addr, u64 size);
 void vm_notify_set_kusd(void* rw);
 void vm_notify_set_wow32_base(u64 base);
 struct ImageCacheOrigin {
@@ -244,6 +305,7 @@ extern NtdllEntry g_ntdll;
 
 // Allocates a TEB and stack for a new thread.
 NTSTATUS setup_thread_memory(Thread* th, u64 stack_reserve, u64 stack_commit);
+void free_thread_memory(Thread* th);  // when it runs no more, or never did
 u64 next_client_id();
 
 // Live threads of this process, by thread id.

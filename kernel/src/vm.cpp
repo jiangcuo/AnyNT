@@ -18,6 +18,7 @@
 #include "arch/darwin_a64jit/a64jit.h"
 #endif
 
+#include "file.hpp"
 #include "image.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
@@ -43,8 +44,8 @@ bool valid_protection(u32 prot) {
 }
 
 // PAGE_TARGETS_INVALID and PAGE_TARGETS_NO_UPDATE, one bit: which addresses of code indirect calls may go to. Programs
-// that write code pass it (V8 does); no process here has that guard.
-static u32 without_targets(u32 prot) { return prot & 0xF0 ? prot & ~0x40000000u : prot; }
+// that write code pass it (V8 does); no process here has that guard. 0x20000000 comes with it in 32-bit programs (#610).
+static u32 without_targets(u32 prot) { return prot & 0xF0 ? prot & ~0x60000000u : prot; }
 
 int host_prot(u32 p) {
     if (p & PAGE_GUARD) return PROT_NONE;
@@ -282,12 +283,96 @@ void AddressSpace::apply(u64 start, u64 end, u32 state, u32 prot) {
     split_at(start);
     split_at(end);
     for (auto it = regions_.lower_bound(start); it != regions_.end() && it->first < end; ++it) {
+        it->second.extendible = false;
         it->second.state = state;
         it->second.prot = prot;
         it->second.reset_hint = false;
+        it->second.marked = false;
     }
     drop_clean(start, end);
 }
+
+#if !defined(POCKETNT_DARWIN_A64JIT)
+// A process can have 65,530 mappings (vm.max_map_count), and a piece of memory that is open takes two of them, with the closed gap
+// behind it. Browsers have tens of thousands of such pieces at a time, 40 KB in every 48 KB. Linux 6.13, and Android's 6.12, can
+// close single pages without a mapping of their own; what comes to them is stopped as before. So where a program has many regions,
+// small gaps stay in the mapping around them. On other phones the limit is as it was.
+static constexpr int kMark = 102, kUnmark = 103;  // MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
+static constexpr u64 kSmallGap = 64 << 10;
+static constexpr size_t kManyRegions = 4096;
+
+static bool has_marks() {
+    static const bool has = [] {
+        if (pretend_old_linux()) return false;
+        void* p = mmap(nullptr, kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        const bool done = madvise(p, kPage, kMark) == 0;
+        munmap(p, kPage);
+        return done;
+    }();
+    return has;
+}
+
+static bool plain(u32 state, u32 prot) { return state == MEM_COMMIT && host_prot(prot) == (PROT_READ | PROT_WRITE); }
+
+AddressSpace::Region* AddressSpace::region_at(u64 addr, u64 alloc_base) {
+    auto it = regions_.upper_bound(addr);
+    if (it == regions_.begin()) return nullptr;
+    --it;
+    return it->second.end > addr && it->second.alloc_base == alloc_base ? &it->second : nullptr;
+}
+
+// What was in the pages is gone, and they are closed.
+static bool mark_pages(u64 start, u64 end) { return madvise(reinterpret_cast<void*>(start), end - start, kMark) == 0; }
+
+void AddressSpace::set_marked(u64 start, u64 end) {
+    split_at(start);
+    split_at(end);
+    for (auto it = regions_.lower_bound(start); it != regions_.end() && it->first < end; ++it) it->second.marked = true;
+}
+
+// Linux' part of a commit in a reservation. The caller has seen that all of it is in one.
+bool AddressSpace::open_pages(u64 start, u64 end, u32 prot) {
+    auto it = std::prev(regions_.upper_bound(start));
+    const u64 ab = it->second.alloc_base;
+    bool marked = false;
+    for (; it != regions_.end() && it->first < end; ++it) marked |= it->second.marked;
+    u64 from = start, to = end;
+    if (plain(MEM_COMMIT, prot) && regions_.size() > kManyRegions && allocs_.at(ab).type == MEM_PRIVATE && has_marks()) {
+        for (u64 at = start; start - at <= kSmallGap;) {
+            const Region* r = region_at(at - 1, ab);
+            if (r && plain(r->state, r->prot)) from = at;
+            if (!r || r->state != MEM_RESERVE) break;
+            at = std::prev(regions_.upper_bound(at - 1))->first;
+        }
+        for (u64 at = end; at - end <= kSmallGap;) {
+            const Region* r = region_at(at, ab);
+            if (r && plain(r->state, r->prot)) to = at;
+            if (!r || r->state != MEM_RESERVE) break;
+            at = r->end;
+        }
+        if (from < start && mark_pages(from, start)) set_marked(from, start);
+        else from = start;
+        if (to > end && mark_pages(end, to)) set_marked(end, to);
+        else to = end;
+    }
+    if (mprotect(reinterpret_cast<void*>(from), to - from, host_prot(prot)) == 0 &&
+        (!marked || madvise(reinterpret_cast<void*>(start), end - start, kUnmark) == 0))
+        return true;
+    static bool said = false;
+    if (!said) logf("[vm] %llx bytes cannot be committed, with %zu regions: %s", (unsigned long long)(end - start), regions_.size(), strerror(errno));
+    said = true;
+    return false;
+}
+
+// Gives back a small piece between others, and leaves the mapping whole.
+bool AddressSpace::close_in_place(u64 start, u64 end) {
+    if (end - start > kSmallGap || regions_.size() <= kManyRegions || !has_marks()) return false;
+    const Region* here = region_at(start, std::prev(regions_.upper_bound(start))->second.alloc_base);
+    const auto joined = [](const Region* r) { return r && (r->marked || plain(r->state, r->prot)); };
+    return here && joined(here) && joined(region_at(start - 1, here->alloc_base)) && joined(region_at(end, here->alloc_base)) && mark_pages(start, end);
+}
+#endif
 
 #if defined(__APPLE__)
 constexpr u64 kHostPage = 16384;
@@ -387,8 +472,14 @@ static u64 zero_bits_limit(u64 zero_bits, u64 limit) {
 }
 
 #if defined(POCKETNT_DARWIN_A64JIT)
-static u32 darwin_notify_prot(u32 prot, u32 type, bool any_exec = false) {
+static u32 darwin_notify_prot(u32 prot, u32 type, bool any_exec = false, bool cow_shared = false) {
     const u32 base_prot = prot & 0xFFu;
+    if (cow_shared && (base_prot == PAGE_WRITECOPY || base_prot == PAGE_EXECUTE_WRITECOPY)) {
+        // Unwritten file-backed WRITECOPY view stays MAP_SHARED + strict PROT_READ so reads see
+        // live MAP_SHARED updates (e.g. NtExtendSection) and the first write triggers cow_fault().
+        const u32 ro_base = (base_prot == PAGE_EXECUTE_WRITECOPY) ? PAGE_EXECUTE_READ : PAGE_READONLY;
+        return (prot & ~0xFFu) | ro_base;
+    }
     const bool soft_ro = !(prot & PAGE_GUARD) &&
                          ((type == MEM_IMAGE && base_prot == PAGE_READONLY && !any_exec) ||
                           base_prot == PAGE_EXECUTE_READ || base_prot == PAGE_EXECUTE);
@@ -637,7 +728,7 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
 #if defined(POCKETNT_DARWIN_A64JIT)
     vm_notify_protect(start, end - start, darwin_notify_prot(prot, it->second.type));
 #else
-    if (mprotect(reinterpret_cast<void*>(start), end - start, host_prot(prot)) != 0) return st::NO_MEMORY;
+    if (!open_pages(start, end, prot)) return st::NO_MEMORY;
 #if defined(POCKETNT_X64_GUEST)
     vm_notify_protect(start, end - start, host_prot(prot));
 #endif
@@ -715,8 +806,7 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
                 u64 zs = std::max(rit->first, ps);
                 u64 ze = std::min(rit->second.end, pe);
                 if (zs < ze) {
-                    vm_notify_protect(zs, ze - zs, PAGE_READWRITE);
-                    std::memset(gp<void>(zs), 0, static_cast<size_t>(ze - zs));
+                    vm_notify_zero(zs, ze - zs);
                 }
             }
             vm_notify_protect(ps, pe - ps, 0);
@@ -736,13 +826,22 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
 #if defined(POCKETNT_X64_GUEST)
         vm_notify_invalidate(start, end - start);
 #endif
-        madvise(p, end - start, MADV_DONTNEED);
-        mprotect(p, end - start, PROT_NONE);
+        // As it was before the commit, and not only without access: Linux never joins pages that were written to with the
+        // reserved ones around them again. Each piece would leave mappings behind, and a process can have 65,530 of them.
+        const bool marked = alloc.type == MEM_PRIVATE && close_in_place(start, end);
+        if (!marked && (alloc.type != MEM_PRIVATE || mmap(p, end - start, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | kMapNoReserve | MAP_FIXED, -1, 0) == MAP_FAILED)) {
+            madvise(p, end - start, MADV_DONTNEED);
+            mprotect(p, end - start, PROT_NONE);
+            if (has_marks()) madvise(p, end - start, kUnmark);  // apply() forgets them
+        }
 #if defined(POCKETNT_X64_GUEST)
         vm_notify_protect(start, end - start, PROT_NONE);
 #endif
 #endif
         apply(start, end, MEM_RESERVE, 0);
+#if !defined(POCKETNT_DARWIN_A64JIT)
+        if (marked) set_marked(start, end);
+#endif
         base = start;
         size = end - start;
         return st::SUCCESS;
@@ -852,6 +951,16 @@ NTSTATUS AddressSpace::protect(u64& base, u64& size, u32 prot, u32& old_prot) {
     }
     if (prot & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY) && !make_private(start, end)) return st::NO_MEMORY;
 #if defined(POCKETNT_DARWIN_A64JIT)
+    // Detach any unmodified Darwin MAP_SHARED WRITECOPY view before granting writable protection
+    // so writes never leak back into the shared file mapping.
+    if (prot & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) {
+        for (auto j = regions_.lower_bound(start); j != regions_.end() && j->first < end; ++j) {
+            if (j->second.shared && (j->second.prot & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY))) {
+                if (!make_private(start, end)) return st::NO_MEMORY;
+                break;
+            }
+        }
+    }
     vm_notify_protect(start, end - start, darwin_notify_prot(prot, it->second.type, any_exec));
 #else
     const int host = host_prot(prot);
@@ -863,12 +972,14 @@ NTSTATUS AddressSpace::protect(u64& base, u64& size, u32 prot, u32& old_prot) {
 #endif
 #endif
     apply(start, end, MEM_COMMIT, prot);
+    if (prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+        for (auto j = regions_.lower_bound(start); j != regions_.end() && j->first < end; ++j) j->second.changed = true;
     base = start;
     size = end - start;
     return st::SUCCESS;
 }
 
-bool AddressSpace::query(u64 addr, MemInfo& out) {
+bool AddressSpace::query(u64 addr, MemInfo& out, bool* changed) {
     std::lock_guard lk(mu_);
     std::memset(&out, 0, sizeof(out));
     u64 page = align_down(addr, kPage);
@@ -884,6 +995,7 @@ bool AddressSpace::query(u64 addr, MemInfo& out) {
         out.State = r.state;
         out.Protect = r.state == MEM_COMMIT ? r.prot : 0;
         out.Type = r.type;
+        if (changed) *changed = r.changed;
         u64 end = r.end;
         for (auto j = std::next(it); j != regions_.end() && j->first == end; ++j) {
             if (j->second.alloc_base != r.alloc_base || j->second.state != r.state ||
@@ -916,15 +1028,30 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
     std::lock_guard lk(mu_);
     u64 len = align_up(size, kPage) + behind;
     u64 host_len = align_up(len, kHostPage);
-    int flags = (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANONYMOUS : 0);
     u64 start = base;
+    const bool from_top = (type & MEM_TOP_DOWN) || (section && section->last);
+    type &= ~MEM_TOP_DOWN;
+    const u32 clean_type = type & ~MEM_REPLACE_PLACEHOLDER;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    // On macOS XNU, MAP_PRIVATE creates a copy-object snapshot at mmap() time so later writes
+    // through MAP_SHARED views are invisible. Keep file-backed MEM_MAPPED WRITECOPY views as
+    // MAP_SHARED + strict PROT_READ until first write triggers cow_fault().
+    const bool darwin_cow_view = (clean_type == MEM_MAPPED && fd >= 0 && !shared &&
+                                  (prot & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0);
+    int flags = ((shared || darwin_cow_view) ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANONYMOUS : 0);
+    const int map_hprot = darwin_cow_view ? PROT_READ : host_prot(prot);
+#else
+    (void)clean_type;
+    int flags = (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANONYMOUS : 0);
+    const int map_hprot = host_prot(prot);
+#endif
     if (type & MEM_REPLACE_PLACEHOLDER) {
         type &= ~MEM_REPLACE_PLACEHOLDER;
         if (!placeholder_at(start, len)) return st::CONFLICTING_ADDRESSES;
 #if defined(POCKETNT_X64_GUEST) || defined(POCKETNT_DARWIN_A64JIT)
         vm_notify_unmap(start, len);
 #endif
-        if (mmap(gp<void>(start), host_len, host_prot(prot), flags | MAP_FIXED, fd, static_cast<off_t>(offset)) == MAP_FAILED)
+        if (mmap(gp<void>(start), host_len, map_hprot, flags | MAP_FIXED, fd, static_cast<off_t>(offset)) == MAP_FAILED)
             return to_placeholder(start, len), st::NO_MEMORY;
     } else if (start) {
         if (start & (kAllocationGranularity - 1)) return st::MAPPED_ALIGNMENT;
@@ -932,7 +1059,7 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
 #if defined(POCKETNT_DARWIN_A64JIT)
         if (g_wow32_base && host_overlaps(start, len)) return st::CONFLICTING_ADDRESSES;
 #endif
-        if (host_map_guest(start, host_len, host_prot(prot), flags, fd, offset) == MAP_FAILED)
+        if (host_map_guest(start, host_len, map_hprot, flags, fd, offset) == MAP_FAILED)
             return st::CONFLICTING_ADDRESSES;
     } else {
         u64 lim = zero_bits_limit(zero_bits, limit_ - kAllocationGranularity);
@@ -942,9 +1069,15 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
 #if defined(POCKETNT_X64_GUEST)
         const bool x64_high_images = !g_wow;
 #else
-        const bool x64_high_images = g_ec;
+        const bool x64_high_images = ec_view();
 #endif
+#if defined(POCKETNT_DARWIN_A64JIT)
+        // Above kDarwinVaLow (0x70_0000_0000) and below kSharedLow (0x78_0000_0000), keeping
+        // x64 DLL mappings cleanly separated from VirtualAlloc heap fragmentation.
+        u64 low = x64_high_images && type == MEM_IMAGE && !zero_bits ? 0x7400000000ull : 0;
+#else
         u64 low = x64_high_images && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
+#endif
         if (g_wow_up && !zero_bits) {  // as in allocate(); the DLLs of ARM64 code are above
             low = type == MEM_IMAGE ? 1ull << 32 : 1ull << 31;
             if (type != MEM_IMAGE) lim = 1ull << 32;
@@ -955,24 +1088,31 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
         }
 #endif
         for (int tries = 0;; ++tries) {
-            start = find_free(len, low, lim, 0, false);
+            start = find_free(len, low, lim, 0, from_top);
             if (!start && low) start = find_free(len, low = 0, lim = std::max(lim, zero_bits_limit(zero_bits, limit_ - kAllocationGranularity)), 0, false);
             if (!start) return st::NO_MEMORY;
-            if (host_map_guest(start, host_len, host_prot(prot), flags, fd, offset) != MAP_FAILED) break;
+            if (host_map_guest(start, host_len, map_hprot, flags, fd, offset) != MAP_FAILED) break;
             if (tries > 8) return st::NO_MEMORY;
             avoid(start, len);
         }
     }
     len -= behind;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type, (shared || darwin_cow_view) && fd >= 0};
+    if (darwin_cow_view) has_cow_.store(true, std::memory_order_release);
+#else
     regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type, shared && fd >= 0};
+#endif
     allocs_[start] = Alloc{len, type, std::move(section), offset, false, behind};
     if (behind) regions_[start + len] = Region{start + len + behind, start + len, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
     drop_clean(start, start + len + behind);
 #if defined(POCKETNT_DARWIN_A64JIT)
-    vm_notify_register(start, committed && committed < len ? committed : len, darwin_notify_prot(prot, type));
+    vm_notify_register(start, committed && committed < len ? committed : len,
+                       darwin_notify_prot(prot, type, false, darwin_cow_view));
     if (committed && committed < len) {
         vm_notify_register(start + committed, len - committed, PAGE_NOACCESS);
         apply(start + committed, start + len, MEM_RESERVE, 0);
+        regions_.at(start + committed).extendible = true;
     }
     if (behind) vm_notify_register(start + len, behind, 0);
 #else
@@ -985,6 +1125,7 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
         vm_notify_protect(start + committed, len - committed, PROT_NONE);
 #endif
         apply(start + committed, start + len, MEM_RESERVE, 0);
+        regions_.at(start + committed).extendible = true;
     }
 #endif
     base = start;
@@ -1034,41 +1175,53 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
     return st::SUCCESS;
 }
 
-void AddressSpace::extend_section(const Section& sec, u64 new_size) {
-    if (sec.host_path.empty() || sec.image || sec.fd < 0) return;
-    struct stat sec_sb{};
-    const bool have_stat = fstat(sec.fd, &sec_sb) == 0;
-    const u64 file_end = align_up(new_size, kPage);
+NTSTATUS AddressSpace::extend_section(Section& section, u64& size) {
     std::lock_guard lk(mu_);
-    for (auto& [ab, a] : allocs_) {
-        if (a.type != MEM_MAPPED || a.placeholder || !a.section || a.section->image || a.section->host_path.empty())
-            continue;
-        bool same = a.section.get() == &sec;
-        if (!same && have_stat && a.section->fd >= 0) {
+    struct stat sb{};
+    if (fstat(section.fd, &sb) != 0) return errno_status(errno);
+    if (size > static_cast<u64>(sb.st_size) && ftruncate(section.fd, size) != 0) return st::SECTION_NOT_EXTENDED;
+    const u64 backed = std::max(static_cast<u64>(sb.st_size), size);
+    section.size = std::max(section.size, size);
+    size = section.size;
+
+    // Growing the file alone leaves the reserved part of each view inaccessible on the host.
+    // Only expose pages backed by the section, keeping the protection and sharing of each view.
+    const u64 available = std::min(size, backed);
+    for (const auto& [base, view] : allocs_) {
+        if (view.placeholder || !view.section || view.offset >= available) continue;
+        bool same = view.section.get() == &section;
+        if (!same && !section.host_path.empty() && !section.image && !view.section->image &&
+            !view.section->host_path.empty() && view.section->fd >= 0) {
             struct stat vsb{};
-            same = fstat(a.section->fd, &vsb) == 0 && vsb.st_dev == sec_sb.st_dev && vsb.st_ino == sec_sb.st_ino;
+            same = fstat(view.section->fd, &vsb) == 0 && vsb.st_dev == sb.st_dev && vsb.st_ino == sb.st_ino;
         }
-        if (!same || file_end <= a.offset) continue;
-        a.section->size = std::max(a.section->size, new_size);
-        const u64 commit_end = std::min(ab + a.size, ab + (file_end - a.offset));
-        std::vector<std::tuple<u64, u64, u32>> to_commit;
-        for (auto it = regions_.lower_bound(ab); it != regions_.end() && it->first < commit_end; ++it) {
-            if (it->second.alloc_base != ab || it->second.state != MEM_RESERVE) continue;
-            const u64 rs = it->first, re = std::min(it->second.end, commit_end);
-            if (rs < re) to_commit.emplace_back(rs, re, it->second.alloc_prot);
+        if (!same) continue;
+        view.section->size = std::max(view.section->size, size);
+        const u64 end = base + std::min(view.size, align_up(available - view.offset, kPage));
+        std::vector<std::tuple<u64, u64, u32, u32, bool>> to_commit;
+        for (auto it = regions_.lower_bound(base); it != regions_.end() && it->first < end; ++it) {
+            const Region& r = it->second;
+            if (!r.extendible) continue;
+            const u64 first = it->first, last = std::min(r.end, end);
+            if (first < last) to_commit.emplace_back(first, last, r.alloc_prot, r.type, r.shared);
         }
-        for (auto [rs, re, p] : to_commit) {
+        for (auto [first, last, alloc_prot, rtype, rshared] : to_commit) {
 #if defined(POCKETNT_DARWIN_A64JIT)
-            vm_notify_protect(rs, re - rs, p);
+            const bool cow_shared = rshared && (alloc_prot & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
+            vm_notify_protect(first, last - first, darwin_notify_prot(alloc_prot, rtype, false, cow_shared));
 #else
-            if (mprotect(reinterpret_cast<void*>(rs), re - rs, host_prot(p)) != 0) continue;
+            (void)rtype;
+            (void)rshared;
+            if (mprotect(reinterpret_cast<void*>(first), last - first, host_prot(alloc_prot)) != 0)
+                return st::SECTION_NOT_EXTENDED;
 #if defined(POCKETNT_X64_GUEST)
-            vm_notify_protect(rs, re - rs, host_prot(p));
+            vm_notify_protect(first, last - first, host_prot(alloc_prot));
 #endif
 #endif
-            apply(rs, re, MEM_COMMIT, p);
+            apply(first, last, MEM_COMMIT, alloc_prot);
         }
     }
+    return st::SUCCESS;
 }
 
 bool AddressSpace::commit_extended_view(u64 addr) {
@@ -1093,7 +1246,8 @@ bool AddressSpace::commit_extended_view(u64 addr) {
     const u32 p = it->second.alloc_prot;
     if (rs >= re) return false;
 #if defined(POCKETNT_DARWIN_A64JIT)
-    vm_notify_protect(rs, re - rs, p);
+    const bool cow_shared = it->second.shared && (p & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
+    vm_notify_protect(rs, re - rs, darwin_notify_prot(p, it->second.type, false, cow_shared));
 #else
     if (mprotect(reinterpret_cast<void*>(rs), re - rs, host_prot(p)) != 0) return false;
 #if defined(POCKETNT_X64_GUEST)
@@ -1259,6 +1413,36 @@ std::vector<u64> AddressSpace::open_clean(u64 addr, u64 len) {
     return pages;
 }
 
+#if !defined(POCKETNT_DARWIN_A64JIT)
+// A clean page is not writable, so that a write to it is stopped.
+static bool protect_page(u64 page, int host, bool clean) {
+    return mprotect(reinterpret_cast<void*>(page), kPage, clean ? host & ~PROT_WRITE : host) == 0;
+}
+#endif
+
+bool AddressSpace::allowed_since(u64 addr, int access) {
+    std::lock_guard lk(mu_);
+    const u64 page = align_down(addr, kPage);
+    auto it = regions_.upper_bound(page);
+    if (it == regions_.begin() || (--it)->second.end <= page || it->second.state != MEM_COMMIT) return false;
+#if defined(POCKETNT_DARWIN_A64JIT)
+    const u32 wp = it->second.prot;
+    if (wp & PAGE_GUARD) return false;
+    const u32 bp = wp & 0xFFu;
+    if ((access & PROT_EXEC) && bp != PAGE_EXECUTE && bp != PAGE_EXECUTE_READ &&
+        bp != PAGE_EXECUTE_READWRITE && bp != PAGE_EXECUTE_WRITECOPY)
+        return false;
+    if ((access & PROT_WRITE) && !access_ok(wp, true)) return false;
+    if ((access & PROT_READ) && !access_ok(wp, false)) return false;
+    if ((access & PROT_WRITE) && clean_.count(page) != 0) return false;
+    return true;
+#else
+    const int host = host_prot(it->second.prot);
+    // Set once more, so that it cannot be stopped here for ever.
+    return (host & access) && protect_page(page, host, clean_.count(page) != 0);
+#endif
+}
+
 bool AddressSpace::clear_guard(u64 addr) {
     std::lock_guard lk(mu_);
     u64 page = align_down(addr, kPage);
@@ -1321,6 +1505,79 @@ void AddressSpace::enable_wow32_window(int kusd_fd) {
             static_cast<unsigned long long>(kWow32Base));
 }
 
+bool AddressSpace::cow_fault(u64 addr) {
+    if (!has_cow_.load(std::memory_order_acquire)) return false;
+    const u64 page = align_down(addr, kPage);
+    std::lock_guard lk(mu_);
+    auto it = regions_.upper_bound(page);
+    if (it == regions_.begin()) return false;
+    --it;
+    if (it->second.end <= page || it->second.type != MEM_MAPPED ||
+        it->second.state != MEM_COMMIT || !it->second.shared) {
+        return false;
+    }
+    const u32 bp = it->second.prot & 0xFFu;
+    if (bp != PAGE_WRITECOPY && bp != PAGE_EXECUTE_WRITECOPY) return false;
+
+    const u64 seg_start = align_down(page, kHostPage);
+    const u64 seg_end = seg_start + kHostPage;
+
+    // Snapshot all currently-committed 4 KiB sub-pages inside this 16 KiB host page
+    // (reading through a64jit_vm_copy_from_guest so split PROT_NONE sibling pages never fault).
+    alignas(16) u8 tmp[kHostPage]{};
+    for (u64 gp_addr = seg_start; gp_addr < seg_end; gp_addr += kPage) {
+        auto rit = regions_.upper_bound(gp_addr);
+        if (rit != regions_.begin() && std::prev(rit)->second.end > gp_addr) {
+            --rit;
+            if (rit->second.state == MEM_COMMIT && (rit->second.prot & 0xFFu) != PAGE_NOACCESS) {
+                a64jit_vm_copy_from_guest(tmp + (gp_addr - seg_start), gp_addr, kPage);
+            }
+        }
+    }
+
+    vm_notify_unmap(seg_start, kHostPage);
+    if (mmap(gp<void>(seg_start), kHostPage, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        return false;
+    }
+    std::memcpy(gp<void>(seg_start), tmp, kHostPage);
+
+    split_at(seg_start);
+    split_at(page);
+    split_at(page + kPage);
+    split_at(seg_end);
+
+    for (auto rit = regions_.lower_bound(seg_start); rit != regions_.end() && rit->first < seg_end; ++rit) {
+        rit->second.shared = false;
+        if (rit->first == page && rit->second.state == MEM_COMMIT) {
+            const u32 rbp = rit->second.prot & 0xFFu;
+            if (rbp == PAGE_WRITECOPY) {
+                rit->second.prot = (rit->second.prot & ~0xFFu) | PAGE_READWRITE;
+            } else if (rbp == PAGE_EXECUTE_WRITECOPY) {
+                rit->second.prot = (rit->second.prot & ~0xFFu) | PAGE_EXECUTE_READWRITE;
+            }
+        }
+        const u64 rs = std::max(rit->first, seg_start);
+        const u64 re = std::min(rit->second.end, seg_end);
+        if (rs < re) {
+            vm_notify_register(rs, re - rs,
+                               rit->second.state == MEM_COMMIT
+                                   ? darwin_notify_prot(rit->second.prot, rit->second.type)
+                                   : 0u);
+        }
+    }
+    return true;
+}
+
+void AddressSpace::cow_prepare(u64 addr, u64 len) {
+    if (!len || !has_cow_.load(std::memory_order_acquire)) return;
+    const u64 end = addr + len;
+    if (end < addr) return;
+    for (u64 p = align_down(addr, kPage); p < end; p += kPage) {
+        cow_fault(p);
+    }
+}
+
 bool vm_needs_bounce(u64 va, size_t len, bool for_write) {
     return a64jit_vm_needs_bounce(va, len, for_write ? 1 : 0) != 0;
 }
@@ -1328,6 +1585,7 @@ bool vm_needs_bounce(u64 va, size_t len, bool for_write) {
 bool vm_copy_to_guest(u64 dst_va, const void* src, size_t len) {
     if (!len) return true;
     if (!AddressSpace::get().writable(dst_va, len)) return false;
+    AddressSpace::get().cow_prepare(dst_va, len);
     about_to_write(dst_va, len);
     return a64jit_vm_copy_to_guest(dst_va, src, len) != 0;
 }

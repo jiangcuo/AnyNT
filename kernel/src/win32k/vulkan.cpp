@@ -11,17 +11,23 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
 #include <mutex>
 #include <vector>
 
+#include "../boot.hpp"
 #include "../image.hpp"
 #include "../log.hpp"
 #include "../os_compat.hpp"
 #include "../spawn.hpp"
 #include "../vm.hpp"
+#include "draw.hpp"
+#include "gpu.hpp"
+#include "internal.hpp"
+#include "window.hpp"
 
 namespace pn::win32k {
 
@@ -29,7 +35,24 @@ using namespace ::pntvk;
 
 namespace {
 
-std::mutex g_vk_mu;
+// Serves in the order of arrival. A thread that waits for a fence asks again every few milliseconds, and a std::mutex could let it in
+// each time while the others stood still.
+class TurnLock {
+public:
+    void lock() {
+        const u32 mine = next_++;
+        for (u32 now; (now = serving_) != mine;) serving_.wait(now);
+    }
+    void unlock() {
+        ++serving_;
+        serving_.notify_all();
+    }
+
+private:
+    std::atomic<u32> next_{0}, serving_{0};
+};
+
+TurnLock g_vk_mu;
 int g_vk_sock = -1;
 Header* g_vk_header = nullptr;
 u64 g_vk_ring_at = 0;
@@ -83,7 +106,12 @@ NTSTATUS vk_connect(Escape& e) {
     if (!g_vk_header) {
         if (!vulkan_available()) return st::NOT_SUPPORTED;
         int mem = memfd_create_compat("pntvk", true);
-        if (mem < 0 || ftruncate(mem, kHeaderBytes + kRingSize) != 0) {
+#if defined(__APPLE__)
+        const u64 ring_file_size = align_up(static_cast<u64>(kHeaderBytes) + kRingSize, 16384ull);
+#else
+        const u64 ring_file_size = static_cast<u64>(kHeaderBytes) + kRingSize;
+#endif
+        if (mem < 0 || ftruncate(mem, static_cast<off_t>(ring_file_size)) != 0) {
             if (mem >= 0) ::close(mem);
             return st::NO_MEMORY;
         }
@@ -162,6 +190,7 @@ NTSTATUS vk_map_memory_fd(Escape& e) {
     if (!nt_success(s)) return s;
     e.b = id;
     e.p = base;
+    gpu_stats_add_memory(current_pid(), size, 0, size);
     return st::SUCCESS;
 }
 
@@ -188,6 +217,45 @@ NTSTATUS vk_query(Escape& e) {
         return st::UNSUCCESSFUL;
     }
 
+#if defined(__APPLE__)
+    auto recv_exact = [](int fd, void* dst, size_t len) -> bool {
+        auto* p = static_cast<char*>(dst);
+        while (len > 0) {
+            ssize_t k = recv(fd, p, len, 0);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) return false;
+            p += k;
+            len -= static_cast<size_t>(k);
+        }
+        return true;
+    };
+    ControlReply reply{};
+    if (!recv_exact(g_vk_sock, &reply, sizeof(reply))) {
+        mark_lost_locked();
+        return st::UNSUCCESSFUL;
+    }
+    if (reply.size > kMaxQueryBytes) {
+        mark_lost_locked();
+        qb->bytes_written = 0;
+        return st::BUFFER_OVERFLOW;
+    }
+    std::vector<u8> payload(reply.size);
+    if (reply.size && !recv_exact(g_vk_sock, payload.data(), reply.size)) {
+        mark_lost_locked();
+        return st::UNSUCCESSFUL;
+    }
+    if (reply.status < 0) {
+        qb->bytes_written = 0;
+        return st::UNSUCCESSFUL;
+    }
+    if (reply.size > qb->out_size) {
+        qb->bytes_written = 0;
+        return st::BUFFER_OVERFLOW;
+    }
+    if (reply.size) std::memcpy(gp<void>(qb->out_ptr), payload.data(), reply.size);
+    qb->bytes_written = reply.size;
+    return st::SUCCESS;
+#else
     std::vector<u8> recv_buf(sizeof(ControlReply) + qb->out_size);
     ssize_t got = -1;
     do {
@@ -211,6 +279,30 @@ NTSTATUS vk_query(Escape& e) {
     }
     if (reply.size) std::memcpy(gp<void>(qb->out_ptr), recv_buf.data() + sizeof(ControlReply), reply.size);
     qb->bytes_written = reply.size;
+    return st::SUCCESS;
+#endif
+}
+
+NTSTATUS vk_present(Escape& e) {
+    if (!e.p) return st::INVALID_PARAMETER;
+    const auto* pw = gp<PresentWindow>(e.p);
+    if (!pw->hwnd || !pw->pixels || !pw->width || !pw->height || pw->pitch < pw->width * 4u)
+        return st::INVALID_PARAMETER;
+    const bool rgba = (pw->format == 37u || pw->format == 43u);  // VK_FORMAT_R8G8B8A8_UNORM / _SRGB
+    UserGuard lock;
+    Window* w = window(pw->hwnd);
+    if (!w) return st::INVALID_PARAMETER;
+    const Rect to{0, 0, w->client().width(), w->client().height()};
+    const Rect from{0, 0, static_cast<i32>(pw->width), static_cast<i32>(pw->height)};
+    if (to.empty() || from.empty()) return st::SUCCESS;
+    auto b = std::make_shared<Bitmap>();
+    b->width = static_cast<i32>(pw->width);
+    b->height = static_cast<i32>(pw->height);
+    b->dib_bits = pw->pixels;
+    b->dib_stride = static_cast<i32>(pw->pitch);
+    u64 h = window_dc(w, false);
+    if (auto d = dc_get(h)) put_frame(*d, to, *b, from, rgba);
+    release_dc(h);
     return st::SUCCESS;
 }
 
@@ -240,6 +332,7 @@ NTSTATUS vulkan_escape(Escape& e) {
     switch (e.op) {
     case Escape::MapMemoryFd: return vk_map_memory_fd(e);
     case Escape::Query: return vk_query(e);
+    case Escape::Present: return vk_present(e);
     case Escape::Wake:
         futex_wake(&header->sleeping, 1);
         return st::SUCCESS;

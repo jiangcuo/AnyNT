@@ -3,6 +3,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#endif
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -12,10 +15,13 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
 
 #include "boot.hpp"
+#include "linux.hpp"
 #include "log.hpp"
 #include "nls.hpp"
+#include "nt/condrv.hpp"
 #include "thread.hpp"
 #include "vm.hpp"
 
@@ -200,10 +206,22 @@ void write_text(const std::u16string& text, bool emit) {
     std::string s;
     bool vt = c.out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING;
     bool processed = c.out_mode & ENABLE_PROCESSED_OUTPUT;
+    bool wrap = c.out_mode & ENABLE_WRAP_AT_EOL_OUTPUT;
     std::u16string run;
     auto flush = [&] {
         if (!run.empty() && emit) s += cp_from_utf16(65001, run);
         run.clear();
+    };
+    // At the end of a row: the next one, or without wrapping the last column again, which the next character writes
+    // over. The terminal would wrap there by itself, so it is told where the cursor stays.
+    auto row_full = [&](int stay) {
+        flush();
+        if (wrap) {
+            newline(s, emit);
+            return;
+        }
+        c.cx = std::max(stay, 0);
+        if (emit) s += cup(c.cx, c.cy);
     };
     for (size_t i = 0; i < text.size(); ++i) {
         char16_t ch = text[i];
@@ -246,10 +264,7 @@ void write_text(const std::u16string& text, bool emit) {
             }
         }
         int wd = width_of(ch);
-        if (c.cx + wd > c.w) {
-            flush();
-            newline(s, emit);
-        }
+        if (c.cx + wd > c.w) row_full(c.w - wd);
         if (run.empty()) {
             if (emit) emit_attr(s, c.attr);
         }
@@ -257,10 +272,7 @@ void write_text(const std::u16string& text, bool emit) {
         if (wd == 2 && c.cx + 1 < c.w) c.at(c.cx + 1, c.cy) = Cell{0, c.attr};
         c.cx += wd;
         run += ch;
-        if (c.cx >= c.w && (c.out_mode & ENABLE_WRAP_AT_EOL_OUTPUT)) {
-            flush();
-            newline(s, emit);
-        }
+        if (c.cx >= c.w) row_full(c.w - 1);
     }
     flush();
     if (emit && !s.empty()) out(s);
@@ -295,12 +307,17 @@ bool fill_bytes(bool wait) {
     if (!wait && !input_ready(0)) return false;
     char buf[256];
     for (;;) {
+        // While a program waits for keys, its other threads may write, and end it. dispatch() holds the lock.
+        const bool open = wait && on_linux();
+        if (open) c.mu.unlock();
         ssize_t n = ::read(c.in_fd, buf, sizeof(buf));
+        const int error = errno;
+        if (open) c.mu.lock();
         if (n > 0) {
             c.pending_bytes.append(buf, static_cast<size_t>(n));
             return true;
         }
-        if (n < 0 && errno == EINTR && !g_interrupt) continue;
+        if (n < 0 && error == EINTR && !g_interrupt) continue;
         return false;
     }
 }
@@ -427,8 +444,19 @@ std::u16string read_line(bool echo) {
     return u + u"\r\n";
 }
 
+// On an ordinary Linux Ctrl+C does what it does in Windows: each program at the terminal runs its handlers, and the last one ends it.
+// They cannot run in the signal's handler, so a thread waits for it.
+int g_ctrl_c = -1;
+
 void on_sigint(int) {
     g_interrupt = true;
+    if (g_ctrl_c >= 0) {
+        const int e = errno;
+        const u64 one = 1;
+        (void)!::write(g_ctrl_c, &one, sizeof one);
+        errno = e;
+        return;
+    }
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t now = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
@@ -778,9 +806,10 @@ NTSTATUS dispatch(File& target, Msg& m) {
                 m.set<u32>(8, n);
                 repaint(y0, y);
             } else {
-                u32 want = m.get<u32>(8);
+                // As many as there is room for: the program's side leaves the number for the answer.
+                const size_t want = m.out.empty() ? 0 : m.out[0].second / (type == kAscii ? 1 : 2);
                 std::u16string chars;
-                for (u32 n = 0; n < want && y < c.h; ++n) {
+                for (size_t n = 0; n < want && y < c.h; ++n) {
                     Cell& cell = c.at(x, y);
                     chars += type == kAttribute ? static_cast<char16_t>(cell.attr) : (cell.ch ? cell.ch : u' ');
                     if (++x >= c.w) { x = 0; ++y; }
@@ -895,9 +924,29 @@ static void start(const ConsoleState* inherited) {
         }
         set_raw(false, true);
     }
+#if defined(__linux__)
+    if (on_linux()) g_ctrl_c = ::eventfd(0, EFD_CLOEXEC);
+#endif
     struct sigaction sa{};
     sa.sa_handler = on_sigint;  // no SA_RESTART: a blocked terminal read returns
     sigaction(SIGINT, &sa, nullptr);
+}
+
+void console_watch() {
+    if (g_ctrl_c < 0) return;
+    // The signal is for the thread that reads the terminal, so that its read returns.
+    sigset_t interrupt, before;
+    sigemptyset(&interrupt);
+    sigaddset(&interrupt, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &interrupt, &before);
+    std::thread([] {
+        for (u64 n; ::read(g_ctrl_c, &n, sizeof n) == sizeof n || errno == EINTR;) {
+            if (process().peb && nt_success(run_control_handlers(0))) continue;
+            console_shutdown();  // too early for that, or without kernelbase.dll
+            ::_exit(0xC000013A & 0xFF);
+        }
+    }).detach();
+    pthread_sigmask(SIG_SETMASK, &before, nullptr);
 }
 
 ConsoleState console_state() {

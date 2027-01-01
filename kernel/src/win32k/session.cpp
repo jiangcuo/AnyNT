@@ -11,17 +11,21 @@
 #include <mach/mach_vm.h>
 #include <sys/proc.h>
 #include <sys/random.h>
+#elif defined(__linux__)
+#include <sys/prctl.h>
 #endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "../../../driver/common/sound.hpp"
+#include "../counter.hpp"
 #include "../log.hpp"
 #include "../oldlinux.hpp"
 #include "../os_compat.hpp"
@@ -52,6 +56,7 @@ struct Root {
     ShmLock heap;
     u64 id;
     u64 bump;
+    Counter counter;
     u64 bins[kBins];  // free blocks by size class, linked through their first word
     u64 slots[SLOT_COUNT];
 };
@@ -184,12 +189,12 @@ static void take(ShmLock& l, u32 me) {
     }
 }
 
-bool ShmLock::mine() const { return (word.load(std::memory_order_relaxed) & ~kWaiters) == self_tid(); }
-
 // How many of the session's locks this thread has, and how many threads of this process have one or wait for it. A thread
 // that has any goes on until it has given them back, also when the process ends: the whole session waits for them.
 static thread_local u32 t_locks = 0;
 static std::atomic<u32> g_lockers{0};
+
+bool ShmLock::mine() const { return t_locks != 0 && (word.load(std::memory_order_relaxed) & ~kWaiters) == self_tid(); }
 
 void ShmLock::lock() {
     if (mine()) {
@@ -348,6 +353,28 @@ void shm_free(u64 p) {
     r->bins[h->bin] = b;
 }
 
+bool shm_untouched(const void* at, u64 size) {
+#if defined(__APPLE__)
+    (void)at;
+    (void)size;
+    return false;
+#else
+    if (!in_session(reinterpret_cast<u64>(at))) return false;
+    const u64 p = reinterpret_cast<u64>(at) - g_session_base, end = p + size;
+    // The whole pages. (mincore would miss those that are swapped out.)
+    const u64 a = std::min(end, align_up(p, kPage)), e = std::max(a, align_down(end, kPage));
+    const i64 data = lseek(kSessionFd, static_cast<off_t>(a), SEEK_DATA);
+    if (data < 0 ? errno != ENXIO : static_cast<u64>(data) < e) return false;  // ENXIO: none from there to the end of the file
+    // The pages at both ends are shared, with the block's head for one: there it counts what they hold.
+    const auto zeros = [](u64 from, u64 to) {
+        u32 px[kPage / 4];
+        const auto n = static_cast<ssize_t>(to - from);
+        return pread(kSessionFd, px, to - from, static_cast<off_t>(from)) == n && std::all_of(px, px + n / 4, [](u32 c) { return !c; });
+    };
+    return zeros(p, a) && zeros(e, end);
+#endif
+}
+
 u64& session_slot(int i) { return root()->slots[i]; }
 
 bool session_has(Slot i) { return root()->slots[i] != 0; }
@@ -497,13 +524,13 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     const char* joined = getenv("POCKETNT_SESSION");
     if (joined && fcntl(kSessionFd, F_GETFD) >= 0) {
         if (!g_session_mapped) join_session(joined);
-        if (root()->magic == kMagic) return;
+        if (root()->magic == kMagic) return check_counter(root()->counter, false);
         fatal("the session's memory is not ours");
     }
     int fd = memfd_create_compat("pocketnt-session", false);
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(kSessionSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kSessionFd);
-    fd = memfd_create_compat("pocketnt-frame", false);
+    fd = frame_memory();
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(kFrameSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kFrameFd);
     fd = memfd_create_compat("pocketnt-sound", false);
@@ -518,16 +545,20 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     if (fd < 0 || ftruncate(fd, kTimeBytes) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kTimeFd);
     float whole = 1;
-    pwrite(kSoundFd, &whole, sizeof whole, offsetof(sound::Shared, gain));
+    for (int i = 0; i < 2; ++i) pwrite(kSoundFd, &whole, sizeof whole, offsetof(sound::Shared, level) + i * sizeof(sound::Shared::Level) + offsetof(sound::Shared::Level, gain));
     place_session();
     Root* r = root();
     r->bump = align_up(g_session_base + sizeof(Root), kPage);
     getentropy(&r->id, sizeof r->id);
+    check_counter(r->counter, true);
     r->magic = kMagic;
     char at[24];
     snprintf(at, sizeof at, "%llx", static_cast<unsigned long long>(g_session_base));
     setenv("POCKETNT_SESSION", at, 1);
     display_init(w, h);
+    // The Android UI must stay responsive while the whole Windows process
+    // group sleeps. Do this before the zygote or any of its helpers fork.
+    if (!socket.empty() && std::getenv("POCKETNT_PRIVATE_GROUP")) setpgid(0, 0);
 
     // The write end stays open in every process of the session; the host reads end of file
     // when the last is gone.

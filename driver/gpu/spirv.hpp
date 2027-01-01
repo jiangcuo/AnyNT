@@ -35,7 +35,7 @@ enum Op : u32 {
     OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicStore = 228, OpAtomicExchange = 229,
     OpAtomicCompareExchange = 230, OpAtomicIAdd = 234, OpAtomicISub = 235, OpAtomicSMin = 236, OpAtomicUMin = 237, OpAtomicSMax = 238,
     OpAtomicUMax = 239, OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248,
-    OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
+    OpPhi = 245, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpUnreachable = 255,
     OpDemoteToHelperInvocation = 5380,
 };
 enum Storage : u32 { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12 };
@@ -57,7 +57,7 @@ enum Glsl : u32 {
     NClamp = 81,
 };
 
-inline u32 g_spirv = 0x00010500;  // the version written: 1.4 for a GPU before Vulkan 1.2
+inline u32 g_spirv = 0x00010500;  // the version written: 1.4 or 1.3 for a GPU before Vulkan 1.2
 
 class Module {
 public:
@@ -90,10 +90,10 @@ public:
     u32 splat(u32 scalar, u32 t, u32 n) { return n == 1 ? scalar : constant(t, std::vector<u32>(n, scalar)); }
     u32 null(u32 t) { return unique(OpConstantNull, t, {}); }
     // A struct or array type of its own, for decorations that must not be shared.
-    u32 own_type(Op op, std::initializer_list<u32> a) {
+    u32 own_type(Op op, const std::vector<u32>& a) {
         u32 r = id();
         std::vector<u32> w{r};
-        w.insert(w.end(), a);
+        w.insert(w.end(), a.begin(), a.end());
         put(types_, op, w);
         return r;
     }
@@ -102,7 +102,7 @@ public:
         u32 p = pointer(s, t), r = id();
         if (init) put(types_, OpVariable, {p, r, s, init});
         else put(types_, OpVariable, {p, r, s});
-        interface_.push_back(r);
+        if (g_spirv >= 0x00010400 || s == Input || s == Output) interface_.push_back(r);  // older ones name only what goes in and out
         return r;
     }
     void decorate(u32 target, u32 what, std::initializer_list<u32> a = {}) {

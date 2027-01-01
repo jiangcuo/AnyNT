@@ -10,6 +10,7 @@ struct Window;
 // DC_ATTR fields gdi32 reads and writes in place.
 namespace dca {
 constexpr u64 mxWorldToDevice = 0x20;  // {f32 11, 12, 21, 22, dx, dy; i32 dx, dy; u32 accel}, in sixteenths
+constexpr u64 mxDeviceToWorld = 0x44;  // the same the other way
 constexpr u64 iMapMode = 0x68;
 constexpr u64 dwLayout = 0x6c;  // LAYOUT_*, for GetLayout
 constexpr u64 dpiScale = 0x88;  // how much larger the device is than the program knows
@@ -34,7 +35,7 @@ constexpr u64 ptlWindowOrg = 0x134;
 constexpr u64 szlWindowExt = 0x13c;
 constexpr u64 ptlViewportOrg = 0x144;
 constexpr u64 szlViewportExt = 0x14c;
-constexpr u64 flXform = 0x154;  // 0xe000: the matrix above is out of date
+constexpr u64 flXform = 0x154;  // 0xe000: the matrices above are out of date; 0x10: there is none from the device
 constexpr u64 ptlBrushOrg = 0x158;
 constexpr u64 Size = 0x400;
 }  // namespace dca
@@ -67,9 +68,12 @@ inline Rect from_surface(const Dc& d, const Rect& r) {
     return Rect{d.axis() - r.right, r.top - d.org_y, d.axis() - r.left, r.bottom - d.org_y};
 }
 inline i32 pixel_x(const Dc& d, i32 x) { return d.mirrored() ? d.axis() - 1 - x : d.org_x + x; }
-// A closed polygon, and an ellipse or rounded rectangle as one.
+// A closed polygon, or n of them, with so many points each; and an ellipse or rounded rectangle as one.
 Rects polygon_rects(const std::vector<Point>& v);
+Rects polygon_rects(const Point* p, const u32* counts, u32 n, bool winding);
 std::vector<Point> ellipse_points(const Rect& r, i32 round_w, i32 round_h);
+
+u64 new_region(Rects r);
 
 // Works out the matrix gdi32 maps points with, from the DC's origins and world transform.
 void update_matrix(Dc& d);
@@ -87,18 +91,24 @@ void draw_line(Dc& d, i32 x0, i32 y0, i32 x1, i32 y1, u32 pixel);
 // Copies or combines a source rectangle (null: none), stretching. op: a pixel function of
 // (source, destination) in place of the raster operation.
 using PixelOp = std::function<u32(u32, u32)>;
+using RowOp = void (*)(u32* dst, const u32* src, i32 n, u64 ctx);
 void blit(Dc& dst, i32 x, i32 y, i32 cx, i32 cy, Dc* src, i32 xs, i32 ys, i32 cxs, i32 cys, u32 rop,
-          const PixelOp* op = nullptr);
+          const PixelOp* op = nullptr, RowOp row_op = nullptr, u64 row_ctx = 0);
 // Puts `from` of a program's finished frame at `to`, stretched as needed. rgba: red comes first.
 void put_frame(Dc& dst, const Rect& to, Bitmap& frame, const Rect& from, bool rgba);
 // The pixels of a DIB: BITMAPINFO (or BITMAPCOREINFO) and bits, all of them or some rows.
 std::shared_ptr<Bitmap> dib_decode(u64 info, u64 bits, u32 usage, i32 rows = -1);
+// An empty DIB section with the format and the colours of another one; null if there is no memory.
+std::shared_ptr<Bitmap> dib_like(const Bitmap& from, i32 width, i32 height);
 // Draws text with the DC's font at a device position (pen at the left of the baseline).
 // Returns the advance.
 i32 draw_text(Dc& d, FontInstance& f, i32 x, i32 baseline, const char16_t* s, size_t n, u32 pixel,
               const i32* dx = nullptr, bool glyphs = false,
               const i32* dy = nullptr);
-// The world transform's scale: 1, 1 with a rotation or a mirror, which are not drawn.
+// Where text goes that does not run from left to right, by its font or the world transform: what a pixel along the line and one
+// down from it are on the surface. False for upright text.
+bool text_turn(const Dc& d, float turn[4]);
+// The world transform's scale: 1, 1 with a rotation or a mirror, which only text follows.
 void world_scale(const Dc& d, float& x, float& y);
 std::shared_ptr<FontInstance> dc_font(Dc& d, float scale = 1);
 i32 text_width(FontInstance& f, const char16_t* s, size_t n, bool glyphs = false);
@@ -120,6 +130,7 @@ struct Painter {
     Rect place(const Rect& r) const { return flip ? Rect{axis - r.right, r.top, axis - r.left, r.bottom} : r; }
     Painter(u32* pixels, i32 width, i32 height, const Rect& clip);  // any picture, such as the screen
     Dc d;
+    u32 at(i32 x, i32 y) const;  // the color there now, 0 outside
     void fill(const Rect& r, u32 pixel);
     void fill(const Rect& r, u32 pixel, const Rect& clip);
     void text(const Rect& clip, i32 x, i32 y, const std::u16string& s, u32 pixel, bool bold = false);

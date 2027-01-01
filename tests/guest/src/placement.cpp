@@ -68,6 +68,43 @@ int main() {
     GetWindowRect(w, &is);
     printf("the least size: %ldx%ld\n", is.right - is.left, is.bottom - is.top);
     SystemParametersInfoW(SPI_SETWORKAREA, 0, &before, 0);
+    const int cx = GetSystemMetrics(SM_CXSCREEN), cy = GetSystemMetrics(SM_CYSCREEN);
+    for (int i = 0; i < 3; ++i) {  // a dialog that does not fit where a program puts it, one above the screen, and one that is hidden like that
+        const int x = i == 2 ? -20000 : cx - 100, y = i == 2 ? -20000 : i ? -50 : cy - 60;
+        HWND d = CreateWindowExW(0, L"placement", L"dialog", WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, 300, 200, 0, 0, c.hInstance, 0);
+        ShowWindow(d, SW_SHOW);
+        GetWindowRect(d, &is);
+        printf("a dialog: %s, %ldx%ld\n", is.left == cx - 300 && is.top == (i ? 0 : cy - 200) ? "moved into sight" : is.left == x && is.top == y ? "as placed" : "elsewhere",
+               is.right - is.left, is.bottom - is.top);
+        DestroyWindow(d);
+    }
+    HWND a = CreateWindowExW(0, L"placement", L"a", WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, 0, 0, c.hInstance, 0), b = CreateWindowExW(0, L"placement", L"b", WS_OVERLAPPEDWINDOW, 9, 9, 200, 200, 0, 0, c.hInstance, 0);
+    ShowWindow(a, SW_SHOW);
+    ShowWindow(b, SW_SHOW);
+    printf("shown: %s", GetActiveWindow() == b ? "active" : "not active");
+    ShowWindow(a, SW_SHOW);
+    printf(", shown again: %s\n", GetActiveWindow() == a ? "active" : "not active");
+    DestroyWindow(b);
+    DestroyWindow(a);
+    HWND made[3];  // a window, a pop-up (a tooltip is made like that) and another window, all without a place and a size
+    RECT at[3];
+    for (int i = 0; i < 3; ++i) {
+        made[i] = CreateWindowExW(0, L"placement", L"", i == 1 ? WS_POPUP : WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, 0, 0, c.hInstance, 0);
+        GetWindowRect(made[i], &at[i]);
+    }
+    printf("a pop-up made without a place and a size: %ld,%ld %ldx%ld\n", at[1].left, at[1].top, at[1].right - at[1].left, at[1].bottom - at[1].top);
+    printf("windows made without a place and a size: %s\n", at[0].right - at[0].left > 400 && at[2].left != at[0].left && at[2].right - at[2].left == at[0].right - at[0].left ? "large, at different places" : "otherwise");
+    for (HWND k : made) DestroyWindow(k);
+    WNDCLASSW t = {0, DefWindowProcW, 0, 0, GetModuleHandleW(0), 0, 0, 0, 0, L"Shell_TrayWnd"};
+    RegisterClassW(&t);
+    HWND bar = CreateWindowExW(WS_EX_TOOLWINDOW, L"Shell_TrayWnd", L"", WS_POPUP, 0, 0, 10, 10, 0, 0, c.hInstance, 0);
+    ShowWindow(w, SW_MINIMIZE);
+    GetWindowRect(w, &is);
+    printf("minimized with a taskbar: %ld,%ld\n", is.left, is.top);
+    ShowWindow(w, SW_RESTORE);
+    GetWindowRect(w, &is);
+    printf("back in sight: %s\n", is.left >= 0 && is.top >= 0 ? "yes" : "no");
+    DestroyWindow(bar);
     printf("the same %d times, different %d times, sizes heard: %s\n", g_same, g_other, g_sizes >= 3 ? "yes" : "no");
     return g_other;
 }

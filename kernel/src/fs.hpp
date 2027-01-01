@@ -12,11 +12,15 @@
 
 namespace pn {
 
+const std::string& host_name();  // the system below: Android, Linux or Mac; at most 7 letters
+
 void fs_init(const std::string& root);
 void fs_reset();
 void fs_prewarm_system_dirs();
 void file_prewarm_xattr(const std::string& root);
 const std::string& fs_root();
+// The name as the folder `dir` of the host has it, whatever the case of its letters: one, or none. False if that takes a look at all.
+bool entry_named(const std::string& dir, const std::string& name, std::vector<std::string>& found);
 
 struct Volume {
     char16_t letter;
@@ -52,6 +56,8 @@ struct ResolvedPath {
 // If out.exists, info receives the metadata of the resolved host file.
 // Resolves an NT path. Returns OBJECT_PATH_SYNTAX_BAD / OBJECT_PATH_NOT_FOUND on failure.
 NTSTATUS resolve_nt_path(const std::u16string& nt, ResolvedPath& out, struct stat* info = nullptr);
+// Makes a folder and those it is in, if they are not there in any case.
+void make_folders(const std::u16string& nt);
 #if defined(__APPLE__)
 // Fast zero-syscall NT-to-host ASCII path conversion for normal "\??\X:\a\b" or "X:\a\b" paths
 // (at least one component after X:\, pure ASCII, no "."/"..", not C:\...\*.dll).
@@ -82,5 +88,9 @@ std::string follow_links(std::string host);  // the path without any of these li
 std::u16string host_to_dos(const std::string& host);
 // \??\C:\... form of a DOS path.
 inline std::u16string dos_to_nt(const std::u16string& dos) { return u"\\??\\" + dos; }
+// A file's time as Windows counts it.
+inline u64 nt_time(const timespec& ts) {
+    return static_cast<u64>(ts.tv_sec) * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull;
+}
 
 }  // namespace pn

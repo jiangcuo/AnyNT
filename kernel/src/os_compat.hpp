@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <string>
 
 #include <fcntl.h>
@@ -208,6 +209,17 @@ struct DarwinTidState {
     std::atomic<u32> next_slot{1};
     std::atomic<pthread_t> slot_threads[kMaxSlots]{};
     std::atomic<bool> atfork_installed{false};
+    std::atomic<bool> key_created{false};
+    pthread_key_t slot_key{};
+
+    static void on_thread_exit(void* val) {
+        const uintptr_t slot = reinterpret_cast<uintptr_t>(val);
+        if (slot == 0 || slot >= kMaxSlots) return;
+        auto& st = instance();
+        if (st.owner_pid.load(std::memory_order_acquire) != ::getpid()) return;
+        pthread_t self = ::pthread_self();
+        st.slot_threads[slot].compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+    }
 
     static void on_fork_child() {
         auto& st = instance();
@@ -223,14 +235,22 @@ struct DarwinTidState {
         return s;
     }
 
-    void ensure_atfork() {
+    void ensure_init() {
         if (!atfork_installed.exchange(true, std::memory_order_acq_rel)) {
             ::pthread_atfork(nullptr, nullptr, &on_fork_child);
+        }
+        if (!key_created.load(std::memory_order_acquire)) {
+            static std::mutex key_mu;
+            std::lock_guard<std::mutex> lk(key_mu);
+            if (!key_created.load(std::memory_order_relaxed)) {
+                ::pthread_key_create(&slot_key, &on_thread_exit);
+                key_created.store(true, std::memory_order_release);
+            }
         }
     }
 
     u32 alloc_slot(pid_t pid) {
-        ensure_atfork();
+        ensure_init();
         pid_t expected = owner_pid.load(std::memory_order_acquire);
         if (expected != pid) {
             if (owner_pid.compare_exchange_strong(expected, pid, std::memory_order_acq_rel)) {
@@ -240,11 +260,26 @@ struct DarwinTidState {
                 }
             }
         }
-        for (;;) {
+        pthread_t self = ::pthread_self();
+        // Probe for an unoccupied slot so wrap-around past 2047 threads NEVER steals
+        // slot 1 (main thread) or any other live thread's slot.
+        for (u32 tries = 0; tries < kMaxSlots * 2u; ++tries) {
             u32 s = next_slot.fetch_add(1, std::memory_order_relaxed);
             u32 slot = s & 0x7FFu;
             if (slot == 0) continue;  // Never assign slot 0 so tid != 0 and main gets slot 1
-            slot_threads[slot].store(::pthread_self(), std::memory_order_release);
+            pthread_t empty = nullptr;
+            if (slot_threads[slot].compare_exchange_strong(empty, self, std::memory_order_acq_rel)) {
+                ::pthread_setspecific(slot_key, reinterpret_cast<void*>(static_cast<uintptr_t>(slot)));
+                return slot;
+            }
+        }
+        // Fallback only if >=2047 live threads exist simultaneously: never overwrite slot 1 (main).
+        for (;;) {
+            u32 s = next_slot.fetch_add(1, std::memory_order_relaxed);
+            u32 slot = s & 0x7FFu;
+            if (slot <= 1u) continue;
+            slot_threads[slot].store(self, std::memory_order_release);
+            ::pthread_setspecific(slot_key, reinterpret_cast<void*>(static_cast<uintptr_t>(slot)));
             return slot;
         }
     }

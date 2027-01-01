@@ -4,13 +4,17 @@
 
 #include <shellapi.h>
 
+#include <atomic>
+#include <map>
+#include <mutex>
 #include <string>
+#include <tuple>
 
 #include "texts.hpp"
 
 namespace ui {
 
-static int g_dpi = 96;
+static std::atomic<int> g_dpi{96};
 static LOGFONTW g_base;
 
 COLORREF kBar, kPanel, kBorder, kHover, kActive, kField, kText, kFaint, kAccent, kAlert;
@@ -46,6 +50,26 @@ void load_theme() {
     }
 }
 
+HMENU popup_menu() {
+    HMENU menu = CreatePopupMenu();
+    if (GetRValue(kText) < 128) return menu;
+    static const HBRUSH dark = CreateSolidBrush(RGB(43, 43, 43));  // as Windows' own dark menus are
+    MENUINFO info{};
+    info.cbSize = sizeof info;
+    info.fMask = MIM_BACKGROUND;
+    info.hbrBack = dark;
+    SetMenuInfo(menu, &info);
+    return menu;
+}
+
+void refresh_dpi() {
+    HDC screen = GetDC(nullptr);
+    if (!screen) return;
+    int dpi = GetDeviceCaps(screen, LOGPIXELSX);
+    ReleaseDC(nullptr, screen);
+    if (dpi > 0) g_dpi = dpi;
+}
+
 void init() {
     load_theme();
     g_dpi = static_cast<int>(GetDpiForSystem());
@@ -58,21 +82,22 @@ void init() {
 int px(int v) { return MulDiv(v, g_dpi, 96); }
 
 static HFONT cached(int size, bool bold, bool symbol) {
-    struct Entry { int size; bool bold, symbol; HFONT font; };
-    static Entry all[16];
-    static int count;
-    for (int i = 0; i < count; i++)
-        if (all[i].size == size && all[i].bold == bold && all[i].symbol == symbol) return all[i].font;
+    // Controls may still hold fonts from another scale. Reuse them by pixel height.
+    static std::map<std::tuple<int, bool, bool>, HFONT> all;
+    static std::mutex lock;
+    const int height = px(size);
+    std::lock_guard guard(lock);
+    HFONT &font = all[{height, bold, symbol}];
+    if (font) return font;
     LOGFONTW f = g_base;
-    f.lfHeight = -px(size);
+    f.lfHeight = -height;
     f.lfWeight = bold ? FW_BOLD : FW_NORMAL;
     if (symbol) {
         f.lfCharSet = DEFAULT_CHARSET;
         lstrcpyW(f.lfFaceName, L"Segoe Fluent Icons");
     }
-    HFONT made = CreateFontIndirectW(&f);
-    if (count < 16) all[count++] = {size, bold, symbol, made};
-    return made;
+    font = CreateFontIndirectW(&f);
+    return font;
 }
 
 HFONT font(int size, bool bold) { return cached(size, bold, false); }
@@ -99,6 +124,7 @@ const wchar_t *word(Word w) {
         {L"Taskbar.dll", 602, L"Power"},
         {L"Taskbar.dll", 11100, L"Task Switching"},
         {L"sendmail.dll", 21, L"Desktop (create shortcut)"},
+        {L"Taskbar.dll", 543, L"Show hidden icons"},
         {L"", 0, L"PocketNT menu"},
     };
     static std::wstring have[static_cast<int>(Word::Count)];
@@ -184,7 +210,7 @@ void run_dialog(HWND owner) {
     if (t) CloseHandle(t);
 }
 
-void end_session(bool restart) {
+HANDLE end_session(bool restart) {
     HANDLE t = CreateThread(nullptr, 0, [](void *restart) -> DWORD {
         // A program that has something to save says no, and asks its user.
         HWND no = nullptr;
@@ -213,7 +239,7 @@ void end_session(bool restart) {
         if (end) reinterpret_cast<Shutdown>(reinterpret_cast<void *>(end))(restart ? 1 : 2);
         return 0;
     }, reinterpret_cast<void *>(static_cast<INT_PTR>(restart)), 0, nullptr);
-    if (t) CloseHandle(t);
+    return t;
 }
 
 }

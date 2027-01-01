@@ -19,7 +19,7 @@ constexpr u32 FILE_DELETE_ON_CLOSE = 0x1000;
 constexpr u32 FILE_OPEN_FOR_BACKUP_INTENT = 0x4000;
 constexpr u32 FILE_OPEN_REPARSE_POINT = 0x200000;
 
-enum class Device : u8 { Disk, Null, Pipe, Console, Random, Ksec, Afd, Nsi, Mount, CmNotify, Pcw, ConDrv, Sound, Android, Mmcss, Redirector };
+enum class Device : u8 { Disk, Null, Pipe, Console, Random, Ksec, Afd, Nsi, Mount, CmApi, CmNotify, DevQuery, Pcw, ConDrv, Sound, Android, Mmcss, Redirector, Filters, Pad, Packets };
 
 struct Call;
 struct PipeInstance;
@@ -47,6 +47,7 @@ struct File : Object {
     std::shared_ptr<PipeInstance> pipe;  // the server end of a named pipe instance
     bool messages = false;               // a pipe that keeps messages apart
     bool read_messages = false;          // ... and shows it to who reads from this end
+    bool no_wait = false;                // PIPE_NOWAIT: calls at this end of the pipe return at once
     std::string rest;                    // of a message that did not fit
 
     std::shared_ptr<Endpoint> sock;      // nt/afd.cpp
@@ -121,5 +122,9 @@ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::sha
 bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& s);
 std::string pipe_encode(const File& f, int& channel);  // for a child that inherits it; what to send in place of the descriptor, or -1
 void pipe_decode(File& f, const std::string& s);
+std::string pipe_security(const File& f);  // the descriptor of its name, for all its instances and clients; empty: none was given
+bool set_pipe_security(const File& f, const std::string& descriptor);  // false: it is no pipe with a name
+std::string new_security(u64 descriptor);  // what a new object gets that its maker gave this descriptor
+std::u16string pipe_name(const File& f);  // from the backslash on, which is all that an anonymous one has
 
 }  // namespace pn

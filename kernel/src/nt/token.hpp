@@ -3,12 +3,13 @@
 #pragma once
 #include <initializer_list>
 #include <memory>
+#include <string>
 
 #include "../object.hpp"
 
 namespace pn {
 
-enum class Account : u8 { User, System, LocalService, NetworkService };
+enum class Account : u8 { User, System, LocalService, NetworkService, Anonymous };
 
 struct Token : Object {
     Token() : Object(ObjType::Token) {}
@@ -21,9 +22,14 @@ struct Token : Object {
     bool bare = false;     // of the privileges only SeChangeNotify is left
     u8 trust = 0;          // integrity: 0 the account's own (high, or system), 1 medium, 2 low, 3 untrusted
     u32 logon = 0;    // whose groups it has: a record of its logon, 0 for the account's usual ones
+    std::u16string package;         // full package name, empty for an unpackaged program
+    std::u16string package_app_id;  // Application Id from AppxManifest.xml, defaults to "App"
+    std::u16string package_family;  // package family name (Name_PublisherId)
     u64 id = 0;
 };
 
+std::u16string package_name(const std::u16string& path);
+void set_token_package(Token& token, const std::u16string& path);
 std::shared_ptr<Token> make_token(u64 state);
 // The parts that travel to another process, as one number.
 u64 token_state(Object* token);
@@ -42,9 +48,10 @@ void set_thread_token(Thread& th, std::shared_ptr<Object> tok);
 // What a security descriptor allows a token. generic: what the generic rights to read, write, execute and
 // everything mean for the type of the object.
 u32 generic_rights(u32 mask, const u32* generic);
-// The rights that opening a file or pipe with this mask gives.
+// The rights that opening a file or pipe, or a registry key, with this mask gives.
 u32 file_rights(u32 mask);
-u32 allowed_access(u64 sd, const Token& who, const u32* generic);
+u32 key_rights(u32 mask);
+u32 allowed_access(u64 sd, const Token& who, const u32* generic, u64 self = 0);
 
 u32 write_sid(u64 at, u8 authority, std::initializer_list<u32> subs);
 u32 write_account_sid(u64 at, Account a);

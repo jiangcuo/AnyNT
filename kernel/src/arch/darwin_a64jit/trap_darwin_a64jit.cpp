@@ -27,6 +27,7 @@
 
 #include "../../boot.hpp"
 #include "../../console.hpp"
+#include "../../counter.hpp"
 #include "../../file.hpp"
 #include "../../image.hpp"
 #include "../../ke.hpp"
@@ -107,6 +108,11 @@ void vm_notify_unmap(u64 addr, u64 size) {
 void vm_notify_invalidate(u64 addr, u64 size) {
     if (!size) return;
     a64jit_invalidate_range(addr, static_cast<size_t>(size));
+}
+
+void vm_notify_zero(u64 addr, u64 size) {
+    if (!size) return;
+    a64jit_vm_zero(addr, static_cast<size_t>(size));
 }
 
 void vm_notify_set_kusd(void* rw) {
@@ -270,7 +276,7 @@ static void to_emulator(TrapContext* uc) {
     uc->pc = g_ntdll.KiUserEmulationDispatcher;
 }
 
-bool deliver_apc(TrapContext* uc, u32 status_for_x0) {
+bool deliver_apc(TrapContext* uc, u64 status_for_x0) {
     Thread* th = t_self;
     if (!th || !uc || !g_ntdll.KiUserApcDispatcher) return false;
     Apc apc;
@@ -309,8 +315,10 @@ StackGrowth grow_stack(u64 addr) {
         const u64 base = get(0x08, 0x04), limit = get(0x10, 0x08);
         const u64 guaranteed = wow ? *gp<u32>(teb + 0xF78) : *gp<u64>(teb + 0x1748);
         MemInfo m;
-        if (page >= limit || limit > base || !as.query(page, m)) continue;
+        if (page >= base || limit > base || !as.query(page, m)) continue;
         const u64 lowest = m.AllocationBase;
+        const u64 guard = std::max<u64>(3 * kPage, align_up(guaranteed, kPage) + kPage);
+        const u64 floor = lowest + kPage;
         if (!as.query(limit, m) || m.AllocationBase != lowest || !as.clear_guard(page)) continue;
         auto commit = [&](u64 from, u64 to, u32 prot) {
             u64 size = to - from;
@@ -321,8 +329,6 @@ StackGrowth grow_stack(u64 addr) {
             else *gp<u64>(teb + 0x10) = v;
         };
         if (!commit(page + kPage, limit, PAGE_READWRITE)) return StackGrowth::None;
-        const u64 guard = std::max<u64>(3 * kPage, align_up(guaranteed, kPage) + kPage);
-        const u64 floor = lowest + kPage;
         if (page < floor + guard) {
             commit(floor, page, PAGE_READWRITE);
             set_limit(std::min(floor, page));
@@ -335,17 +341,98 @@ StackGrowth grow_stack(u64 addr) {
     return StackGrowth::None;
 }
 
+static bool run_unaligned(TrapContext* uc) {
+    const u64 pc = uc->pc;
+    if (!AddressSpace::get().readable(pc, 4)) return false;
+    u32 w = 0;
+    if (!vm_copy_from_guest(&w, pc, 4)) return false;
+    const u32 size = w >> 30, n = (w >> 5) & 31u, t = w & 31u;
+    i64 off = 0;
+    bool load = false, is_signed = false, wide = true;
+    bool is_atomic = false, is_cas = false;
+    u32 atomic_op = 0, atomic_s = 0;
+    if ((w & 0x3FBFFC00u) == 0x089FFC00u) {  // STLR, LDAR
+        load = ((w >> 22) & 1u) != 0;
+    } else if ((w & 0x3FFFFC00u) == 0x38BFC000u) {  // LDAPR
+        load = true;
+    } else if ((w & 0x3F200C00u) == 0x19000000u) {  // STLUR, LDAPUR and sign-extending variants
+        const u32 opc = (w >> 22) & 3u;
+        if (opc == 3u && size > 1u) return false;
+        if (opc == 2u && size == 3u) return false;
+        load = opc != 0u;
+        is_signed = opc > 1u;
+        wide = opc != 3u;
+        off = static_cast<i64>(static_cast<u64>((w >> 12) & 0x1FFu) << 55) >> 55;
+    } else if ((w & 0x3F207C00u) == 0x08207C00u && ((w >> 23) & 1u)) {  // CAS (not CASP)
+        is_atomic = true;
+        is_cas = true;
+        atomic_s = (w >> 16) & 31u;
+    } else if ((w & 0x3F200C00u) == 0x38200000u) {  // LDADD/LDCLR/LDEOR/LDSET/SWP
+        atomic_op = (w >> 12) & 0xFu;
+        if (atomic_op > 3u && atomic_op != 8u) return false;
+        is_atomic = true;
+        atomic_s = (w >> 16) & 31u;
+    } else {
+        return false;
+    }
+
+    const u64 base = (n == 31u) ? uc->sp : uc->x[n];
+    const u64 at = base + static_cast<u64>(off);
+    const u64 bytes = 1ull << size;
+    auto& as = AddressSpace::get();
+    if (is_atomic) {
+        if (!as.writable(at, bytes)) return false;
+        const u64 mask = ~0ull >> (64u - 8u * bytes);
+        const u64 sv = (atomic_s == 31u) ? 0ull : (uc->x[atomic_s] & mask);
+        const u64 tv = (t == 31u) ? 0ull : (uc->x[t] & mask);
+        u64 was = 0;
+        {
+            SplitLock lock;
+            if (!vm_copy_from_guest(&was, at, static_cast<size_t>(bytes))) return false;
+            was &= mask;
+            const u64 now = is_cas
+                                ? (was == sv ? tv : was)
+                                : (atomic_op == 0u ? (was + sv) & mask
+                                   : atomic_op == 1u ? (was & ~sv)
+                                   : atomic_op == 2u ? (was ^ sv)
+                                   : atomic_op == 3u ? (was | sv)
+                                                     : sv);
+            if (!vm_copy_to_guest(at, &now, static_cast<size_t>(bytes))) return false;
+        }
+        const u32 dst = is_cas ? atomic_s : t;
+        if (dst != 31u) uc->x[dst] = was;
+        uc->pc += 4;
+        return true;
+    }
+
+    if (load ? !as.readable(at, bytes) : !as.writable(at, bytes)) return false;
+    u64 v = 0;
+    if (load) {
+        if (!vm_copy_from_guest(&v, at, static_cast<size_t>(bytes))) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (is_signed) v = static_cast<u64>(static_cast<i64>(v << (64u - 8u * bytes)) >> (64u - 8u * bytes));
+        if (!wide) v = static_cast<u32>(v);
+        if (t != 31u) uc->x[t] = v;
+    } else {
+        if (t != 31u) v = uc->x[t];
+        std::atomic_thread_fence(std::memory_order_release);
+        if (!vm_copy_to_guest(at, &v, static_cast<size_t>(bytes))) return false;
+    }
+    uc->pc += 4;
+    return true;
+}
+
 static bool run_split_lock(TrapContext* uc, u32 size) {
     const u64 at = uc->x[0];
     const u64 bytes = 1ull << size;
     if (!AddressSpace::get().writable(at, bytes)) return false;
     u64 old = 0;
     SplitLock lock;
-    std::memcpy(&old, gp<void>(at), bytes);
+    if (!vm_copy_from_guest(&old, at, static_cast<size_t>(bytes))) return false;
     const u64 mask = ~0ull >> (64 - 8 * bytes);
     const bool differs = uc->x[1] == 1 && old != (uc->x[3] & mask);
     const u64 now = uc->x[1] == 1 ? uc->x[2] : ((old & ~uc->x[4]) ^ uc->x[3]) + uc->x[2];
-    if (!differs) std::memcpy(gp<void>(at), &now, bytes);
+    if (!differs && !vm_copy_to_guest(at, &now, static_cast<size_t>(bytes))) return false;
     uc->x[0] = uc->x[1] == 2 ? (now & mask) : old;
     uc->pc += 4;
     return true;
@@ -376,6 +463,7 @@ static bool emulate_sysreg_fallback(TrapContext* uc) {
             value = performance_counter();
             break;
         case 0x5F00:  // CNTFRQ_EL0
+        case 0x4708:  // CNTKCTL_EL1 replacement (counter.hpp)
             value = counter_frequency();
             break;
         case 0x4212:  // CurrentEL (op0=3, op1=0, CRn=4, CRm=2, op2=2)
@@ -541,7 +629,11 @@ void register_thread(const std::shared_ptr<Thread>& th) {
 
 void unregister_thread(Thread* th) {
     std::lock_guard lk(g_threads_mu);
-    g_threads.erase(th->tid);
+    auto it = g_threads.find(th->tid);
+    if (it != g_threads.end()) {
+        auto cur = it->second.lock();
+        if (!cur || cur.get() == th) g_threads.erase(it);
+    }
 }
 
 std::shared_ptr<Thread> find_thread(u64 tid) {
@@ -644,10 +736,16 @@ static u32* doorbell(const Thread& th) {
 }
 
 static bool translating(const Thread& th, const TrapContext* uc) {
-    if (!doorbell(th) || !ec_native(uc->pc)) return false;
+    if (!uc || !doorbell(th) || !ec_native(uc->pc)) return false;
     auto ours = [](u64 at) { return at >= g_translator && at < g_translator_end; };
     const bool entering = uc->pc - g_ntdll.KiUserEmulationDispatcher < 0x40;
-    return *gp<u8>(*gp<u64>(th.teb + kTebChpeV2CpuAreaInfo)) || entering || ours(uc->pc) || ours(uc->x[30]);
+    const u64 area = *gp<u64>(th.teb + kTebChpeV2CpuAreaInfo);
+    const bool its_stack = uc->sp >= *gp<u64>(area + 0x10) && uc->sp < *gp<u64>(area + 8);
+    return *gp<u8>(area) || entering || its_stack || ours(uc->pc) || ours(uc->x[30]);
+}
+
+bool ends_in_call(const Thread& th) {
+    return th.ending && !translating(th, th.in_call.load(std::memory_order_acquire));
 }
 
 static void obey(Thread* th, TrapContext* uc, bool* modified = nullptr) {
@@ -659,9 +757,13 @@ static void obey(Thread* th, TrapContext* uc, bool* modified = nullptr) {
             context_to_uc(ctx, uc);
             if (modified) *modified = true;
         }
-        if (translating(*th, uc) && ++th->rings < (th->ending ? 80 : 500)) {
-            __atomic_store_n(doorbell(*th), 1, __ATOMIC_SEQ_CST);
-            return;
+        if (translating(*th, uc)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (th->rung == decltype(now){}) th->rung = now;
+            if (now - th->rung < std::chrono::milliseconds(500)) {
+                __atomic_store_n(doorbell(*th), 1, __ATOMIC_SEQ_CST);
+                return;
+            }
         }
         th->halted = uc;
         wait_cv().notify_all();
@@ -675,14 +777,15 @@ static void obey(Thread* th, TrapContext* uc, bool* modified = nullptr) {
             if (modified) *modified = true;
         }
         if (u32* bell = doorbell(*th); bell && *bell) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
-        th->rings = 0;
+        th->rung = {};
         update_control(*th);
     }
     if (th->ending) exit_current_thread(th->ending_status);
 }
 
 static bool stop_thread(Thread& th, std::unique_lock<std::mutex>& lk, int ms) {
-    for (int i = 0; i < ms; ++i) {
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+         std::chrono::steady_clock::now() < end;) {
         const TrapContext* call = th.in_call.load(std::memory_order_acquire);
         if (th.exited || th.halted || (call && !translating(th, call)) || !th.started) return true;
         if (u32* bell = doorbell(th)) __atomic_store_n(bell, 1, __ATOMIC_SEQ_CST);
@@ -706,14 +809,19 @@ NTSTATUS suspend_thread(Thread& th, u32& previous) {
     return st::SUCCESS;
 }
 
+static void let_go(Thread& th) {
+    update_control(th);
+    if (u32* bell = doorbell(th); bell && !th.halted) {
+        __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
+        th.rung = {};
+    }
+    wake_waiters();
+}
+
 NTSTATUS resume_thread(Thread& th, u32& previous) {
     std::lock_guard lk(wait_mutex());
     previous = static_cast<u32>(th.suspend_count);
-    if (th.suspend_count > 0 && --th.suspend_count == 0) {
-        update_control(th);
-        if (u32* bell = doorbell(th); bell && !th.halted) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
-        wake_waiters();
-    }
+    if (th.suspend_count > 0 && --th.suspend_count == 0) let_go(th);
     return st::SUCCESS;
 }
 
@@ -736,11 +844,7 @@ NTSTATUS thread_context(Thread& th, Context& out) {
         update_control(th);
     }
     const bool ok = stop_thread(th, lk, 1000) && current_context(th, out);
-    if (running && --th.suspend_count == 0) {
-        update_control(th);
-        if (u32* bell = doorbell(th); bell && !th.halted) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
-        wake_waiters();
-    }
+    if (running && --th.suspend_count == 0) let_go(th);
     return ok ? st::SUCCESS : st::UNSUCCESSFUL;
 }
 
@@ -766,8 +870,14 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
     th->ending_status = status;
     update_control(*th);
     wake_waiters();
-    for (int i = 0; i < 100 && !th->exited; ++i) {
-        if (!th->in_call.load(std::memory_order_acquire)) {
+    const auto began = std::chrono::steady_clock::now();
+    while (!th->exited) {
+        const auto waited = std::chrono::steady_clock::now() - began;
+        const TrapContext* call = th->in_call.load(std::memory_order_acquire);
+        if (waited >= std::chrono::seconds(1) ||
+            (waited >= std::chrono::milliseconds(100) && call && !translating(*th, call)))
+            break;
+        if (!call) {
             const u32 htid = th->host_tid ? th->host_tid : static_cast<u32>(th->tid / 8);
             host_tkill(htid, SIGUSR1);
         }
@@ -868,6 +978,9 @@ static int on_jit_exception(a64jit_thread_t* jt,
     if (code == A64JIT_STATUS_ACCESS_VIOLATION) {
         const StackGrowth grown = grow_stack(fault_addr);
         if (grown == StackGrowth::Done) return A64JIT_EXC_CONTINUE;
+        if (grown == StackGrowth::None && is_write && AddressSpace::get().cow_fault(fault_addr)) {
+            return A64JIT_EXC_CONTINUE;
+        }
         if (grown == StackGrowth::None && AddressSpace::get().commit_extended_view(fault_addr)) {
             return A64JIT_EXC_CONTINUE;
         }
@@ -914,6 +1027,10 @@ static int on_jit_exception(a64jit_thread_t* jt,
     }
 
     if (code == A64JIT_STATUS_DATATYPE_MISALIGNMENT) {
+        if ((g_ec || g_wow) && run_unaligned(regs)) {
+            tell_translator(regs);
+            return A64JIT_EXC_CONTINUE;
+        }
         ExceptionRecord rec{};
         rec.ExceptionCode = st::DATATYPE_MISALIGNMENT;
         rec.ExceptionAddress = pc;
@@ -1076,7 +1193,7 @@ static bool pass_over_host(mcontext_t mc, u64 addr) {
     const bool vector = ((w >> 26) & 1u) != 0;
     i64 step = 0;
     bool load = false;
-    u32 t2 = 31u;
+    u32 t2 = 31u, registers = 1u;
     bool pair = false;
 
     if ((w & 0xFFFFFFE0u) == 0xD50B7420u) {
@@ -1100,12 +1217,25 @@ static bool pass_over_host(mcontext_t mc, u64 addr) {
         }
     } else if ((w & 0x3FBFFC00u) == 0x089FFC00u) {
         load = ((w >> 22) & 1u) != 0;
+    } else if ((w & 0xBE000000u) == 0x0C000000u) {  // LD1..LD4 / ST1..ST4
+        load = ((w >> 22) & 1u) != 0;
+        const u32 op = (w >> 12) & 15u, wide = (w >> 30) & 1u, rm = (w >> 16) & 31u;
+        u32 bytes;
+        if ((w >> 24) & 1u) {
+            const u32 kind = op >> 2, unit = (w >> 10) & 3u;
+            registers = (((op >> 1) & 1u) << 1 | ((w >> 21) & 1u)) + 1u;
+            bytes = registers << (kind == 3u ? unit : (kind == 2u && (unit & 1u)) ? 3u : kind);
+        } else {
+            registers = op == 7u ? 1u : (op == 8u || op == 10u) ? 2u : (op == 4u || op == 6u) ? 3u : 4u;
+            bytes = registers * (8u << wide);
+        }
+        if ((w >> 23) & 1u) step = rm == 31u ? static_cast<i64>(bytes) : static_cast<i64>(darwin_mc_get_gpr_sp(mc, rm));
     } else {
         return false;
     }
 
     if (load && vector) {
-        mc->__ns.__v[t] = 0;
+        for (u32 i = 0; i < registers; ++i) mc->__ns.__v[(t + i) & 31u] = 0;
         if (pair) mc->__ns.__v[t2] = 0;
     } else if (load) {
         if (t != 31u) darwin_mc_set_gpr(mc, t, 0);
@@ -1132,8 +1262,10 @@ static void on_host_fault(int sig, siginfo_t* si, void* ucv) {
         const u64 far = host_to_guest_va(raw_far);
         const StackGrowth grown = grow_stack(far);
         if (grown == StackGrowth::Done || grown == StackGrowth::Overflow) return;
+        const bool host_is_write = ((mc->__es.__esr >> 6) & 1u) != 0;
+        if (host_is_write && AddressSpace::get().cow_fault(far)) return;
         if (AddressSpace::get().commit_extended_view(far)) return;
-        if (AddressSpace::get().classify_fault(far, ((mc->__es.__esr >> 6) & 1u) != 0, false) ==
+        if (AddressSpace::get().classify_fault(far, host_is_write, false) ==
             AccessFault::CleanCode) {
             about_to_write(far, 1);
             return;
@@ -1163,15 +1295,16 @@ static void on_stop_signal(int, siginfo_t*, void* ucv) {
     Thread* th = t_self;
     if (!th || !th->control.load(std::memory_order_acquire)) return;
 
+    const bool ending = th->ending;
     a64jit_regs_t regs{};
-    if (!a64jit_signal_try_extract_regs(ucv, &regs)) return;
+    if (!a64jit_signal_try_extract_regs(ucv, &regs, ending)) return;
 
     bool modified = false;
     a64jit_thread_t* jt = th->jit_thread;
     if (jt) jt->in_guest = 0;
-    obey(th, &regs, &modified);
+    obey(th, &regs, ending ? nullptr : &modified);
     if (jt) jt->in_guest = 1;
-    if (modified) {
+    if (modified && !ending) {
         a64jit_signal_apply_regs(ucv, &regs);
     }
 }
@@ -1259,12 +1392,15 @@ void trap_thread_init(Thread* th) {
     init.pc = g_ntdll.LdrInitializeThunk;
 
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
+        if (th->ending) exit_current_thread(th->ending_status);
         a64jit_run(jt, &init);
     }
 
     // NtTerminateThread or clean run exit landed here.
     {
-        std::lock_guard lk(wait_mutex());
+        std::unique_lock lk(wait_mutex());
+        wait_cv().wait(lk, [&] { return th->suspend_count == 0 || th->ending; });
+        th->ending = true;
         th->jit_thread = nullptr;
         th->in_call.store(nullptr, std::memory_order_release);
         th->halted = nullptr;
@@ -1282,23 +1418,19 @@ void trap_thread_init(Thread* th) {
     power_thread_gone(*th);
     unregister_thread(th);
     ke::thread_ended(th->tid);
+    HostThread used;
+    host_thread(getpid(), th->tid, used);
+    free_thread_memory(th);
     {
         std::lock_guard lk(wait_mutex());
+        th->used = used;
+        th->ended = std::max(shown_time_100ns(), used.created);
         th->exited = true;
         wake_waiters();
     }
 
-    u64 b = th->stack_alloc, z = 0;
-    if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
-    if (g_ec) {
-        u64 area = 0;
-        {
-            std::lock_guard lk(wait_mutex());
-            area = std::exchange(*gp<u64>(th->teb + kTebChpeV2CpuAreaInfo), 0);
-        }
-        if (area) AddressSpace::get().free(area, z = 0, MEM_RELEASE);
-    }
     while (main_thread) pause();
+    t_self = nullptr;
     pthread_exit(nullptr);
 }
 
@@ -1384,8 +1516,10 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     th->start = start;
     th->param = param;
     th->suspend_count = suspended ? 1 : 0;
-    NTSTATUS s = setup_thread_memory(th.get(), reserve, commit);
-    if (!nt_success(s)) return s;
+    if (NTSTATUS s = setup_thread_memory(th.get(), reserve, commit); !nt_success(s)) {
+        free_thread_memory(th.get());
+        return s;
+    }
 
     auto si = std::make_shared<StartInfo>();
     si->th = th;
@@ -1412,6 +1546,7 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         delete arg;
+        free_thread_memory(th.get());
         return st::INSUFFICIENT_RESOURCES;
     }
 

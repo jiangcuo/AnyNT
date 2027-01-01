@@ -31,11 +31,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <list>
 #include <map>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../boot.hpp"
@@ -58,7 +60,7 @@ constexpr u32 EV_RECEIVE = 1, EV_OOB = 2, EV_SEND = 4, EV_DISCONNECT = 8, EV_ABO
 
 constexpr NTSTATUS S_PENDING = 0x103, S_CANCELLED = 0xC0000120, S_NOT_READY = 0xC00000A3, S_BUFFER_OVERFLOW = 0x80000005,
                    S_REFUSED = 0xC0000236, S_RESET = 0xC000020D, S_IO_TIMEOUT = 0xC00000B5, S_INVALID_CONNECTION = 0xC0000140,
-                   S_SHUT_DOWN = 0xC00000B0;
+                   S_SHUT_DOWN = 0xC00000B0, S_PORT_UNREACHABLE = 0xC000023F;
 
 inline u64 next_endpoint_id() {
     static std::atomic<u64> seq{1};
@@ -78,6 +80,8 @@ struct Endpoint {
     bool v6only_set = false;  // guest explicitly called setsockopt(IPPROTO_IPV6, IPV6_V6ONLY)
     bool send_closed = false, receive_closed = false;
     bool closed = false;  // the last handle is gone
+    int came_back = 0;    // the host's error for a datagram that was sent: the next receive gives it to the program
+    bool tell_refused = true;  // SIO_UDP_CONNRESET: also when nobody listens where it went
     NTSTATUS connect_status = 0;
     std::string context;  // mswsock's own
     int listed = -1;      // its row in the session's table
@@ -111,7 +115,7 @@ bool lives(i32 host_pid) { return kill(host_pid, 0) == 0 || errno == EPERM; }
 }  // namespace
 
 void Endpoint::list() {
-    if (fd < 0 || (family != AF_INET && family != AF_INET6)) return;
+    if (closed || fd < 0 || (family != AF_INET && family != AF_INET6)) return;
     ListedSocket r;
     r.pid = process().pid, r.tcp = stream(), r.listening = listening;
     socklen_t len = sizeof r.local;
@@ -180,6 +184,8 @@ struct Net {
     std::recursive_mutex mu;  // recursive: what is done under it may let go of a file for good, see afd_closed()
     std::list<std::shared_ptr<Request>> requests;
     std::vector<std::weak_ptr<Endpoint>> selects;
+    std::vector<pollfd> fds;             // what the thread is polling
+    std::condition_variable_any polled;  // it no longer is
     int wake = -1;
 #if defined(__APPLE__)
     int wake_w = -1;
@@ -310,6 +316,17 @@ void finish(Request& r, NTSTATUS s, u64 info) {  // net_mutex may be held, wait_
 
 // ---- state of a socket as events ------------------------------------------------------------
 
+void wake_net();
+
+// Nobody listens where a datagram went. Linux says so in the next call for the socket, whichever that is: a send fails then and sends
+// nothing. And until somebody was told, poll() returns at once. On Windows a receive says so, and none if the program does not want that.
+void keep_error(Endpoint& ep, int e) {
+    if (!e || (e == ECONNREFUSED && !ep.tell_refused)) return;
+    ep.came_back = e;
+    ep.select_dirty = true;
+    wake_net();  // for a receive that waits already
+}
+
 // What is true of the socket now, out of `want`.
 u32 current_events(Endpoint& ep, u32 want, NTSTATUS& status) {
     status = st::SUCCESS;
@@ -326,8 +343,17 @@ u32 current_events(Endpoint& ep, u32 want, NTSTATUS& status) {
     if (ep.connected && ep.stream()) got |= want & EV_CONNECT;
     pollfd p{ep.fd, static_cast<short>(POLLIN | POLLOUT | POLLPRI | kPollRdhup), 0};
     if (::poll(&p, 1, 0) < 0) return got;
+    if (!ep.stream() && (p.revents & (POLLERR | POLLIN))) {
+        int e = 0;
+        socklen_t len = sizeof e;
+        if (getsockopt(ep.fd, SOL_SOCKET, SO_ERROR, &e, &len) == 0 && e) {
+            keep_error(ep, e);
+            if (::poll(&p, 1, 0) < 0) return got;
+        }
+    }
+    if (ep.came_back) got |= want & EV_RECEIVE;
     if (ep.listening) {
-        if ((p.revents & POLLIN) || !ep.accepted.empty()) got |= want & EV_ACCEPT;
+        if (p.revents & POLLIN) got |= want & EV_ACCEPT;  // not those in `accepted`, which somebody is about to take
         return got;
     }
     if ((p.revents & POLLOUT) && !(p.revents & POLLERR)) got |= want & EV_SEND;
@@ -417,21 +443,27 @@ u32 kq_events_of(Endpoint& ep, u32 want, const KqReady& ri, NTSTATUS& status) {
         if ((ri.has_read && ri.read_bytes > 0) || !ep.accepted.empty()) got |= want & EV_ACCEPT;
         return got;
     }
+    if (!ep.stream() && (ri.has_read || ri.read_eof || ri.write_eof || ri.fflags)) {
+        int e = 0;
+        socklen_t len = sizeof e;
+        if (getsockopt(ep.fd, SOL_SOCKET, SO_ERROR, &e, &len) == 0 && e) keep_error(ep, e);
+    }
+    if (ep.came_back) got |= want & EV_RECEIVE;
     if (ri.has_write && !(ri.write_eof && ri.fflags)) got |= want & EV_SEND;
     if (ri.has_oob) got |= want & EV_OOB;
     if (ri.has_read) {
         if (ri.read_bytes > 0) {
             got |= want & EV_RECEIVE;
-        } else if (ri.read_eof) {
+        } else if (ri.read_eof && ep.stream()) {
             if (ri.fflags) {
                 status = net_status(static_cast<int>(ri.fflags));
                 got |= want & EV_ABORT;
-            } else if (ep.stream()) {
+            } else {
                 got |= want & EV_DISCONNECT;
             }
         }
     }
-    if (ri.write_eof && ri.fflags && !(got & EV_ABORT)) {
+    if (ep.stream() && ri.write_eof && ri.fflags && !(got & EV_ABORT)) {
         status = net_status(static_cast<int>(ri.fflags));
         got |= want & EV_ABORT;
     }
@@ -507,17 +539,22 @@ void* net_main(void*) {
                     d.mask |= bits;
                 }
             };
+            std::vector<std::pair<Endpoint*, short>> seen_req;
             for (auto& r : n.requests) {
+                bool behind = false;
                 if (r->ep) {
-                    if (r->ep->closed) {
+                    const std::pair<Endpoint*, short> rkey{r->ep.get(), r->events};
+                    behind = r->events && std::find(seen_req.begin(), seen_req.end(), rkey) != seen_req.end();
+                    if (r->events && !behind) seen_req.push_back(rkey);
+                    if (r->ep->closed || (r->ep->came_back && (r->events & POLLIN))) {
                         has_immediate = true;
                     } else if (r->events && r->ep->fd >= 0) {
                         want_fd(r->ep->fd, r->ep->id, kq_bits_of(r->events));
                     }
-                    if (r->try_once) has_immediate = true;
                 }
+                if (r->try_once && !behind) has_immediate = true;
                 for (auto& [ep, ev] : r->others) {
-                    if (ep->closed || ep->select_dirty) {
+                    if (ep->closed || ep->select_dirty || (ep->came_back && (ev & EV_RECEIVE))) {
                         has_immediate = true;
                     } else if (short b = poll_bits(*ep, static_cast<u16>(ev))) {
                         want_fd(ep->fd, ep->id, kq_bits_of(b));
@@ -528,7 +565,7 @@ void* net_main(void*) {
             std::erase_if(n.selects, [](auto& w) { auto e = w.lock(); return !e || !e->mask || e->closed; });
             for (auto& w : n.selects) {
                 if (auto e = w.lock()) {
-                    if (e->select_dirty) has_immediate = true;
+                    if (e->select_dirty || (e->came_back && ((e->mask & ~e->silenced) & EV_RECEIVE))) has_immediate = true;
                     if (short b = poll_bits(*e, e->mask & ~e->silenced)) want_fd(e->fd, e->id, kq_bits_of(b));
                 }
             }
@@ -591,8 +628,19 @@ void* net_main(void*) {
             tsp = &ts;
         }
 
+        {
+            std::lock_guard lk(n.mu);
+            n.fds.clear();
+            for (const auto& [fd, tr] : tracked) n.fds.push_back({fd, POLLIN, 0});
+            n.polled.notify_all();
+        }
         int nev = ::kevent(n.kq, changes.data() + change_off, static_cast<int>(changes.size() - change_off),
                            events, kMaxEvents, tsp);
+        {
+            std::lock_guard lk(n.mu);
+            n.fds.clear();
+            n.polled.notify_all();
+        }
         bool woken = false;
         int sock_events = 0;
         ready_map.clear();
@@ -632,11 +680,7 @@ void* net_main(void*) {
                 if (tr.cleared & 2) EV_SET(&rchg[rn++], static_cast<uintptr_t>(fd), EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, reinterpret_cast<void*>(tr.ep_id));
                 if (tr.cleared & 4) EV_SET(&rchg[rn++], static_cast<uintptr_t>(fd), EVFILT_EXCEPT, EV_ADD | EV_ENABLE, NOTE_OOB, 0, reinterpret_cast<void*>(tr.ep_id));
                 tr.cleared = 0;
-                if (rn > 0) {
-                    timespec zero{0, 0};
-                    struct kevent dummy[4];
-                    (void)::kevent(n.kq, rchg, rn, dummy, 4, &zero);
-                }
+                if (rn > 0) (void)::kevent(n.kq, rchg, rn, nullptr, 0, nullptr);
             }
         }
 
@@ -654,7 +698,7 @@ void* net_main(void*) {
                 NTSTATUS end = r->ep && r->ep->closed ? S_CANCELLED : r->timed && now >= r->deadline ? st::TIMEOUT : 0;
                 std::pair<Endpoint*, short> key{r->ep.get(), r->events};
                 bool wait = !end && r->ep && r->events && std::find(blocked.begin(), blocked.end(), key) != blocked.end();
-                bool eligible = end != 0 || r->try_once;
+                bool eligible = end != 0 || r->try_once || (r->ep && r->ep->came_back && (r->events & POLLIN));
                 if (!eligible && r->ep && r->events) {
                     if (std::find(unblocked.begin(), unblocked.end(), key) != unblocked.end()) {
                         eligible = true;
@@ -664,7 +708,8 @@ void* net_main(void*) {
                 }
                 if (!eligible && !r->others.empty()) {
                     for (auto& [ep, ev] : r->others) {
-                        if (ep->closed || ep->select_dirty || ready_map.find(ep->id) != ready_map.end()) {
+                        if (ep->closed || ep->select_dirty || (ep->came_back && (ev & EV_RECEIVE)) ||
+                            ready_map.find(ep->id) != ready_map.end()) {
                             eligible = true;
                             break;
                         }
@@ -672,22 +717,29 @@ void* net_main(void*) {
                 }
                 if (!wait && eligible) {
                     r->try_once = false;
+                    Endpoint* old_ep = r->ep.get();
                     if (r->attempt(s, info, end)) {
                         finish(*r, s, info);
                         gone.push_back(r);
-                        if (r->ep && r->events) unblocked.push_back(key);
+                        if (old_ep && r->events) unblocked.push_back(key);
                         it = n.requests.erase(it);
                         progress = true;
                         continue;
                     }
+                    // AcceptEx with receive data migrates r->ep from the listener to the accepted socket:
+                    // that accepted a connection (progress!) and frees the listener for the next queued AcceptEx.
+                    if (r->ep.get() != old_ep) {
+                        if (old_ep && r->events) unblocked.push_back(key);
+                        progress = true;
+                    }
                 }
-                if (r->ep && r->events) blocked.push_back(key);
+                if (r->ep && r->events) blocked.emplace_back(r->ep.get(), r->events);
                 ++it;
             }
             for (auto& w : n.selects) {
                 if (auto e = w.lock()) {
                     auto rit = ready_map.find(e->id);
-                    const bool dirty = e->select_dirty;
+                    const bool dirty = e->select_dirty || (e->came_back && ((e->mask & ~e->silenced) & EV_RECEIVE));
                     if (dirty || rit != ready_map.end()) {
                         e->select_dirty = false;
                         // When select_dirty is set (e.g. just armed/connected), run full current_events if no kevent data.
@@ -719,9 +771,7 @@ void* net_main(void*) {
                 disarm.push_back(d);
             }
             if (!disarm.empty()) {
-                timespec zero{0, 0};
-                struct kevent dummy[64];
-                (void)::kevent(n.kq, disarm.data(), static_cast<int>(std::min<size_t>(disarm.size(), 64)), dummy, 64, &zero);
+                (void)::kevent(n.kq, disarm.data(), static_cast<int>(disarm.size()), nullptr, 0, nullptr);
             }
             if (++idle_spins > 2) {
                 // Interruptible 1ms guard on n.wake only (never blocks new submit/wake_net).
@@ -738,13 +788,13 @@ void* net_main(void*) {
 #else
 void* net_main(void*) {
     Net& n = net();
-    std::vector<pollfd> fds;
+    std::vector<pollfd>& fds = n.fds;
     for (;;) {
-        fds.assign(1, pollfd{n.wake, POLLIN, 0});
         bool timed = false;
         Clock::time_point next;
         {
             std::lock_guard lk(n.mu);
+            fds.assign(1, pollfd{n.wake, POLLIN, 0});
             for (auto& r : n.requests) {
                 if (r->ep && r->events && r->ep->fd >= 0) fds.push_back({r->ep->fd, r->events, 0});
                 for (auto& [ep, ev] : r->others)
@@ -771,6 +821,8 @@ void* net_main(void*) {
         std::vector<std::shared_ptr<Request>> gone;  // released outside the lock
         {
             std::lock_guard lk(n.mu);
+            fds.clear();
+            n.polled.notify_all();
             auto now = Clock::now();
             std::vector<std::pair<Endpoint*, short>> blocked;  // requests of one direction keep their order
             for (auto it = n.requests.begin(); it != n.requests.end();) {
@@ -878,7 +930,7 @@ NTSTATUS submit(const Io& io, const std::shared_ptr<Request>& r, bool may_wait) 
         });
         NTSTATUS s = st::SUCCESS;
         u64 info = 0;
-        if (!behind && r->attempt(s, info, 0)) {
+        if (!behind && r->attempt(s, info, r->ep && r->ep->closed ? S_CANCELLED : 0)) {
             lk.unlock();
             // Errors that come back at once complete nothing; the caller has the status.
             if (s >= 0xC0000000) return s;
@@ -1009,10 +1061,17 @@ NTSTATUS receive(const Io& io, Receive rx, bool may_wait) {
         m.msg_namelen = sizeof from;
         alignas(cmsghdr) char control[256];
         if (rx.control_len) m.msg_control = control, m.msg_controllen = sizeof control;
-        ssize_t n = ::recvmsg(ep->fd, &m, MSG_DONTWAIT | (rx.flags & TDI_PEEK ? MSG_PEEK : 0) | (oob ? MSG_OOB : 0));
+        ssize_t n;
+        bool refused;
+        do {
+            if (ep->came_back) n = -1, errno = std::exchange(ep->came_back, 0);
+            else n = ::recvmsg(ep->fd, &m, MSG_DONTWAIT | (rx.flags & TDI_PEEK ? MSG_PEEK : 0) | (oob ? MSG_OOB : 0));
+            refused = n < 0 && errno == ECONNREFUSED && !ep->stream();
+        } while (refused && !ep->tell_refused);
         if (n < 0) {
             if (errno == EAGAIN || errno == EINTR) return false;
-            s = net_status(errno);
+            s = refused ? S_PORT_UNREACHABLE : net_status(errno);
+            if (!ep->stream()) rearm(*ep, EV_RECEIVE);  // the socket goes on, and a datagram may be there
             return true;
         }
 #if defined(POCKETNT_DARWIN_A64JIT)
@@ -1135,6 +1194,10 @@ NTSTATUS transmit(const Io& io, Buffers b, u32 flags, u64 to, bool may_wait) {
             ssize_t n = sendmsg_nosig(ep->fd, &m, MSG_DONTWAIT | (flags & 0x20 ? MSG_OOB : 0));
             if (len) PN_TRACE("    fd %d sends to %s: %zd", ep->fd, address_text(a).c_str(), n);
             if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == ECONNREFUSED && !ep->stream()) {  // of one before; this one has not been sent
+                keep_error(*ep, errno);
+                continue;
+            }
             if (n < 0) {
                 if (errno == EAGAIN) {
                     if (sent && !may_wait) break;
@@ -1333,6 +1396,10 @@ int wsa_error(int e) {
     }
 }
 
+// The least room for datagrams that wait to be read. Windows counts only their data: its 64 KB hold 656 of 100 bytes. Linux counts the
+// memory they lie in, some 4 KB for each that came by Wi-Fi, so its default holds about 50 of any size, and the rest of a burst was lost.
+constexpr int kDatagramRoom = 4 << 20;
+
 const Option* option_of(u32 level, u32 name) {
     for (auto& o : kOptions)
         if (o.level == level && o.name == name) return &o;
@@ -1392,6 +1459,7 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
             return done(io, st::SUCCESS);
         }
         int v = data && data_len >= 4 ? *gp<int>(data) : data && data_len ? *gp<u8>(data) : 0;
+        if (o->host_level == SOL_SOCKET && o->host_name == SO_RCVBUF && ep.type == SOCK_DGRAM) v = std::max(v, kDatagramRoom);
         const void* p = data && data_len > 4 ? gp<void>(data) : &v;
         socklen_t n = data && data_len > 4 ? static_cast<socklen_t>(data_len) : sizeof v;
         if (setsockopt(ep.fd, o->host_level, o->host_name, p, n) != 0) {
@@ -1448,7 +1516,7 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
     }
     switch (code) {
         case 0x98000004: {  // SIO_KEEPALIVE_VALS {onoff, time, interval} in ms
-            if (data_len < 12) return st::INVALID_PARAMETER;
+            if (!data || data_len < 12) return st::INVALID_PARAMETER;
             int on = *gp<u32>(data) != 0;
             int idle = std::max<int>(1, *gp<u32>(data + 4) / 1000), every = std::max<int>(1, *gp<u32>(data + 8) / 1000);
             setsockopt(ep.fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
@@ -1459,8 +1527,9 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
         case 0xC8000014: {  // SIO_ROUTING_INTERFACE_QUERY: the local address that reaches another
             sockaddr_storage a;
             socklen_t len;
-            if (data_len < 16 || !address_in(data, a, len)) return st::INVALID_PARAMETER;
+            if (!data || data_len < 16 || !address_in(data, a, len)) return st::INVALID_PARAMETER;
             int s = socket_cloexec(a.ss_family, SOCK_DGRAM, 0);
+            if (s < 0) return net_status(errno);
             if (!reinterpret_cast<sockaddr_in&>(a).sin_port) reinterpret_cast<sockaddr_in&>(a).sin_port = htons(9);
             int rc = ::connect(s, reinterpret_cast<sockaddr*>(&a), len), e = errno;
             len = sizeof a;
@@ -1472,10 +1541,10 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
         }
         case 0xC8000019: {  // SIO_ADDRESS_LIST_SORT {int count; {sockaddr_in6*; int length}[]}: the best to connect to first
             const u32 head = g_wow ? 4 : 8, each = g_wow ? 8 : 16;
-            if (data_len < head) return st::INVALID_PARAMETER;
+            if (!data || data_len < head) return st::INVALID_PARAMETER;
             const u64 count = *gp<u32>(data);
             if (count > (data_len - head) / each) return st::INVALID_PARAMETER;
-            if (out_len < head + count * each) return st::BUFFER_TOO_SMALL;
+            if (!out || out_len < head + count * each) return st::BUFFER_TOO_SMALL;
             std::vector<std::pair<int, std::string>> all;
             for (u64 i = 0; i < count; ++i) {
                 const Fields e{data + head + i * each};
@@ -1497,6 +1566,7 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
         case 0x9800000C: case 0x98000010: case 0x9800000F: case 0x88000009:  // UDP reset reports, loopback fast path
         case 0x98000011: case 0x98000017:  // the first retransmission's time, how often to acknowledge: Linux decides
         case 0x98000016:                   // SIO_TCP_SET_ICW (_WSAIOW(IOC_VENDOR, 22)): initial congestion window, Linux decides
+        case 0x98000022:                   // SIO_SET_COMPATIBILITY_MODE (_WSAIOW(IOC_VENDOR, 34)): Linux decides
             return done(io, st::SUCCESS);
         default: break;
     }
@@ -1533,7 +1603,7 @@ NTSTATUS poll_request(const Io& io, u64 in, u32 in_len, u64 out, u32 out_len) {
         r->others.emplace_back(f->sock, static_cast<short>(want));
     }
     int64_t t = *gp<int64_t>(in);
-    if (t != INT64_MAX) {
+    if (t != INT64_MAX && t != INT64_MIN) {
         r->timed = true;
         int64_t rel = t <= 0 ? -t : std::max<int64_t>(0, t - static_cast<int64_t>(system_time_100ns()));
         r->deadline = Clock::now() + std::chrono::nanoseconds(std::min<int64_t>(rel, 864000000000ll * 365) * 100);
@@ -1590,6 +1660,7 @@ NTSTATUS afd_open(const std::u16string& name, u64 ea, u32 ea_len, std::shared_pt
         if (ep->family == AF_INET6) setsockopt(ep->fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on);
         // Windows does not keep a port busy for old connections.
         if (ep->type == SOCK_STREAM) setsockopt(ep->fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+        if (ep->type == SOCK_DGRAM) setsockopt(ep->fd, SOL_SOCKET, SO_RCVBUF, &kDatagramRoom, sizeof kDatagramRoom);
     }
     out = std::make_shared<File>();
     out->dev = Device::Afd;
@@ -1605,8 +1676,37 @@ void afd_closed(File& f) {
     if (f.sock.use_count() == 1 && f.sock->fd < 0) return;
     Net& n = net();
     std::lock_guard lk(n.mu);
+    if (f.sock->closed) return;
     f.sock->closed = true;
     if (n.started) wake_net();
+}
+
+void afd_close(const std::shared_ptr<File>& f, bool moved) {
+    Endpoint& ep = *f->sock;
+    Net& n = net();
+    if (!moved) afd_cancel(f, 0, nullptr);
+    if (f->dev != Device::Afd) return;
+    std::map<u32, int> accepted;
+    {
+        std::unique_lock lk(n.mu);
+        if (ep.closed || (moved && std::any_of(n.requests.begin(), n.requests.end(), [&](auto& r) { return r->ep == f->sock; }))) return;
+        ep.closed = true;
+        if (ep.listed >= 0) ep.unlist();
+        ep.accepted.swap(accepted);
+        if (n.started) wake_net();
+        // Linux keeps a socket open while somebody polls it.
+        n.polled.wait(lk, [&] { return std::none_of(n.fds.begin(), n.fds.end(), [&](auto& p) { return p.fd == ep.fd; }); });
+    }
+    for (auto& [seq, fd] : accepted) ::close(fd);
+    // Who still has the endpoint finds a socket that can do nothing under the same number.
+    static const int nothing = socket_cloexec(AF_UNIX, SOCK_STREAM, 0, true);
+    if (ep.fd >= 0 && nothing >= 0) {
+#if defined(__APPLE__)
+        if (::dup2(nothing, ep.fd) >= 0) set_fd_cloexec(ep.fd);
+#else
+        ::dup3(nothing, ep.fd, O_CLOEXEC);
+#endif
+    }
 }
 
 bool afd_cancel(const std::shared_ptr<File>& f, u64 iosb, Thread* thread) {
@@ -1760,9 +1860,9 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             if (out_len < static_cast<u64>(data) + local + remote) return st::BUFFER_TOO_SMALL;
             auto r = io.make();
             r->events = POLLIN;
-            r->attempt = [ep, t, out, data, local, remote, have = false](NTSTATUS& s, u64& info, NTSTATUS end) mutable {
-                if (end) {
-                    s = end;
+            r->attempt = [ep, t, out, data, local, remote, r = r.get(), have = false](NTSTATUS& s, u64& info, NTSTATUS end) mutable {
+                if (end || ep->closed) {
+                    s = end ? end : S_CANCELLED;
                     return true;
                 }
                 if (!have) {
@@ -1789,30 +1889,30 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
                     have = true;
                 }
                 if (data) {
-                    pollfd p{t->fd, POLLIN, 0};
-                    if (::poll(&p, 1, 2000) > 0) {
-                        about_to_write(out, data);
+                    // It is finished once the first data are there, which can take as long as the other side likes: browsers connect
+                    // ahead. Meanwhile it waits for the new connection, and the next request can have the next one.
+                    r->ep = t->sock;
+                    about_to_write(out, data);
 #if defined(POCKETNT_DARWIN_A64JIT)
-                        if (vm_needs_bounce(out, data, true)) {
-                            std::vector<u8> tmp(data);
-                            ssize_t n = ::recv(t->fd, tmp.data(), data, MSG_DONTWAIT);
-                            if (n > 0) {
-                                if (!vm_copy_to_guest(out, tmp.data(), static_cast<size_t>(n))) {
-                                    s = st::ACCESS_VIOLATION;
-                                    return true;
-                                }
-                                info = static_cast<u64>(n);
-                            } else {
-                                info = 0;
+                    if (vm_needs_bounce(out, data, true)) {
+                        std::vector<u8> tmp(data);
+                        ssize_t n = ::recv(t->fd, tmp.data(), data, MSG_DONTWAIT);
+                        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
+                        if (n > 0) {
+                            if (!vm_copy_to_guest(out, tmp.data(), static_cast<size_t>(n))) {
+                                s = st::ACCESS_VIOLATION;
+                                return true;
                             }
+                            info = static_cast<u64>(n);
                         } else {
-                            ssize_t n = ::recv(t->fd, gp<void>(out), data, MSG_DONTWAIT);
-                            info = n > 0 ? static_cast<u64>(n) : 0;
+                            info = 0;
                         }
-#else
-                        ssize_t n = ::recv(t->fd, gp<void>(out), data, MSG_DONTWAIT);
-                        info = n > 0 ? static_cast<u64>(n) : 0;
+                    } else
 #endif
+                    {
+                        ssize_t n = ::recv(t->fd, gp<void>(out), data, MSG_DONTWAIT);
+                        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
+                        info = n > 0 ? static_cast<u64>(n) : 0;
                     }
                 }
                 return true;
@@ -1901,7 +2001,12 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             if (type == 2) ep->nonblocking = gp<u8>(in + 8)[0] != 0;
             else if (type == 6 || type == 7) {
                 int v = *gp<int>(in + 8);
+                if (type == 6 && ep->type == SOCK_DGRAM) v = std::max(v, kDatagramRoom);
                 setsockopt(ep->fd, SOL_SOCKET, type == 6 ? SO_RCVBUF : SO_SNDBUF, &v, sizeof v);
+            } else if (type == 11) {  // SIO_UDP_CONNRESET
+                std::lock_guard lk(net().mu);
+                ep->tell_refused = gp<u8>(in + 8)[0] != 0;
+                if (!ep->tell_refused && ep->came_back == ECONNREFUSED) ep->came_back = 0;
             }
             return done(io, st::SUCCESS);
         }
@@ -1948,7 +2053,8 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
             ep->recorded = ep->silenced = 0;
             ep->select_dirty = ep->mask != 0;
             if (ep->mask) {
-                net().selects.push_back(ep);
+                auto& all = net().selects;  // each socket once: some programs ask anew after every datagram
+                if (std::none_of(all.begin(), all.end(), [&](auto& w) { return w.lock() == ep; })) all.push_back(ep);
                 start_net();
             }
             return done(io, st::SUCCESS);
@@ -1971,22 +2077,20 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
         case 47: return transport_ioctl(io, *ep, in, in_len, out, out_len);
         case 50: {  // AFD_SUPER_DISCONNECT: DisconnectEx
             if (ep->stream() && !ep->connected) return S_INVALID_CONNECTION;
-            if (::shutdown(ep->fd, SHUT_WR) != 0 && errno != ENOTCONN) return net_status(errno);
-            ep->send_closed = true;
-            // On Windows, overlapped DisconnectEx on an IOCP socket without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
-            // returns STATUS_PENDING (WSA_IO_PENDING) rather than completing synchronously while also queueing an
-            // IOCP packet — callers like Dart VM free the OVERLAPPED buffer synchronously if DisconnectEx returns TRUE.
-            bool pending_iocp = false;
             {
-                std::lock_guard lk(wait_mutex());
-                pending_iocp = io.f->port && !io.f->synchronous() && !(io.f->port_flags & 1) && io.apc_ctx;
+                std::lock_guard lk(net().mu);
+                ::shutdown(ep->fd, SHUT_WR);
+                ep->send_closed = true;
             }
-            if (pending_iocp) {
-                auto r = io.make();
-                finish(*r, st::SUCCESS, 0);
-                return S_PENDING;
-            }
-            return done(io, st::SUCCESS);
+            // Never at once, as the other side has to answer first: programs take success at once for the end, and free what the packet
+            // that follows it is about.
+            auto r = io.make();
+            r->try_once = true;
+            r->attempt = [asked = true](NTSTATUS& s, u64&, NTSTATUS end) mutable {
+                s = end;
+                return !std::exchange(asked, false);
+            };
+            return submit(io, r, true);
         }
         case 39: return done(io, st::SUCCESS);
         case 44: {  // AFD_ADDRESS_LIST_QUERY {USHORT family} -> TRANSPORT_ADDRESS {LONG count; {USHORT length; address}[]}
@@ -2054,6 +2158,12 @@ int watch_fd(const File& f) { return f.sock ? f.sock->fd : -1; }
 void drain_watch(File& f) {
     char buf[4096];
     while (::read(f.sock->fd, buf, sizeof buf) > 0) {}
+}
+
+void retry_io() {
+    std::lock_guard lk(net().mu);
+    for (auto& r : net().requests) r->try_once = true;
+    wake_net();
 }
 
 NTSTATUS submit_io(Call& c, const std::shared_ptr<File>& f, short events, IoAttempt attempt) {

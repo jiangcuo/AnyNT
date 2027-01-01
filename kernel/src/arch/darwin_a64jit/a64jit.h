@@ -200,6 +200,7 @@ int a64jit_vm_register(uint64_t addr, size_t size, uint32_t prot);
 int a64jit_vm_protect(uint64_t addr, size_t size, uint32_t prot);
 int a64jit_vm_unmap(uint64_t addr, size_t size);
 int a64jit_vm_query(uint64_t addr, uint32_t* out_prot);
+int a64jit_vm_zero(uint64_t dst_va, size_t len);
 
 /* =========================================================================
  * Runtime telemetry / benchmark counters

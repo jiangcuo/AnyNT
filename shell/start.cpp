@@ -245,7 +245,8 @@ static void place() {
     if (!g_shown || !g_frame) return;
     const float left = 1 - std::min<float>(1, static_cast<float>(GetTickCount64() - g_opened) / kSlideTime);
     const RECT work = ui::work_area();
-    g_frame->show(g_window, work.left + px(12), work.bottom - px(12) - g_frame->height + static_cast<int>(left * left * px(24)),
+    const int x = taskbar::in_the_middle() ? std::max<int>(work.left + px(12), (work.left + work.right - g_frame->width) / 2) : work.left + px(12);
+    g_frame->show(g_window, x, work.bottom - px(12) - g_frame->height + static_cast<int>(left * left * px(24)),
                   255 - static_cast<int>(left * 150));
 }
 
@@ -295,6 +296,19 @@ static void look() {
     if (t) CloseHandle(t);
 }
 
+static POINT g_pointer;  // where it was when the menu was opened
+
+// Whether that was a tap or a click beside the menu just now. The button is up again by then: a tap is over at once.
+static bool tapped_beside() {
+    POINT at;
+    RECT r;
+    LASTINPUTINFO last{sizeof last};
+    GetCursorPos(&at);
+    GetWindowRect(g_window, &r);
+    GetLastInputInfo(&last);
+    return !PtInRect(&r, at) && (at.x != g_pointer.x || at.y != g_pointer.y) && GetTickCount() - last.dwTime < 1000;
+}
+
 static void hide() {
     if (!g_shown) return;
     g_shown = false;
@@ -302,6 +316,7 @@ static void hide() {
     KillTimer(g_window, kSlide);
     KillTimer(g_window, kGlide);
     ShowWindow(g_window, SW_HIDE);
+    Canvas(1, 1).show(g_window, 0, 0);  // all of it is drawn anew for the next time: until then Windows keeps no large picture of it
     g_list.reset();
     g_frame.reset();
 }
@@ -312,6 +327,7 @@ static void show() {
     g_scroll = 0;
     g_selected = -1;
     g_opened = GetTickCount64();
+    GetCursorPos(&g_pointer);
     g_frame_old = true;
     layout();
     draw();
@@ -405,11 +421,17 @@ static void typed_changed() {
 static void item_menu(int item, POINT at) {
     const int program = g_items[item].program;
     auto pinned = std::find_if(g_pins.begin(), g_pins.end(), [&](const std::wstring &p) { return index_of(p) == program; });
-    HMENU menu = CreatePopupMenu();
+    HMENU menu = ui::popup_menu();
     AppendMenuW(menu, MF_STRING, 1, ui::word(pinned == g_pins.end() ? ui::Word::Pin : ui::Word::Unpin));
     AppendMenuW(menu, MF_STRING, 2, ui::word(ui::Word::ToDesktop));
+    if (programs::can_limit(g_all[program])) AppendMenuW(menu, MF_STRING, 3, text_of(Text::NoAdmin));
     UINT command = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD), at.x, at.y, 0, g_window, nullptr);
     DestroyMenu(menu);
+    if (command == 3) {
+        const programs::Program p = g_all[program];
+        hide();
+        return programs::start_limited(p);
+    }
     if (command == 2) programs::to_desktop(g_all[program]);
     if (command != 1) return;
     if (pinned == g_pins.end()) g_pins.push_back(g_all[program].path);
@@ -420,14 +442,14 @@ static void item_menu(int item, POINT at) {
 }
 
 void power_menu(HWND owner, POINT at) {
-    HMENU menu = CreatePopupMenu();
+    HMENU menu = ui::popup_menu();
     AppendMenuW(menu, MF_STRING, 1, ui::word(ui::Word::ShutDown));
     AppendMenuW(menu, MF_STRING, 2, ui::word(ui::Word::Restart));
     UINT command = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTALIGN), at.x, at.y, 0, owner, nullptr);
     DestroyMenu(menu);
     if (!command) return;
     hide();
-    ui::end_session(command == 2);
+    CloseHandle(ui::end_session(command == 2));
 }
 
 static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
@@ -442,6 +464,8 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             delete all;
             g_looking = false;
             layout();
+            // What was typed may be found only now: Enter opens it, as if it had been there before.
+            if (g_selected < 0 && !g_typed.empty() && !g_items.empty()) g_selected = 0;
             draw();
             return 0;
         }
@@ -463,7 +487,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp) != WA_INACTIVE) return 0;
             // The desktop takes the keyboard when its icons are there, some seconds after the taskbar: a menu that was opened
             // meanwhile stays, unless a tap on the desktop closes it.
-            if (g_shown && GetTickCount64() - g_begun < 30000 && reinterpret_cast<HWND>(lp) == taskbar::desktop() && GetAsyncKeyState(VK_LBUTTON) >= 0)
+            if (g_shown && GetTickCount64() - g_begun < 30000 && reinterpret_cast<HWND>(lp) == taskbar::desktop() && GetAsyncKeyState(VK_LBUTTON) >= 0 && !tapped_beside())
                 PostMessageW(w, kBack, 0, 0);
             else hide();
             return 0;

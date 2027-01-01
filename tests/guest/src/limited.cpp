@@ -1,5 +1,7 @@
 // A program started without an administrator's rights: what it is told about itself, and that its children are the same.
 #include <windows.h>
+#include <sddl.h>
+#include <winioctl.h>
 #include <winsafer.h>
 
 #include <cstdio>
@@ -33,6 +35,19 @@ static void who(const char* name, HANDLE t) {
     CloseHandle(copy);
 }
 
+// What scripts ask to find out whether an administrator runs them.
+static void asks(const char* name) {
+    HANDLE filters = CreateFileW(L"\\\\.\\FltMgr", GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    const DWORD f = filters == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    HANDLE disk = CreateFileW(L"\\\\.\\C:", FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    ULONG dirty = 9;
+    DWORD n = 0;
+    const DWORD d = DeviceIoControl(disk, FSCTL_IS_VOLUME_DIRTY, nullptr, 0, &dirty, sizeof dirty, &n, nullptr) ? 0 : GetLastError();
+    HKEY k = nullptr;
+    const LSTATUS r = RegOpenKeyExW(HKEY_USERS, L"S-1-5-19", 0, KEY_READ, &k);
+    printf("%s: filters %lu, disk %lu (dirty %lu), a service's settings %ld\n", name, f, d, dirty, r);
+}
+
 static void start(HANDLE t, const wchar_t* what) {
     wchar_t self[MAX_PATH], line[400];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -49,18 +64,35 @@ static void start(HANDLE t, const wchar_t* what) {
     WaitForSingleObject(pi.hProcess, 20000);
 }
 
+// Nobody: what a thread is that hides who it is.
+static void anonymous() {
+    const BOOL ok = ImpersonateAnonymousToken(GetCurrentThread());
+    HANDLE t = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
+    alignas(8) BYTE b[256];
+    DWORD n = 0, level = 9;
+    LPWSTR sid = nullptr;
+    if (GetTokenInformation(t, TokenUser, b, sizeof b, &n)) ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(b)->User.Sid, &sid);
+    GetTokenInformation(t, TokenImpersonationLevel, &level, sizeof level, &n);
+    RevertToSelf();
+    const BOOL again = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
+    printf("nobody: %d, a token %d, %ls, level %lu; afterwards %d, error %lu\n", ok, opened, sid ? sid : L"?", level, again, GetLastError());
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     HANDLE t = nullptr;
     OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t);
     if (argc > 1) {
         who(argv[1], t);
+        asks(argv[1]);
         if (argv[1][0] == 'c') start(nullptr, L"grandchild");
         HANDLE f = CreateFileW(L"C:\\t\\limited.tmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         printf("%s writes a file: %d\n", argv[1], f != INVALID_HANDLE_VALUE);
         return 0;
     }
     who("this program", t);
+    asks("this program");
     HANDLE lua = nullptr, bare = nullptr, safer = nullptr;
     BOOL ok = CreateRestrictedToken(t, LUA_TOKEN, 0, nullptr, 0, nullptr, 0, nullptr, &lua);
     printf("restricted: %d\n", ok);
@@ -74,4 +106,5 @@ int main(int argc, char** argv) {
          SaferComputeTokenFromLevel(l, nullptr, &safer, 0, nullptr);
     printf("a level for normal users: %d\n", ok);
     who("safer", safer);
+    anonymous();
 }

@@ -1,4 +1,5 @@
 #include "image.hpp"
+#include "syscall.hpp"
 
 #include "fs.hpp"
 
@@ -23,8 +24,10 @@
 #include <cstring>
 #include <string_view>
 
+#include "counter.hpp"
 #include "file.hpp"
 #include "ke.hpp"
+#include "linux.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
 #include "os_compat.hpp"
@@ -79,6 +82,7 @@ static bool full_pread(int fd, void* dst, size_t len, off_t off) {
 
 // ---- x64 programs ---------------------------------------------------------------------------
 bool g_ec = false;
+constinit thread_local bool t_arm64_view = false;
 u64 g_translator = 0, g_translator_end = 0;
 bool x64_allowed() {
 #if defined(POCKETNT_X64_GUEST)
@@ -113,16 +117,29 @@ bool x86_allowed() {
     }
     return yes = true;
 }
+// The names of the DLLs that an image cannot start without, in capitals.
+std::vector<std::u16string> image_imports(int fd, const ImageInfo& img) {
+    std::vector<std::u16string> names;
+    auto read = [&](u32 rva, void* dst, size_t len) {
+        for (auto& s : img.sections)
+            if (rva >= s.va && u64{rva} + len <= u64{s.va} + s.raw_size) return full_pread(fd, dst, len, s.raw_off + (rva - s.va));
+        return false;
+    };
+    for (u32 at = img.imports_rva; at && names.size() < 1000; at += 20) {
+        u32 entry[5];
+        if (!read(at, entry, sizeof entry) || !entry[3]) break;
+        std::u16string name;
+        for (char ch; name.size() < 260 && read(entry[3] + static_cast<u32>(name.size()), &ch, 1) && ch;) name += static_cast<u8>(ch);
+        names.push_back(upcase(name));
+    }
+    return names;
+}
 bool ImageInfo::runs() const {
     if (g_wow && machine == IMAGE_FILE_MACHINE_I386) return true;
-#if defined(POCKETNT_X64_GUEST)
-    return il_only || machine == IMAGE_FILE_MACHINE_AMD64;
-#else
-    return il_only || (g_ec ? machine == IMAGE_FILE_MACHINE_AMD64 : machine == IMAGE_FILE_MACHINE_ARM64);
-#endif
+    return il_only || machine == (ec_view() ? IMAGE_FILE_MACHINE_AMD64 : kMachine);
 }
 void ec_mark(u64 at, u64 size, bool native) {
-    if (!g_ec || !process().peb) return;
+    if (!ec_view() || !process().peb) return;
     const u64 map = *gp<u64>(process().peb + kPebEcCodeBitMap), end = (at + size + 0xFFF) >> 12;
     if (!map) return;
     for (u64 pg = at >> 12; pg < end;) {
@@ -136,7 +153,7 @@ void ec_mark(u64 at, u64 size, bool native) {
 }
 bool ec_native(u64 at) {
     const u64 map = g_ec && process().peb ? *gp<u64>(process().peb + kPebEcCodeBitMap) : 0;
-    return !map || at >> 39 || (*gp<u8>(map + (at >> 15)) >> (at >> 12 & 7) & 1);
+    return !map || at >= AddressSpace::get().limit() || (*gp<u8>(map + (at >> 15)) >> (at >> 12 & 7) & 1);
 }
 // chpe_metadata, as LLVM's COFF.h has it.
 static u64 chpe_of(u64 base) {
@@ -265,6 +282,7 @@ static NTSTATUS parse_headers(int fd, const u8* hdr, ssize_t n, ImageInfo& out, 
     out.reloc_size = out.reloc_rva ? rd<u32>(dirs + 5 * 8 + 4) : 0;
     config_rva = out.config_rva = dir(10);
     out.exports_rva = dir(0);
+    out.imports_rva = dir(1);
     const u8* sh = oh + opt_size;
     if (sh + nsec * 40 > hdr + n) return st::INVALID_IMAGE_FORMAT;
     out.sections.clear();
@@ -283,13 +301,14 @@ static NTSTATUS parse_headers(int fd, const u8* hdr, ssize_t n, ImageInfo& out, 
     out.wide = wide;
     if (!wide) {
         // Only .NET code that is not for 32-bit processes alone: COMIMAGE_FLAGS_ILONLY 1, 32BITREQUIRED 2,
-        // which together with 32BITPREFERRED 0x20000 is a wish.
+        // which together with 32BITPREFERRED 0x20000 holds for programs, not for libraries.
         u32 flags = 0;
         if (!dir(14) || !read_rva(fd, out, dir(14) + 16, &flags, 4) || !(flags & 1) || ((flags & 2) && !(flags & 0x20000)))
             out.il_only = false;
         else
             out.il_only = true;
         out.managed = flags & 1;
+        out.prefers_x86 = out.il_only && (flags & 0x20002) == 0x20002;
         if (!out.il_only && out.machine != IMAGE_FILE_MACHINE_I386) return st::INVALID_IMAGE_FORMAT;
     }
     if (!out.size_of_image || out.size_of_headers > out.size_of_image) return st::INVALID_IMAGE_FORMAT;
@@ -303,7 +322,7 @@ NTSTATUS read_image_info(int fd, ImageInfo& out) {
     NTSTATUS s = parse_headers(fd, hdr, n, out, config_rva);
     if (!nt_success(s)) return s;
 #if !defined(POCKETNT_X64_GUEST)
-    if (out.machine == (g_ec ? IMAGE_FILE_MACHINE_ARM64 : IMAGE_FILE_MACHINE_AMD64)) {
+    if (out.machine == (ec_view() ? IMAGE_FILE_MACHINE_ARM64 : IMAGE_FILE_MACHINE_AMD64)) {
         read_arm64x(fd, out, config_rva);
         if (!out.changes.empty()) {
             make_changes(hdr, static_cast<u64>(n), out.changes);
@@ -363,6 +382,7 @@ static void write_base(u8* image, const ImageInfo& img, u64 base) {
     }
 }
 
+#if !defined(POCKETNT_X64_GUEST)
 // The functions of ARM64 code, start and size, as the image's own tables name them: between them there is data that looks
 // like any instruction. In what x64 programs load, the exception directory is for x64 code, and that of ARM64EC is in the
 // metadata the load configuration leads to.
@@ -386,7 +406,7 @@ static Arm64Code arm64_code(const u8* image, const ImageInfo& img) {
         const u32 map = rd<u32>(image + metadata + 4), count = rd<u32>(image + metadata + 8);
         if (inside(map, u64{count} * 8))
             for (u32 i = 0; i < count; ++i)
-                if (const u32 at = rd<u32>(image + map + 8 * i); (at & 3) == 1)  // ARM64EC; the others are ARM64 and x64
+                if (const u32 at = rd<u32>(image + map + 8 * i); (at & 3) <= 1)  // ARM64 and ARM64EC; 2 is x64
                     ranges.emplace_back(at & ~3u, rd<u32>(image + map + 8 * i + 4));
         rva = rd<u32>(image + metadata + 0x40), bytes = rd<u32>(image + metadata + 0x44);
     }
@@ -421,6 +441,7 @@ static Arm64Code arm64_code(const u8* image, const ImageInfo& img) {
     }
     return out;
 }
+#endif
 
 // The image as it is in memory, into writable zeros, but for the address it is at. `pieces` is what has to follow it
 // (oldcpu.hpp), from its last page on.
@@ -433,11 +454,22 @@ static bool lay_out(const Section& sec, u8* image, std::vector<u32>& pieces) {
         if (raw && sc.raw_off && !full_pread(sec.fd, image + sc.va, raw, sc.raw_off)) return false;
     }
     make_changes(image, img.size_of_image, img.changes);
+#if !defined(POCKETNT_X64_GUEST)
+    if ((on_linux() || counter_silent()) && img.wide)
+        for (auto& sc : img.sections) {
+            if (!runs_code(sc) || sc.va >= img.size_of_image) continue;
+            const u32 bytes = std::min(std::max(sc.vsize, sc.raw_size), img.size_of_image - sc.va);
+            if (on_linux()) linux_replace_counters(image + sc.va, bytes);
+            if (counter_silent()) replace_frequency_reads(image + sc.va, bytes);
+        }
     if (no_atomics() && img.wide) {
         const auto code = arm64_code(image, img);
         pieces = replace_atomics(image, img.size_of_image, code.functions, code.starts,
                                  static_cast<u32>(align_up(img.size_of_image, kPage)));
     }
+#else
+    (void)pieces;
+#endif
     return true;
 }
 
@@ -498,12 +530,15 @@ constexpr u64 kSharedLimit = 2ull << 30;  // Keep the on-disk image cache below 
 constexpr u32 kMinSharedImageSize = 64 * 1024;  // Skip tiny stubs/shims (< 64 KiB).
 
 std::string g_images;  // the directory; empty: none
+std::vector<std::string> g_installed;  // installed directories eligible for persistent image caching
 
 bool origin_of(int fd, const std::string& path, Origin& o) {
     struct stat sb;
     if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
     std::memset(&o, 0, sizeof o);
     std::memcpy(o.magic, no_atomics() ? kOriginMagicPieces : kOriginMagic, 8);
+    if (counter_silent()) o.magic[6] = 'F';  // without reads of the counter's frequency
+    if (on_linux()) o.magic[7] = '3';        // without reads of the cycle counter
     o.device = sb.st_dev, o.inode = sb.st_ino, o.size = static_cast<u64>(sb.st_size);
     const timespec ct = stat_ctime(sb), mt = stat_mtime(sb);
     o.changed_s = ct.tv_sec, o.changed_ns = ct.tv_nsec;
@@ -518,7 +553,7 @@ bool same_origin(const Origin& a, const Origin& b) {
            a.modified_s == b.modified_s && a.modified_ns == b.modified_ns && a.path_len == b.path_len;
 }
 
-u64 shared_hash(const std::string& path, bool ec = g_ec) {
+u64 shared_hash(const std::string& path, bool ec = ec_view()) {
     u64 h = 0xCBF29CE484222325ull;
     for (unsigned char c : path) {
 #if defined(__APPLE__)
@@ -544,7 +579,7 @@ std::string shared_name_from_hash(u64 h) {
     return g_images + name;
 }
 
-std::string shared_name(const std::string& path, bool ec = g_ec) {
+std::string shared_name(const std::string& path, bool ec = ec_view()) {
     return shared_name_from_hash(shared_hash(path, ec));
 }
 
@@ -571,7 +606,15 @@ bool is_cacheable(const Section& sec) {
     if (!g_images.empty() && sec.host_path.size() > g_images.size() &&
         sec.host_path.compare(0, g_images.size(), g_images) == 0 && sec.host_path[g_images.size()] == '/')
         return false;
-    return !is_temp_nt_path(sec.nt_path);
+    if (is_temp_nt_path(sec.nt_path)) return false;
+    bool installed = false;
+    for (const auto& d : g_installed) {
+        if (sec.host_path.size() >= d.size() && same_origin_path(sec.host_path.c_str(), d)) {
+            installed = true;
+            break;
+        }
+    }
+    return installed;
 }
 
 // The next address for an image, for good: they do not overlap until all have been given out.
@@ -770,7 +813,7 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, const Ori
         if (ro_already && prot == PAGE_READONLY) continue;
         protect_section(at, img, sc, prot);
     }
-    if (g_ec) ec_mark_image(at);
+    if (ec_view()) ec_mark_image(at);
 #if defined(POCKETNT_DARWIN_A64JIT)
     if (at == made_for && !g_wow && !shared_path.empty()) {
         ImageCacheOrigin ico{o.device, o.inode, o.size, o.changed_s, o.changed_ns,
@@ -849,7 +892,11 @@ void tidy_shared_images() {
 
 void images_init(const std::string& root, bool tidy) {
     g_images.clear();
+    g_installed.clear();
     if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
+    for (const char* d : {"/Windows/", "/Program Files/", "/Program Files (x86)/", "/Program Files (Arm)/",
+                          "/ProgramData/", "/Users/user/AppData/Local/Programs/", "/Users/user/AppData/Local/Apps/2.0/"})
+        g_installed.push_back(root + d);
     if (const char* dir = std::getenv("POCKETNT_IMAGES_DIR"); dir && *dir) {
         g_images = dir;
     } else {
@@ -901,8 +948,20 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
         if (!lay_out(*sec, apart.get(), pieces)) return st::INVALID_IMAGE_FORMAT;
     }
     const u64 behind = align_up(pieces.size() * 4, kPage);
+    // A 32-bit DLL that can be anywhere goes to the upper end of what programs have, as on Windows. Most say they would like to be at
+    // 10000000, and so do old ones that can be nowhere else: these found kernel32.dll there, and their programs did not start.
+    // On macOS, only 32-bit WOW64 processes (`g_wow`) have the <4 GiB window (64-bit processes have __PAGEZERO there).
+    const bool aside = !base && img.x86() && img.reloc_rva && (img.dll_characteristics & 0x40) && (img.characteristics & 0x2000)
+#if defined(POCKETNT_DARWIN_A64JIT)
+                       && g_wow
+#endif
+        ;
     u64 at = base ? base : img.image_base;
-    NTSTATUS s = !base && below && at + img.size_of_image > below
+    if (aside && nt_success(as.map_view(at = 0, img.size_of_image, MEM_IMAGE | MEM_TOP_DOWN, PAGE_READWRITE, -1, 0, false, sec, 0x7FFFFFFF, 0, behind)))
+        base = at;
+    else at = base ? base : img.image_base;
+    NTSTATUS s = base && aside ? st::SUCCESS
+                 : !base && below && at + img.size_of_image > below
                      ? st::CONFLICTING_ADDRESSES
                      : as.map_view(at, img.size_of_image, MEM_IMAGE, PAGE_READWRITE, -1, 0, false, sec, 0, 0, behind);
     if (!nt_success(s)) {
@@ -953,9 +1012,44 @@ static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u
     as.protect(hb, hs, PAGE_READONLY, old);
     for (auto& sc : img.sections) protect_section(at, img, sc, section_protection(sc.chars));
     base = at;
-    if (g_ec) ec_mark_image(at);
+    if (ec_view()) ec_mark_image(at);
     return st::SUCCESS;
 }
+
+#if !defined(POCKETNT_X64_GUEST) && !defined(POCKETNT_DARWIN_A64JIT)
+// Where the filter does not see every system call, those in Windows' DLLs become an instruction that always faults.
+static void replace_calls(const Section& sec, u64 base) {
+    const std::string& path = sec.host_path;
+    const size_t slash = path.rfind('/');
+    const char* name = path.c_str() + (slash == std::string::npos ? 0 : slash + 1);
+    auto begins = [&](const char* with) { return strncasecmp(name, with, std::strlen(with)) == 0; };
+    // ntdll.dll and win32u.dll, and the translators, which have calls of their own.
+    if (!begins("ntdll.dll") && !begins("win32u.dll") && !begins("xtajit") && !begins("wow64")) return;
+    int changed = 0;
+    for (auto& s : sec.img.sections) {
+        if (!(s.chars & 0x20000000)) continue;  // IMAGE_SCN_MEM_EXECUTE
+        const u64 from = base + s.va, to = from + (std::min(s.vsize, s.raw_size) & ~3u);
+        for (u64 page = align_down(from, kPage); page < to; page += kPage) {
+            std::vector<u32> code;  // a copy of the page once there is one to change: Android runs no changed page of a file
+            for (u64 at = std::max(page, from); at + 4 <= to && at < page + kPage; at += 4) {
+                const u32* p = gp<u32>(at);
+                if ((p[0] & 0xFFE0001F) != kSvc || (p[0] >> 5 & 0xFFFF) >= 0x2000) continue;  // the numbers of services end there
+                if (code.empty()) code.assign(gp<u32>(page), gp<u32>(page + kPage));
+                code[(at - page) / 4] ^= kSvc ^ kHvc;
+                ++changed;
+            }
+            if (code.empty()) continue;
+            void* there = gp<void>(page);
+            if (mmap(there, kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+                fatal("cannot change %s: %s", path.c_str(), strerror(errno));
+            std::memcpy(there, code.data(), kPage);
+            if (mprotect(there, kPage, PROT_READ | PROT_EXEC) != 0) fatal("cannot change %s: %s", path.c_str(), strerror(errno));
+            __builtin___clear_cache(gp<char>(page), gp<char>(page + kPage));
+        }
+    }
+    PN_INFO("[image] %d system calls of %s replaced", changed, path.c_str());
+}
+#endif
 
 static bool fast_syscall_enabled() {
     static const bool enabled = [] {
@@ -987,6 +1081,9 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
     const auto began = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const NTSTATUS status = map_image_impl(sec, base, zero_bits);
     if (nt_success(status)) {
+#if !defined(POCKETNT_X64_GUEST) && !defined(POCKETNT_DARWIN_A64JIT)
+        if (g_untrapped) replace_calls(*sec, base);
+#endif
         maybe_patch_syscalls(sec, base);
 #if defined(__APPLE__)
         ke::record_io(false, sec->img.size_of_headers ? sec->img.size_of_headers : kPage);
@@ -1013,36 +1110,58 @@ SectionImageInformation image_information(const ImageInfo& img) {
     i.DllCharacteristics = img.dll_characteristics;
     i.Machine = img.machine;
     i.ImageContainsCode = img.contains_code;
-    i.ImageFlags = img.il_only || img.managed ? 2 : 0;  // ComPlusILOnly
+    // ComPlusNativeReady, for any processor; ComPlusILOnly; ComPlusPrefer32bit
+    i.ImageFlags = (img.il_only && !img.prefers_x86 ? 1 : 0) | (img.il_only || img.managed ? 2 : 0) | (img.prefers_x86 ? 0x20 : 0);
     i.LoaderFlags = img.loader_flags;
     i.ImageFileSize = img.file_size;
     i.CheckSum = img.checksum;
     return i;
 }
 
+namespace {
+struct Exports {
+    u64 base, dir = 0;  // the export directory, 0: none
+    u32 rva, size;
+
+    explicit Exports(u64 b) : base(b) {
+        const u64 oh = base + *gp<u32>(base + 0x3C) + 24;
+        const u32 dirs = *gp<u16>(oh) == 0x20B ? 0x70 : 0x60;
+        rva = *gp<u32>(oh + dirs), size = *gp<u32>(oh + dirs + 4);
+        if (rva && size) dir = base + rva;
+    }
+    // Where one is, by its place in the table; 0 for one of another DLL (a forwarder).
+    u64 at(u32 index) const {
+        u32 frva = *gp<u32>(base + *gp<u32>(dir + 0x1C) + 4 * index);
+        if (!frva || (frva >= rva && frva < rva + size)) return 0;
+        if (const u64 m = ec_view() ? chpe_of(base) : 0) {
+            const u32 r = *gp<u32>(m + 0x10), rn = *gp<u32>(m + 0x34);
+            for (u32 k = 0; k < rn; ++k)
+                if (*gp<u32>(base + r + 8 * k) == frva) { frva = *gp<u32>(base + r + 8 * k + 4); break; }
+        }
+        return base + frva;
+    }
+};
+}  // namespace
+
 void pe_exports(u64 base, const std::function<void(const char*, u64)>& fn) {
-    u32 lfanew = *gp<u32>(base + 0x3C);
-    u64 oh = base + lfanew + 24;
-    const u32 dirs = *gp<u16>(oh) == 0x20B ? 0x70 : 0x60;
-    u32 rva = *gp<u32>(oh + dirs), size = *gp<u32>(oh + dirs + 4);
-    if (!rva || !size) return;
-    u64 ed = base + rva;
+    const Exports all(base);
+    const u64 ed = all.dir;
+    if (!ed) return;
     u32 nnames = *gp<u32>(ed + 0x18);
-    u64 funcs = base + *gp<u32>(ed + 0x1C);
     u64 names = base + *gp<u32>(ed + 0x20);
     u64 ords = base + *gp<u32>(ed + 0x24);
     for (u32 i = 0; i < nnames; ++i) {
         const char* name = gp<const char>(base + *gp<u32>(names + 4 * i));
         u16 ord = *gp<u16>(ords + 2 * i);
-        u32 frva = *gp<u32>(funcs + 4 * ord);
-        if (frva >= rva && frva < rva + size) continue;  // forwarder
-        if (const u64 m = g_ec ? chpe_of(base) : 0) {
-            const u32 r = *gp<u32>(m + 0x10), rn = *gp<u32>(m + 0x34);
-            for (u32 k = 0; k < rn; ++k)
-                if (*gp<u32>(base + r + 8 * k) == frva) { frva = *gp<u32>(base + r + 8 * k + 4); break; }
-        }
-        fn(name, base + frva);
+        if (const u64 va = all.at(ord)) fn(name, va);
     }
+}
+
+u64 pe_export(u64 base, u32 ordinal) {
+    const Exports all(base);
+    if (!all.dir) return 0;
+    const u32 index = ordinal - *gp<u32>(all.dir + 0x10);
+    return index < *gp<u32>(all.dir + 0x14) ? all.at(index) : 0;
 }
 
 u64 pe_export(u64 base, const char* want) {
@@ -1051,6 +1170,24 @@ u64 pe_export(u64 base, const char* want) {
         if (!found && std::strcmp(name, want) == 0) found = va;
     });
     return found;
+}
+
+u64 loaded_dll(const char16_t* want) {
+    // PEB.Ldr, its InLoadOrderModuleList, and DllBase and BaseDllName of the LDR_DATA_TABLE_ENTRYs there
+    const u32 ldr = g_wow ? 0xC : 0x18, list = g_wow ? 0xC : 0x10, dll = g_wow ? 0x18 : 0x30, name = g_wow ? 0x2C : 0x58, ptr = g_wow ? 4 : 8;
+    auto at = [](u64 p) { return g_wow ? *gp<u32>(p) : *gp<u64>(p); };
+    auto& as = AddressSpace::get();
+    const u64 data = at(process().peb + (g_wow ? kWowPeb : 0) + ldr), head = data + list;
+    if (!data) return 0;
+    int left = 1024;  // other threads may load something meanwhile
+    for (u64 e = at(head); e != head && left-- && as.readable(e, name + 2 * ptr); e = at(e)) {
+        const u64 text = at(e + name + ptr);
+        const u32 size = *gp<u16>(e + name);
+        if (size == 2 * std::char_traits<char16_t>::length(want) && as.readable(text, size) &&
+            upcase(std::u16string(gp<char16_t>(text), size / 2)) == want)
+            return at(e + dll);
+    }
+    return 0;
 }
 
 std::vector<u8> pe_section_bytes(const std::string& host_path, const char* name) {

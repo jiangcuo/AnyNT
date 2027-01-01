@@ -45,8 +45,8 @@
 /* ValidTable & BlockEntry offsets for lock-free ASM L2 IBTC refill */
 #define A64JIT_VT_OFF_SLOTS              0x00
 #define A64JIT_VT_OFF_MASK               0x0C
-#define A64JIT_BLK_OFF_HOST_CODE         0x10
-#define A64JIT_BLK_OFF_VALID             0x24
+#define A64JIT_BLK_OFF_HOST_CODE         0x08
+#define A64JIT_BLK_OFF_VALID             0x10
 
 /* a64jit_regs_t field byte offsets */
 #define A64JIT_REGS_OFF_X0               0x000
@@ -62,9 +62,9 @@
 #define A64JIT_REGS_OFF_FPSR             0x314
 #define A64JIT_REGS_SIZE                 0x320
 
-/* Per-thread IBTC geometry: 65,536 entries x 16 bytes = 1 MiB (demand-paged mmap)
+/* Per-thread IBTC geometry: 4,096 entries x 16 bytes = 64 KiB (fits M4 128 KiB L1D!)
  * Hash: ((guest_pc >> 2) ^ (guest_pc >> 16)) & A64JIT_IBTC_MASK */
-#define A64JIT_IBTC_BITS                 16
+#define A64JIT_IBTC_BITS                 12
 #define A64JIT_IBTC_ENTRIES              (1u << A64JIT_IBTC_BITS)
 #define A64JIT_IBTC_MASK                 (A64JIT_IBTC_ENTRIES - 1u)
 
@@ -152,8 +152,8 @@ struct RunFrame {
 struct a64jit_thread_s {
     /* ---- Assembly-accessed hot prefix (offsets static_assert'd below) ---- */
     uint64_t        teb;               /* 0x000: Virtual guest x18 (Windows TEB) */
-    IbtcEntry*      ibtc_table;        /* 0x008: Per-thread 256 KiB IBTC array */
-    uint64_t        ibtc_mask;         /* 0x010: A64JIT_IBTC_MASK (0x3FFF) */
+    IbtcEntry*      ibtc_table;        /* 0x008: Per-thread 64 KiB IBTC array */
+    uint64_t        ibtc_mask;         /* 0x010: A64JIT_IBTC_MASK (0xFFF) */
     uint64_t        spill_0;           /* 0x018: Translator spill slot 0 (xT) */
     uint64_t        spill_1;           /* 0x020: Translator spill slot 1 (xS) */
     uint64_t        spill_x16;         /* 0x028: Trampoline/IBTC spill for x16 */
@@ -253,12 +253,17 @@ enum : uint16_t {
 };
 
 struct PcMapEntry {
-    uint32_t host_off;    /* Byte offset from BlockEntry::host_code */
-    uint32_t guest_off;   /* Byte offset from BlockEntry::guest_pc */
-    uint8_t  spill_reg0;  /* Guest GPR (0..30) spilled in ts->spill_0, or 0xFF */
-    uint8_t  spill_reg1;  /* Guest GPR (0..30) spilled in ts->spill_1, or 0xFF */
-    uint16_t flags;       /* A64JIT_PCMAP_* */
+    uint16_t host_word_off; /* Byte offset >> 2 from BlockEntry::host_code (up to 256 KiB) */
+    int16_t  guest_off;     /* Signed byte offset from BlockEntry::guest_pc (within 4 KiB page) */
+    uint8_t  spill_reg0;    /* Guest GPR (0..30) spilled in ts->spill_0, or 0xFF */
+    uint8_t  spill_reg1;    /* Guest GPR (0..30) spilled in ts->spill_1, or 0xFF */
+    uint16_t flags;         /* A64JIT_PCMAP_* */
+
+    uint32_t host_byte_off() const noexcept {
+        return static_cast<uint32_t>(host_word_off) << 2;
+    }
 };
+static_assert(sizeof(PcMapEntry) == 8, "PcMapEntry must be 8 bytes");
 
 struct ChainPatchSite {
     uint32_t host_off;        /* Byte offset of the `b L_stub` insn from host_code */
@@ -273,13 +278,13 @@ struct SubEntry {
 };
 
 struct BlockEntry {
-    uint64_t    guest_pc;
-    uint32_t    guest_size;
-    uint32_t    host_size;
-    uint8_t*    host_code;    /* In MAP_JIT: +0 = indirect entry, +8 = direct entry */
-    PcMapEntry* pc_map;       /* Sorted ascending by host_off */
-    uint32_t    pc_map_count;
-    uint32_t    valid;        /* 1 = valid, 0 = invalidated */
+    uint64_t    guest_pc;     /* 0x00 (shared prefix with 24-byte SubBlockEntry!) */
+    uint8_t*    host_code;    /* 0x08: In MAP_JIT: +0 = indirect entry, +8 = direct entry */
+    uint32_t    valid;        /* 0x10: 1 = valid, 0 = invalidated */
+    uint32_t    host_size;    /* 0x14 */
+    PcMapEntry* pc_map;       /* 0x18: Sorted ascending by host_word_off (parent only) */
+    uint32_t    pc_map_count; /* 0x20 */
+    uint32_t    guest_size;   /* 0x24 */
 
     void* host_indirect_entry() const { return host_code; }
     void* host_direct_entry()   const { return host_code + A64JIT_BLOCK_DIRECT_OFFSET; }
@@ -302,6 +307,8 @@ struct TranslateInput {
 };
 
 struct TranslateOutput {
+    uint64_t                    min_guest_pc;
+    uint64_t                    max_guest_pc_end;
     uint32_t                    guest_size;
     uint32_t                    host_size;
     std::vector<PcMapEntry>     pc_map;
@@ -403,8 +410,8 @@ void a64jit_runtime_invalidate_ibtc_pcs_all(const uint64_t* pcs, size_t count);
 void a64jit_runtime_flush_ibtc_all(void);
 void a64jit_dump_stats_if_enabled(void);
 
-/* Async-signal-safe helpers for SIGUSR1 thread suspend/context inspection */
-bool a64jit_signal_try_extract_regs(void* ucontext_ptr, a64jit_regs_t* out_regs) noexcept;
+/* Async-signal-safe helpers for SIGUSR1 thread suspend/context inspection/termination */
+bool a64jit_signal_try_extract_regs(void* ucontext_ptr, a64jit_regs_t* out_regs, bool allow_mid_insn = false) noexcept;
 void a64jit_signal_apply_regs(void* ucontext_ptr, const a64jit_regs_t* regs) noexcept;
 
 /* Check 4 KiB shadow VM permissions before translating code at guest_pc.

@@ -4,6 +4,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/prctl.h>
@@ -21,12 +22,14 @@
 #include <unordered_map>
 
 #include "boot.hpp"
+#include "counter.hpp"
 #include "debug.hpp"
 #include "console.hpp"
 #include "image.hpp"
 #include "spawn.hpp"
 #include "nt/power.hpp"
 #include "ke.hpp"
+#include "linux.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
 #include "oldlinux.hpp"
@@ -43,6 +46,7 @@ namespace pn {
 
 thread_local Thread* t_self = nullptr;
 NtdllEntry g_ntdll;
+extern std::atomic<u32> g_faults[3];
 
 static std::shared_ptr<Process> g_process = std::make_shared<Process>();
 Process& process() { return *g_process; }
@@ -117,7 +121,8 @@ void context_from_uc(const ucontext_t* ucc, Context& c) {
 void context_to_uc(const Context& c, ucontext_t* uc) {
     u32 fl = c.ContextFlags;
     if ((fl & CONTEXT_INTEGER) == CONTEXT_INTEGER)
-        for (int i = 0; i < 29; ++i) uc->uc_mcontext.regs[i] = c.X[i];
+        for (int i = 0; i < 29; ++i)
+            if (i != 18) uc->uc_mcontext.regs[i] = c.X[i];  // x18 is the TEB and belongs to the kernel
     if ((fl & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
         uc->uc_mcontext.regs[29] = c.X[29];
         uc->uc_mcontext.regs[30] = c.X[30];
@@ -157,6 +162,7 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec) {
     if (!AddressSpace::get().writable(sp, 0x450)) {
         logf("[exception] %08x at %llx: no room on the stack, terminating", rec.ExceptionCode,
              (unsigned long long)rec.ExceptionAddress);
+        dump_state(uc, 0);
         exit_process(rec.ExceptionCode);
     }
     std::memcpy(gp<void>(sp), &ctx, sizeof(ctx));
@@ -171,6 +177,7 @@ void raise_exception(ucontext_t* uc, const ExceptionRecord& rec) {
 // instructions. Both need aligned addresses where x64 does not. Done here, such an access costs one signal, and not a round
 // through the program's exception handling.
 static bool run_unaligned(ucontext_t* uc) {
+    g_faults[0].fetch_add(1, std::memory_order_relaxed);
     auto& m = uc->uc_mcontext;
     const u32 w = *gp<u32>(m.pc), size = w >> 30, n = w >> 5 & 31, t = w & 31;
     i64 off = 0;
@@ -186,7 +193,7 @@ static bool run_unaligned(ucontext_t* uc) {
         load = opc != 0, is_signed = opc > 1, wide = opc != 3;
         off = static_cast<i64>(static_cast<u64>(w >> 12 & 0x1FF) << 55) >> 55;
     } else {
-        return has_detour(m.pc) || run_unaligned_atomic(uc);
+        return has_detour(m.pc) || run_stopped_store(uc) || run_unaligned_exclusive(uc) || run_unaligned_atomic(uc);
     }
     const u64 at = (n == 31 ? m.sp : m.regs[n]) + static_cast<u64>(off), bytes = 1ull << size;
     auto& as = AddressSpace::get();
@@ -203,7 +210,7 @@ static bool run_unaligned(ucontext_t* uc) {
         std::atomic_thread_fence(std::memory_order_release);
         std::memcpy(gp<void>(at), &v, bytes);
     }
-    if (g_ec) unaligned_again(m.pc);
+    if (g_ec || g_wow) unaligned_again(m.pc);
     m.pc += 4;
     return true;
 }
@@ -239,7 +246,7 @@ static void to_emulator(ucontext_t* uc) {
     uc->uc_mcontext.pc = g_ntdll.KiUserEmulationDispatcher;
 }
 
-bool deliver_apc(ucontext_t* uc, u32 status_for_x0) {
+bool deliver_apc(ucontext_t* uc, u64 status_for_x0) {
     Thread* th = t_self;
     if (!th) return false;
     Apc apc;
@@ -338,6 +345,18 @@ void dump_state(ucontext_t* uc, u64 addr) {
         }
 }
 
+// ntdll.dll waits a random time between two looks at a lock, and takes the cycle counter's last bits for it: (cycles & (n - 1)) + n. That
+// counter is a signal here, and threads that want the same locks come to it 30,000 times a second. The last bits of the timer's
+// counter, which can be read, are as good; whoever wants to know the cycles goes on getting them.
+static void random_from_timer(u64 pc, u32 mrs) {
+    static std::atomic<u32> seen{0};
+    if (seen.fetch_add(1, std::memory_order_relaxed) % 16 != 15 || !AddressSpace::get().readable(pc, 12)) return;
+    const u32 less = *gp<u32>(pc + 4), both = *gp<u32>(pc + 8), n = less & 31, rt = mrs & 31;
+    if ((less & 0xFFFFFC00) != 0x51000400) return;                                      // sub wN, w?, #1
+    if (both != (0x0A000000 | rt << 16 | n << 5 | n) && both != (0x0A000000 | n << 16 | rt << 5 | n)) return;  // and wN, wN, wT
+    change_code(pc, 0xD53BE040 | rt);                                                     // mrs xT, CNTVCT_EL0
+}
+
 // Windows lets user mode read (and a few runtimes write/probe) several ARM64 system registers
 // that Linux traps with SIGILL. MRS is 1101 0101 0011 op0(1) op1(3) CRn(4) CRm(4) op2(3) Rt(5)
 // and MSR is 1101 0101 0001 op0(1) op1(3) CRn(4) CRm(4) op2(3) Rt(5).
@@ -345,6 +364,12 @@ static bool emulate_sysreg(ucontext_t* uc) {
     u64 pc = uc->uc_mcontext.pc;
     if (!AddressSpace::get().readable(pc, 4)) return false;
     u32 insn = *gp<u32>(pc);
+    if (on_linux()) {
+        const u32 real = linux_counter(insn);
+        if (real == insn && (insn & 0xFFDFF000) == 0xD51B9000 && linux_no_counter())
+            fatal("[trap] the instruction %08x at %llx was not replaced", insn, (unsigned long long)pc);
+        insn = real;
+    }
     const u32 op = insn & 0xFFF00000;
     const u32 sysreg = (insn >> 5) & 0x7FFF;  // o0:op1:CRn:CRm:op2
     const u32 rt = insn & 0x1F;
@@ -372,13 +397,15 @@ static bool emulate_sysreg(ucontext_t* uc) {
     switch (sysreg) {
         case 0x5CE8:  // PMCCNTR_EL0 (S3_3_C9_C13_0), the cycle counter: 2 GHz, as the cycles of threads and processes are
             value = interrupt_time_100ns() * 200;
+            random_from_timer(pc, insn);
             break;
         case 0x5F01:  // CNTPCT_EL0 (S3_3_C14_C0_1): some kernels restrict physical counter access
         case 0x5F02:  // CNTVCT_EL0 (S3_3_C14_C0_2)
             asm volatile("mrs %0, cntvct_el0" : "=r"(value));
             break;
         case 0x5F00:  // CNTFRQ_EL0 (S3_3_C14_C0_0)
-            asm volatile("mrs %0, cntfrq_el0" : "=r"(value));
+        case 0x4708:  // CNTKCTL_EL1 (S3_0_C14_C1_0), which stands in its place where a core does not say it (counter.hpp)
+            value = counter_frequency();
             break;
         case 0x5CE0:  // PMCR_EL0 (S3_3_C9_C12_0)
         case 0x5CE1:  // PMCNTENSET_EL0 (S3_3_C9_C12_1)
@@ -445,8 +472,10 @@ StackGrowth grow_stack(u64 addr) {
         const u64 base = get(0x08, 0x04), limit = get(0x10, 0x08);
         const u64 guaranteed = wow ? *gp<u32>(teb + 0xF78) : *gp<u32>(teb + 0x1748);  // SetThreadStackGuarantee
         MemInfo m;
-        if (page >= limit || limit > base || !as.query(page, m)) continue;
+        if (page >= base || limit > base || !as.query(page, m)) continue;
         const u64 lowest = m.AllocationBase;  // the TEB's DeallocationStack is 0 in a fiber
+        const u64 guard = std::max<u64>(3 * kPage, align_up(guaranteed, kPage) + kPage), floor = lowest + kPage;
+        // Above the limit it is a page that the program protected itself, and the stack grows from there again (_resetstkoflw, Java).
         if (!as.query(limit, m) || m.AllocationBase != lowest || !as.clear_guard(page)) continue;
         auto commit = [&](u64 from, u64 to, u32 prot) {
             u64 size = to - from;
@@ -454,7 +483,6 @@ StackGrowth grow_stack(u64 addr) {
         };
         auto set_limit = [&](u64 v) { wow ? void(*gp<u32>(teb + 0x08) = u32(v)) : void(*gp<u64>(teb + 0x10) = v); };
         if (!commit(page + kPage, limit, PAGE_READWRITE)) return StackGrowth::None;  // guard pages that it jumped over
-        const u64 guard = std::max<u64>(3 * kPage, align_up(guaranteed, kPage) + kPage), floor = lowest + kPage;
         if (page < floor + guard) {  // the rest is for the program to handle that
             commit(floor, page, PAGE_READWRITE);
             set_limit(std::min(floor, page));
@@ -479,7 +507,7 @@ static bool pass_over(ucontext_t* uc, u64 addr) {
     const bool vector = w >> 26 & 1;
     i64 step = 0;  // what the address register moves by
     bool load = false;
-    u32 t2 = 31;
+    u32 t2 = 31, registers = 1;
     bool pair = false;
     if ((w & 0xFFFFFFE0) == 0xD50B7420) {  // DC ZVA, of memset
     } else if ((w & 0x3A000000) == 0x28000000) {  // LDP, STP
@@ -492,13 +520,26 @@ static bool pass_over(ucontext_t* uc, u64 addr) {
         if ((w & 0x3B200400) == 0x38000400) step = static_cast<i64>(static_cast<u64>(w >> 12 & 0x1FF) << 55) >> 55;
     } else if ((w & 0x3FBFFC00) == 0x089FFC00) {  // STLR, LDAR
         load = w >> 22 & 1;
+    } else if ((w & 0xBE000000) == 0x0C000000) {  // LD1 to LD4 and ST1 to ST4, of loops over pixels
+        load = w >> 22 & 1;
+        const u32 op = w >> 12 & 15, wide = w >> 30 & 1, rm = w >> 16 & 31;
+        u32 bytes;
+        if (w >> 24 & 1) {  // one element of each register, or one for all of it
+            const u32 kind = op >> 2, unit = w >> 10 & 3;
+            registers = ((op >> 1 & 1) << 1 | (w >> 21 & 1)) + 1;
+            bytes = registers << (kind == 3 ? unit : kind == 2 && unit & 1 ? 3 : kind);
+        } else {
+            registers = op == 7 ? 1 : op == 8 || op == 10 ? 2 : op == 4 || op == 6 ? 3 : 4;
+            bytes = registers * (8u << wide);
+        }
+        if (w >> 23 & 1) step = rm == 31 ? bytes : static_cast<i64>(m.regs[rm]);
     } else {
         return false;
     }
     if (load && vector) {
         auto* f = fpsimd_of(uc);
         if (!f) return false;
-        f->vregs[t] = 0;
+        for (u32 i = 0; i < registers; ++i) f->vregs[(t + i) & 31] = 0;
         if (pair) f->vregs[t2] = 0;
     } else if (load) {
         if (t != 31) m.regs[t] = 0;
@@ -537,40 +578,51 @@ static bool allow_stale_fault_retry(u64 pc, u64 addr) {
     return true;
 }
 
+static void on_sigsys(int, siginfo_t* si, void* ucv);
+
 static void on_fault(int sig, siginfo_t* si, void* ucv) {
     ENTER_HOST();
     auto* uc = static_cast<ucontext_t*>(ucv);
     u64 pc = uc->uc_mcontext.pc;
-    const StackGrowth grown = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? grow_stack(reinterpret_cast<u64>(si->si_addr)) : StackGrowth::None;
+    if (g_untrapped && sig == SIGILL && !host_pc(pc) && is_service_call(*gp<u32>(pc))) {
+        uc->uc_mcontext.pc += 4;
+        return on_sigsys(sig, si, ucv);
+    }
+    if (sig != SIGBUS) g_faults[sig == SIGSEGV ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+    const u64 at = reinterpret_cast<u64>(si->si_addr);
+    const StackGrowth grown = sig == SIGSEGV ? grow_stack(at) : StackGrowth::None;
     if (grown == StackGrowth::Done || (grown == StackGrowth::Overflow && host_pc(pc))) return;
-    if (const u64 at = reinterpret_cast<u64>(si->si_addr); grown == StackGrowth::None && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
+    bool guarded = false;
+    if (grown == StackGrowth::None && sig == SIGSEGV) {
         const u64 esr = fault_esr(uc);
-        const u32 ec = static_cast<u32>((esr >> 26) & 0x3F);
-        const bool is_exec = ec == 0x20;
-        const bool is_data = ec == 0x24;
-        const bool is_write = is_data && ((esr >> 6) & 1);
-        if (is_exec || is_data) {
+        const bool is_write = (esr >> 6) & 1;
+        const bool is_exec = at == pc;
+        if (is_write && AddressSpace::get().clean(at)) {
+            if (host_pc(pc)) return about_to_write(at, 1);
+            if (t_self && t_self->writes_code) return AddressSpace::get().mark(at, 1, false);
+            leave_piece(uc);
+            leave_detour(uc, true);
+            return raise_code_written(uc, at);
+        }
+        // The guard goes first: of several threads that come to such a page at once one gets the exception, and for the others it is open then.
+        guarded = !t_stand && !host_pc(pc) && AddressSpace::get().clear_guard(at);
+        if (!guarded) {
+            if (AddressSpace::get().commit_extended_view(at)) return;
+            if (AddressSpace::get().allowed_since(at, is_write ? PROT_WRITE : is_exec ? PROT_EXEC : PROT_READ)) return;
             const AccessFault kind = AddressSpace::get().classify_fault(at, is_write, is_exec);
-            if (kind == AccessFault::CleanCode) {
-                if (host_pc(pc)) return about_to_write(at, 1);
-                if (t_self && t_self->writes_code) return AddressSpace::get().mark(at, 1, false);
-                leave_piece(uc);
-                leave_detour(uc, true);
-                return raise_code_written(uc, at);
-            }
             if (kind == AccessFault::Allowed && allow_stale_fault_retry(pc, at)) return;
         }
     }
     if (Stand* s = t_stand; s && (sig == SIGSEGV || sig == SIGBUS)) {
-        s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
+        s->sig = sig, s->code = si->si_code, s->addr = at;
         siglongjmp(s->back, 1);
     }
-    if (sig == SIGSEGV && host_pc(pc) && pass_over(uc, reinterpret_cast<u64>(si->si_addr))) return;
+    if (sig == SIGSEGV && host_pc(pc) && pass_over(uc, at)) return;
     if (host_pc(pc) || !g_ntdll.KiUserExceptionDispatcher) dump_and_die(strsignal(sig), si, uc);
     leave_piece(uc);
     leave_detour(uc, true);
     pc = uc->uc_mcontext.pc;
-    u64 addr = reinterpret_cast<u64>(si->si_addr);
+    u64 addr = at;
     int code = si->si_code;
     bool stood = false;
     if ((g_ec || g_wow) && sig == SIGBUS && code == BUS_ADRALN && run_unaligned(uc)) return tell_translator(uc);
@@ -578,13 +630,19 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
         Stand s;
         if (sigsetjmp(s.back, 0) == 0) {
             t_stand = &s;
+            const u32 raw = *gp<u32>(pc);
             const bool done = run_atomic(uc);
             t_stand = nullptr;
-            if (done && g_verbose >= 3) logf("[trap] an atomic instruction at %llx, from %llx", (unsigned long long)pc, (unsigned long long)uc->uc_mcontext.regs[30]);
-            if (done || emulate_sysreg(uc)) return tell_translator(uc);
+            if (done) {
+                if (uc->uc_mcontext.pc == pc + 4) patch_atomic_site(pc, raw);
+                if (g_verbose >= 3) logf("[trap] an atomic instruction at %llx, from %llx", (unsigned long long)pc, (unsigned long long)uc->uc_mcontext.regs[30]);
+                return tell_translator(uc);
+            }
+            if (emulate_sysreg(uc)) return tell_translator(uc);
         } else {
             t_stand = nullptr;
             sig = s.sig, code = s.code, addr = s.addr, stood = true;
+            guarded = sig == SIGSEGV && AddressSpace::get().clear_guard(addr);
         }
     }
 
@@ -595,7 +653,7 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
         case SIGBUS: {
             if (grown == StackGrowth::Overflow) {
                 rec.ExceptionCode = st::STACK_OVERFLOW;
-            } else if (sig == SIGSEGV && AddressSpace::get().clear_guard(addr)) {
+            } else if (guarded) {
                 rec.ExceptionCode = st::GUARD_PAGE_VIOLATION;
             } else if (sig == SIGBUS && code == BUS_ADRALN) {
                 rec.ExceptionCode = st::DATATYPE_MISALIGNMENT;
@@ -637,6 +695,7 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
             rec.ExceptionCode = st::INTEGER_DIVIDE_BY_ZERO;
             break;
         case SIGTRAP: {
+            if ((g_ec || g_wow) && run_stopped_store(uc)) return tell_translator(uc);
             if (debug_breakpoint(uc)) return;
             u32 insn = *gp<u32>(pc);
             u32 imm = (insn & 0xFFE0001F) == 0xD4200000 ? (insn >> 5) & 0xFFFF : 0;
@@ -649,6 +708,8 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
             if (imm == 0xF004) {
                 rec.ExceptionCode = st::INTEGER_DIVIDE_BY_ZERO;
                 uc->uc_mcontext.pc += 4;
+                // Windows' own libraries divide by what they learn of the processor (#461).
+                PN_INFO("[exception] divided by zero on processor %d, whose counter has %llu Hz", sched_getcpu(), (unsigned long long)said_frequency());
             } else if (imm == 0xF002) {
                 rec.ExceptionCode = 0xC0000420;  // STATUS_ASSERTION_FAILURE
             } else if ((g_ec || g_wow) && imm >= 0xF800 && imm <= 0xF803) {
@@ -663,7 +724,14 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
                 rec.ExceptionCode = st::BREAKPOINT;
                 rec.NumberParameters = 1;
             }
-            if (g_verbose >= 1) logf("[exception] brk #0x%x at pc=%llx", imm, (unsigned long long)pc);
+            if ((g_ec || g_wow) && (imm == 0xF00E || imm == 0xF00F) && g_verbose >= 1 && g_verbose < 2) {
+                // Programs that the translator runs have these by the thousand, which pushed all else out of the log.
+                static std::atomic<u32> told;
+                const u32 k = told.fetch_add(1, std::memory_order_relaxed);
+                if (k < 8) logf("[exception] brk #0x%x at pc=%llx%s", imm, (unsigned long long)pc, k == 7 ? ", more of the translator's are not logged" : "");
+            } else if (g_verbose >= 1) {
+                logf("[exception] brk #0x%x at pc=%llx", imm, (unsigned long long)pc);
+            }
             break;
         }
     }
@@ -749,7 +817,7 @@ static u64 guest_return_stub() {
         p[1] = 0x910003E0;  // mov x0, sp
         p[2] = 0xD2800101;  // mov x1, #8
         p[3] = 0xD2800002;  // mov x2, #0
-        p[4] = 0xD4000001 | syscall_number("NtCallbackReturn") << 5;  // svc. Not read from ntdll: programs put hooks there
+        p[4] = (g_untrapped ? kHvc : kSvc) | syscall_number("NtCallbackReturn") << 5;  // svc. Not read from ntdll: programs put hooks there
         p[5] = 0xD4200000;  // brk #0
         // An x64 function returns to p[7], with its result in rax. The translator only goes back to what follows a call.
         p[6] = 0xD63F0200;  // blr x16
@@ -916,11 +984,15 @@ static u32* doorbell(const Thread& th) {
 
 // The thread is in translated code, or in the translator, where it may hold locks: not a place to stop it.
 static bool translating(const Thread& th, const ucontext_t* uc) {
-    if (!doorbell(th) || !ec_native(uc->uc_mcontext.pc)) return false;
+    if (!uc || !doorbell(th) || !ec_native(uc->uc_mcontext.pc)) return false;
     auto ours = [](u64 at) { return at >= g_translator && at < g_translator_end; };
     const bool entering = uc->uc_mcontext.pc - g_ntdll.KiUserEmulationDispatcher < 0x40;
-    return *gp<u8>(*gp<u64>(th.teb + kTebChpeV2CpuAreaInfo)) || entering || ours(uc->uc_mcontext.pc) || ours(uc->uc_mcontext.regs[30]);
+    const u64 area = *gp<u64>(th.teb + kTebChpeV2CpuAreaInfo), sp = uc->uc_mcontext.sp;
+    const bool its_stack = sp >= *gp<u64>(area + 0x10) && sp < *gp<u64>(area + 8);  // in what it calls, too, such as a wait for a lock
+    return *gp<u8>(area) || entering || its_stack || ours(uc->uc_mcontext.pc) || ours(uc->uc_mcontext.regs[30]);
 }
+
+bool ends_in_call(const Thread& th) { return th.ending && !translating(th, th.in_call.load()); }
 
 // This thread is about to run its program again at uc: what others asked for happens first.
 static void obey(Thread* th, ucontext_t* uc, bool* ctx_modified = nullptr) {
@@ -930,10 +1002,15 @@ static void obey(Thread* th, ucontext_t* uc, bool* ctx_modified = nullptr) {
             Context ctx;
             std::memcpy(&ctx, gp<void>(uc->uc_mcontext.sp), sizeof ctx);
             context_to_uc(ctx, uc);
+            if (ctx_modified) *ctx_modified = true;
         }
-        if (translating(*th, uc) && ++th->rings < (th->ending ? 80 : 500)) {  // who wants it to stop asks again soon
-            __atomic_store_n(doorbell(*th), 1, __ATOMIC_SEQ_CST);
-            return;
+        if (translating(*th, uc)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (th->rung == decltype(now){}) th->rung = now;
+            if (now - th->rung < std::chrono::milliseconds(500)) {  // who wants it to stop asks again soon
+                __atomic_store_n(doorbell(*th), 1, __ATOMIC_SEQ_CST);
+                return;
+            }
         }
         th->halted = uc;
         wait_cv().notify_all();
@@ -947,7 +1024,7 @@ static void obey(Thread* th, ucontext_t* uc, bool* ctx_modified = nullptr) {
             if (ctx_modified) *ctx_modified = true;
         }
         if (u32* bell = doorbell(*th); bell && *bell) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
-        th->rings = 0;
+        th->rung = {};
         update_control(*th);
     }
     if (th->ending) exit_current_thread(th->ending_status);
@@ -955,7 +1032,8 @@ static void obey(Thread* th, ucontext_t* uc, bool* ctx_modified = nullptr) {
 
 // Until the thread is where it cannot run its program any more. wait_mutex() held; false if it did not get there.
 static bool stop_thread(Thread& th, std::unique_lock<std::mutex>& lk, int ms) {
-    for (int i = 0; i < ms; ++i) {
+    // By the clock: others that wake the waiters make each wait shorter.
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms); std::chrono::steady_clock::now() < end;) {
         // A thread that is suspended from the start has not registered a context yet.
         const ucontext_t* call = th.in_call.load();
         if (th.exited || th.halted || (call && !translating(th, call)) || !th.started) return true;
@@ -978,14 +1056,20 @@ NTSTATUS suspend_thread(Thread& th, u32& previous) {
     return st::SUCCESS;
 }
 
+// Nobody suspends it any more. wait_mutex() held.
+static void let_go(Thread& th) {
+    update_control(th);
+    if (u32* bell = doorbell(th); bell && !th.halted) {  // it did not get there
+        __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
+        th.rung = {};
+    }
+    wake_waiters();
+}
+
 NTSTATUS resume_thread(Thread& th, u32& previous) {
     std::lock_guard lk(wait_mutex());
     previous = static_cast<u32>(th.suspend_count);
-    if (th.suspend_count > 0 && --th.suspend_count == 0) {
-        update_control(th);
-        if (u32* bell = doorbell(th); bell && !th.halted) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);  // it did not get there
-        wake_waiters();
-    }
+    if (th.suspend_count > 0 && --th.suspend_count == 0) let_go(th);
     return st::SUCCESS;
 }
 
@@ -1006,11 +1090,7 @@ NTSTATUS thread_context(Thread& th, Context& out) {
     bool running = th.suspend_count == 0;
     if (running) ++th.suspend_count, update_control(th);
     bool ok = stop_thread(th, lk, 1000) && current_context(th, out);
-    if (running && --th.suspend_count == 0) {
-        update_control(th);
-        if (u32* bell = doorbell(th); bell && !th.halted) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);  // it did not get there
-        wake_waiters();
-    }
+    if (running && --th.suspend_count == 0) let_go(th);
     return ok ? st::SUCCESS : st::UNSUCCESSFUL;
 }
 
@@ -1036,8 +1116,12 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
     th->ending_status = status;
     update_control(*th);
     wake_waiters();
-    for (int i = 0; i < 100 && !th->exited; ++i) {
-        if (!th->in_call.load()) syscall(SYS_tkill, static_cast<pid_t>(th->tid / 8), SIGUSR1);
+    const auto began = std::chrono::steady_clock::now();
+    while (!th->exited) {
+        const auto waited = std::chrono::steady_clock::now() - began;
+        ucontext_t* call = th->in_call.load();
+        if (waited >= std::chrono::seconds(1) || (waited >= std::chrono::milliseconds(100) && call && !translating(*th, call))) break;
+        if (!call) syscall(SYS_tkill, static_cast<pid_t>(th->tid / 8), SIGUSR1);
         wait_cv().wait_for(lk, std::chrono::milliseconds(1));
     }
     if (th->exited) return;
@@ -1055,7 +1139,7 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
     if (t_self) t_self->in_call.store(uc);
     u64 pc = uc->uc_mcontext.pc;
     u32 insn = *gp<u32>(pc - 4);
-    if ((insn & 0xFFE0001F) != 0xD4000001) dump_and_die("unexpected system call", si, uc);
+    if (!is_service_call(insn)) dump_and_die("unexpected system call", si, uc);
     Call c{uc, t_self};
     dispatch_syscall((insn >> 5) & 0xFFFF, c);
     if (stopped()) park();
@@ -1093,9 +1177,21 @@ static void install_seccomp() {
     }
     std::fclose(f);
 
+    // Merge adjacent executable mappings and check the range containing pocketnt itself first,
+    // since the vast majority of host Linux syscalls originate from our own binary or libc.
+    std::sort(g_host_text.begin(), g_host_text.end());
+    std::vector<std::pair<u64, u64>> merged;
+    for (auto [a, b] : g_host_text) {
+        if (!merged.empty() && merged.back().second >= a) merged.back().second = std::max(merged.back().second, b);
+        else merged.emplace_back(a, b);
+    }
+    const u64 self_ip = reinterpret_cast<u64>(&install_seccomp);
+    auto self_it = std::find_if(merged.begin(), merged.end(), [&](auto& r) { return self_ip >= r.first && self_ip < r.second; });
+    if (self_it != merged.end() && self_it != merged.begin()) std::rotate(merged.begin(), self_it, self_it + 1);
+
     // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
     std::vector<std::pair<u64, u64>> parts;
-    for (auto [a, b] : g_host_text) {
+    for (auto [a, b] : merged) {
         while (a < b) {
             u64 win_end = (a | 0xFFFFFFFFull) + 1;
             u64 e = std::min(b, win_end);
@@ -1127,6 +1223,7 @@ static void install_seccomp() {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) fatal("PR_SET_NO_NEW_PRIVS failed");
     if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp) != 0) fatal("seccomp filter rejected: %s", strerror(errno));
     PN_INFO("[trap] seccomp active: %zu host code ranges pass, every other svc traps", g_host_text.size());
+    if (std::getenv("POCKETNT_UNTRAPPED")) g_untrapped = true;  // for tests
 }
 
 // Without the handler the question where a thread is would end its process.
@@ -1212,12 +1309,13 @@ u64 next_client_id() {
 
 [[noreturn]] void run_initial_thread(Thread* th, const Context& ctx) {
     t_self = th;
-    trap_thread_init(th);
+    if (!th->altstack) trap_thread_init(th);
     // The thread starts in LdrInitializeThunk with a CONTEXT on its stack that NtContinue
     // later resumes at RtlUserThreadStart.
     u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
     std::memcpy(gp<void>(sp), &ctx, sizeof(Context));
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
+        if (th->ending) exit_current_thread(th->ending_status);  // it never began: none of its code runs, which could take locks
         u64 regs[33] = {};
         regs[0] = sp;
         regs[1] = g_ntdll.base;  // LdrInitializeThunk(Context, NtdllBase)
@@ -1227,12 +1325,22 @@ u64 next_client_id() {
         pn_enter(regs);
     }
     // NtTerminateThread jumped back here.
+    {
+        std::unique_lock lk(wait_mutex());
+        wait_cv().wait(lk, [&] { return th->suspend_count == 0 || th->ending; });  // who suspended it may be looking at its stack
+        th->ending = true;
+    }
     if (th->win32) win32k::thread_gone(static_cast<u32>(th->tid));
     power_thread_gone(*th);
     unregister_thread(th);
     ke::thread_ended(th->tid);
+    HostThread used;
+    host_thread(getpid(), th->tid, used);
+    free_thread_memory(th);  // before anybody hears of the end: who waited for it may need the room for the next one
     {
         std::lock_guard lk(wait_mutex());
+        th->used = used;
+        th->ended = std::max(shown_time_100ns(), used.created);  // a short one may begin after the time that is shown
         th->exited = true;
         wake_waiters();
     }
@@ -1249,17 +1357,9 @@ u64 next_client_id() {
     sigaltstack(&ss, nullptr);
     munmap(th->altstack, kAltStack);
     for (void* s : th->callout_stacks) munmap(s, kAltStack);
-    u64 b = th->stack_alloc, z = 0;
-    if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
-    if (g_ec) {  // what the translator had for it, its stack too
-        u64 area;
-        {
-            std::lock_guard lk(wait_mutex());  // for who looks for the doorbell
-            area = std::exchange(*gp<u64>(th->teb + kTebChpeV2CpuAreaInfo), 0);
-        }
-        if (area) AddressSpace::get().free(area, z = 0, MEM_RELEASE);
-    }
     while (main_thread) pause();
+    t_self = nullptr;
+    ENTER_HOST();
     pthread_exit(nullptr);
 }
 
@@ -1307,6 +1407,9 @@ static void* host_thread_main(void* p) {
     *gp<u64>(th->teb + 0x48) = th->tid;   // ClientId.UniqueThread
     *gp<u64>(th->teb + 0x7E0) = th->tid;  // RealClientId.UniqueThread
     if (g_wow) for (u32 at : {0x24, 0x6B8}) *gp<u32>(th->teb + kWowTeb + at) = static_cast<u32>(th->tid);  // the same two
+    // Before anybody can find it: who stops it sends signal after signal, and Android's own stack for them has room for six.
+    t_self = th.get();
+    trap_thread_init(th.get());
     register_thread(th);
     sem_post(&si->started);
     if (suspended) {
@@ -1327,8 +1430,10 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     th->start = start;
     th->param = param;
     th->suspend_count = suspended ? 1 : 0;
-    NTSTATUS s = setup_thread_memory(th.get(), reserve, commit);
-    if (!nt_success(s)) return s;
+    if (NTSTATUS s = setup_thread_memory(th.get(), reserve, commit); !nt_success(s)) {
+        free_thread_memory(th.get());
+        return s;
+    }
     StartInfo si;
     si.th = th;
     update_control(*th);
@@ -1351,7 +1456,10 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     pthread_t t;
     int rc = pthread_create(&t, &attr, host_thread_main, &si);
     pthread_attr_destroy(&attr);
-    if (rc != 0) return st::INSUFFICIENT_RESOURCES;
+    if (rc != 0) {
+        free_thread_memory(th.get());
+        return st::INSUFFICIENT_RESOURCES;
+    }
     sem_wait(&si.started);
     sem_destroy(&si.started);
     out = th;
@@ -1633,11 +1741,11 @@ void patch_syscall_stubs(u64 base, const ImageInfo& img, const std::u16string& n
         const u32 w1 = *gp<u32>(va + 4);
         u64 patch_va = 0;
         u32 ssn = 0;
-        if ((w0 & 0xFFE0001Fu) == 0xD4000001u && w1 == 0xD65F03C0u) {
+        if (is_service_call(w0) && w1 == 0xD65F03C0u) {
             patch_va = va;
             ssn = (w0 >> 5) & 0xFFFFu;
         } else if ((w0 & 0xFFFFFF3Fu) == 0xD503241Fu && in_exec(va, 12) &&
-                   (w1 & 0xFFE0001Fu) == 0xD4000001u && *gp<u32>(va + 8) == 0xD65F03C0u) {
+                   is_service_call(w1) && *gp<u32>(va + 8) == 0xD65F03C0u) {
             patch_va = va + 4;
             ssn = (w1 >> 5) & 0xFFFFu;
         } else {

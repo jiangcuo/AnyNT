@@ -18,6 +18,7 @@ struct PortObject : Object {
     std::shared_ptr<Object> completion;  // where arrivals are announced, in the owner's process
     u64 key = 0;
     u32 announced = 0;  // of the port's arrivals
+    bool closing = false;  // one of the kernel's own was disconnected, and its last message was not read yet
     bool waitable() const override { return port != nullptr; }
     bool signaled(Thread*) const override;
 };
@@ -37,6 +38,8 @@ void alpc_nsi_service();
 bool alpc_nsi_notify(const std::vector<u8>& ndr);
 // Starts the event log service if it does not run, and waits for it.
 void alpc_event_log();
+void alpc_task_scheduler();  // starts it and waits
+void alpc_user_manager(bool starts);  // the service is loaded, or the DLL to ask it with
 // This process can read event logs, not only write them.
 void alpc_reads_events();
 // Queues a packet on an I/O completion port (nt/iocp.cpp). wait_mutex() held.

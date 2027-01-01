@@ -59,7 +59,7 @@ public:
     // NtFreeVirtualMemory semantics.
     NTSTATUS free(u64& base, u64& size, u32 type);
     NTSTATUS protect(u64& base, u64& size, u32 prot, u32& old_prot);
-    bool query(u64 addr, MemInfo& out);
+    bool query(u64 addr, MemInfo& out, bool* changed = nullptr);
 
     // Maps a view and records it. fd < 0 means anonymous zero memory. Every page of the
     // view starts committed with `prot`, but for those from `committed` on (0: all are): committing
@@ -68,7 +68,7 @@ public:
     NTSTATUS map_view(u64& base, u64 size, u32 type, u32 prot, int fd, u64 offset, bool shared,
                       std::shared_ptr<Section> section, u64 zero_bits = 0, u64 committed = 0, u64 behind = 0);
     NTSTATUS unmap_view(u64 base, bool leave_placeholder = false);
-    void extend_section(const Section& sec, u64 new_size);
+    NTSTATUS extend_section(Section& section, u64& size);
     bool commit_extended_view(u64 addr);
     std::shared_ptr<Section> section_at(u64 addr);
     std::vector<std::shared_ptr<Section>> sections();  // of all views
@@ -88,6 +88,10 @@ public:
     // The kernel is about to write there itself. The pages that were clean and no longer are.
     std::vector<u64> open_clean(u64 addr, u64 len);
 
+    // For a thread that was stopped at an access (PROT_READ, PROT_WRITE or PROT_EXEC): another one may have allowed it since. Then
+    // it is only to be done again.
+    bool allowed_since(u64 addr, int access);
+
     // Clears PAGE_GUARD from the page containing addr. Returns false when it had none.
     bool clear_guard(u64 addr);
 #if defined(POCKETNT_DARWIN_A64JIT)
@@ -97,6 +101,11 @@ public:
     // Reserves the 4 GiB WOW64 host window at kWow32Base (0x80_0000_0000) and maps KUSD RO inside it.
     static constexpr u64 kWow32Base = 0x8000000000ull;
     void enable_wow32_window(int kusd_fd);
+    // Copy-on-write materialization for file-backed PAGE_WRITECOPY views on macOS XNU
+    // (XNU MAP_PRIVATE snapshots at mmap time, so unmodified COW views stay MAP_SHARED RO
+    // until first write to preserve live coherence with MAP_SHARED writers and NtExtendSection).
+    bool cow_fault(u64 addr);
+    void cow_prepare(u64 addr, u64 len);
 #endif
 
 private:
@@ -108,7 +117,10 @@ private:
         u32 prot;   // meaningful when committed
         u32 type;   // MEM_PRIVATE, MEM_MAPPED, MEM_IMAGE
         bool shared = false;  // a view: what is written to it goes to the section
+        bool extendible = false;  // reserved tail of a file view, until explicitly committed or decommitted
         bool reset_hint = false;  // advised reclaimable via MEM_RESET
+        bool changed = false;  // of an image: it could be written to since it was mapped, and may differ from the file
+        bool marked = false;      // reserved, but part of the mapping around it, and closed by marks on its pages
     };
     struct Alloc {
         u64 size;
@@ -132,6 +144,10 @@ private:
     void split_at(u64 addr);
     bool make_private(u64 start, u64 end);
     void apply(u64 start, u64 end, u32 state, u32 prot);
+    bool open_pages(u64 start, u64 end, u32 prot);
+    bool close_in_place(u64 start, u64 end);
+    void set_marked(u64 start, u64 end);
+    Region* region_at(u64 addr, u64 alloc_base);
     void drop_clean(u64 start, u64 end);
     u64 discard_range(u64 start, u64 end);
     bool undo_reset_range(u64 start, u64 end);
@@ -151,6 +167,9 @@ private:
     std::array<Known, 16> known_;
     std::set<u64> clean_;  // addresses of pages
     std::atomic<size_t> cleans_{0};
+#if defined(POCKETNT_DARWIN_A64JIT)
+    std::atomic<bool> has_cow_{false};
+#endif
     size_t next_known_ = 0;
 };
 

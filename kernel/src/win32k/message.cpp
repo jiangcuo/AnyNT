@@ -1,6 +1,7 @@
 // Messages: sending, thread queues, input and activation, timers, GetMessage.
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 #include "narrow.hpp"
 #include "../boot.hpp"
@@ -8,6 +9,7 @@
 #include "../nls.hpp"
 #include "../syscall.hpp"
 #include "../vm.hpp"
+#include "gpu.hpp"
 #include "window.hpp"
 
 namespace pn::win32k {
@@ -74,9 +76,9 @@ u32 self(Call& c) { return static_cast<u32>(c.th->tid); }
 // What is in the queue now, as QS_* bits.
 u32 queue_bits(Queue& q) {
     u32 b = 0;
-    if (!q.posted.empty() || q.quit) b |= QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+    if (!q.posted.empty() || !q.idle.empty() || q.quit) b |= QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
     if (!q.input.empty()) b |= QS_INPUT | QS_RAWINPUT;
-    if (!q.sent.empty()) b |= QS_SENDMESSAGE;
+    if (!q.sent.empty() || !q.ll_keys.empty() || !q.ll_mice.empty()) b |= QS_SENDMESSAGE;
     if (q.paint_pending) b |= QS_PAINT;
     u64 t = now_ms();
     for (auto& tm : q.timers)
@@ -119,6 +121,14 @@ Queue& queue_of(u32 tid) {
     return *q;
 }
 
+void set_process_layout(u32 pid, u32 klid) {
+    for (auto& [tid, q] : queues().by_tid)
+        if (q->pid == pid && q->layout != klid) {
+            q->layout = klid;
+            q->accent = 0;
+        }
+}
+
 std::vector<u32> gui_processes() {
     std::vector<u32> out;
     for (auto& [tid, q] : queues().by_tid)
@@ -127,6 +137,7 @@ std::vector<u32> gui_processes() {
 }
 
 void process_gone(u32 pid) {
+    gpu_stats_process_gone(pid);
     if (!session_has(SLOT_QUEUES)) return;
     UserGuard g;
     std::vector<u32> threads;
@@ -281,28 +292,33 @@ static u64 call_window(Call& c, Window* w, u32 msg, u64 wp, u64 lp) {
 u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u64 lp) {
     u64 pfn = client_pfn(c, PFN_DispatchMessage, ansi);
     const Narrow narrow(msg, wp, lp);
-    const u64 upwnd = session_user_va(w->pwnd);
+    const u64 upwnd = w ? session_user_va(w->pwnd) : 0;
     struct {
         u64 pwnd;
         u32 msg, pad;
         u64 wParam, lParam, xParam, xpfnProc;
     } in{upwnd, msg, 0, wp, lp, proc, pfn};
     u64 cinfo = c.th->teb + ci::Teb;
-    u64 saved_h = *gp<u64>(cinfo + ci::CallbackWnd), saved_p = *gp<u64>(cinfo + ci::CallbackWnd + 8);
-    *gp<u64>(cinfo + ci::CallbackWnd) = w->hwnd;
+    u64 saved_h = *gp<u64>(cinfo + ci::CallbackWnd), saved_p = *gp<u64>(cinfo + ci::CallbackWnd + 8), saved_c = *gp<u64>(cinfo + ci::CallbackWnd + 16);
+    *gp<u64>(cinfo + ci::CallbackWnd) = w ? w->hwnd : 0;
     *gp<u64>(cinfo + ci::CallbackWnd + 8) = upwnd;
+    *gp<u64>(cinfo + ci::CallbackWnd + 16) = w ? w->f<u64>(wnd::actctx) : 0;
     std::vector<u8> out;
     NTSTATUS s = user_callback(c, CB_fnDWORD, &in, sizeof(in), &out);
     *gp<u64>(cinfo + ci::CallbackWnd) = saved_h;
     *gp<u64>(cinfo + ci::CallbackWnd + 8) = saved_p;
+    *gp<u64>(cinfo + ci::CallbackWnd + 16) = saved_c;
     if (!nt_success(s)) PN_INFO("[win32k] message %x: callback failed (0x%x)", msg, s);
     u64 r = 0;
     if (out.size() >= 8) std::memcpy(&r, out.data(), 8);
     return r;
 }
 
-void receive_sent(Call& c, Queue& q) {
+bool receive_sent(Call& c, Queue& q) {
+    bool any = false;
     q.looked = now_ms();
+    if (!q.ll_keys.empty()) deliver_ll_keys(c, q);
+    if (!q.ll_mice.empty()) deliver_ll_mice(c, q);
     while (!q.sent.empty()) {
         Sent* s = q.sent.front();
         q.sent.pop_front();
@@ -316,6 +332,7 @@ void receive_sent(Call& c, Queue& q) {
         case Sent::Notify:
         case Sent::Callback:
             if (w) {
+                any = true;
                 u64 r = call_proc(c, w, s->msg, s->wp, s->lp);
                 s = q.handling[depth];  // ReplyMessage puts another one here
                 s->result = r;
@@ -330,6 +347,15 @@ void receive_sent(Call& c, Queue& q) {
         case Sent::Fit:
             if (w) fit_window(c, w);
             break;
+        case Sent::Show:
+            show_window(c, w, s->msg);
+            break;
+        case Sent::Place: {
+            const i32 after = static_cast<i32>(s->wp);
+            const bool lost = (after < -2 || after > 1) && !window(s->wp);  // the window to go behind is no more: the order stays
+            set_window_pos(c, w, s->wp, s->at.left, s->at.top, s->at.width(), s->at.height(), s->msg | (lost ? 0x4 /*SWP_NOZORDER*/ : 0));
+            break;
+        }
         case Sent::Deactivate:
             deactivate(c, q, s->wp);
             break;
@@ -355,6 +381,7 @@ void receive_sent(Call& c, Queue& q) {
             if (Queue* f = find_queue(s->from)) f->ev.notify_all();
         }
     }
+    return any;
 }
 
 namespace {
@@ -429,9 +456,99 @@ struct Marshal {
 
 }  // namespace
 
+// Records Shell_NotifyIconW traffic sent to Shell_TrayWnd so a desktop host (e.g. Linux) can mirror tray icons.
+static void watch_tray(Window* w, u32 msg, u64 lp) {
+    if (msg != 0x4A || !lp || !w->cls || str(w->cls->name) != u"Shell_TrayWnd") return;
+    if (!AddressSpace::get().readable(lp, 24)) return;
+    const u64 dwData = *gp<u64>(lp);
+    const u32 cbData = *gp<u32>(lp + 8);
+    const u64 lpData = *gp<u64>(lp + 16);
+    if (dwData != 1 || !lpData || cbData < 40 || !AddressSpace::get().readable(lpData, cbData)) return;
+    if (*gp<u32>(lpData) != 0x34753423) return;
+    const u32 nim = *gp<u32>(lpData + 4);
+    const u64 nid_hwnd = *gp<u32>(lpData + 12);
+    const u32 nid_id = *gp<u32>(lpData + 16);
+    const u32 nid_flags = *gp<u32>(lpData + 20);
+    Display& d = display();
+    u32 idx = d.tray_count;
+    for (u32 i = 0; i < d.tray_count; ++i)
+        if (d.tray[i].hwnd == nid_hwnd && d.tray[i].id == nid_id) { idx = i; break; }
+    if (nim == 2 /*NIM_DELETE*/) {
+        if (idx < d.tray_count) {
+            for (u32 i = idx + 1; i < d.tray_count; ++i) d.tray[i - 1] = d.tray[i];
+            --d.tray_count;
+            d.tray_seq.fetch_add(1);
+            d.ev.notify_all();
+        }
+        return;
+    }
+    if (nim == 4 /*NIM_SETVERSION*/) {
+        if (idx < d.tray_count && cbData >= 812) d.tray[idx].version = *gp<u32>(lpData + 808);
+        return;
+    }
+    if (nim != 0 /*NIM_ADD*/ && nim != 1 /*NIM_MODIFY*/) return;
+    if (idx == d.tray_count) {
+        if (d.tray_count >= 16) return;
+        d.tray[idx] = TrayIcon{};
+        d.tray[idx].hwnd = nid_hwnd;
+        d.tray[idx].id = nid_id;
+        ++d.tray_count;
+    }
+    TrayIcon& t = d.tray[idx];
+    if (nid_flags & 1 /*NIF_MESSAGE*/) t.callback = *gp<u32>(lpData + 24);
+    if (nid_flags & 2 /*NIF_ICON*/) t.icon = *gp<u32>(lpData + 28);
+    if ((nid_flags & 4 /*NIF_TIP*/) && cbData >= 288) {
+        const char16_t* p = gp<char16_t>(lpData + 32);
+        size_t len = 0;
+        while (len < 128 && p[len]) ++len;
+        std::string utf8 = cp_from_utf16(65001, std::u16string(p, len));
+        for (char& ch : utf8)
+            if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+        std::snprintf(t.tip, sizeof t.tip, "%s", utf8.c_str());
+    }
+    if ((nid_flags & 8 /*NIF_STATE*/) && cbData >= 296) {
+        const u32 state = *gp<u32>(lpData + 288), mask = *gp<u32>(lpData + 292);
+        if (mask & 1 /*NIS_HIDDEN*/) t.hidden = (state & 1) != 0;
+    }
+    ++t.seq;
+    d.tray_seq.fetch_add(1);
+    d.ev.notify_all();
+}
+
+// Records Shell_NotifyIconW balloon notifications (NIF_INFO) sent to Shell_TrayWnd so a desktop host can show native notifications.
+static void watch_notify(Window* w, u32 msg, u64 lp) {
+    if (msg != 0x4A || !lp || !w->cls || str(w->cls->name) != u"Shell_TrayWnd") return;
+    if (!AddressSpace::get().readable(lp, 24)) return;
+    const u64 dwData = *gp<u64>(lp);
+    const u32 cbData = *gp<u32>(lp + 8);
+    const u64 lpData = *gp<u64>(lp + 16);
+    if (dwData != 1 || !lpData || cbData < 940 || !AddressSpace::get().readable(lpData, cbData)) return;
+    if (*gp<u32>(lpData) != 0x34753423) return;
+    const u32 nim = *gp<u32>(lpData + 4);
+    const u32 flags = *gp<u32>(lpData + 20);
+    if ((nim != 0 /*NIM_ADD*/ && nim != 1 /*NIM_MODIFY*/) || !(flags & 0x10 /*NIF_INFO*/)) return;
+    auto clean = [](const char16_t* p, size_t max_chars) {
+        size_t len = 0;
+        while (len < max_chars && p[len]) ++len;
+        std::string s = cp_from_utf16(65001, std::u16string(p, len));
+        for (char& ch : s)
+            if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+        return s;
+    };
+    const std::string body = clean(gp<char16_t>(lpData + 296), 256);
+    const std::string title = clean(gp<char16_t>(lpData + 812), 64);
+    if (title.empty() && body.empty()) return;
+    Display& d = display();
+    std::snprintf(d.notify_title, sizeof d.notify_title, "%s", title.c_str());
+    std::snprintf(d.notify_body, sizeof d.notify_body, "%s", body.c_str());
+    d.notify_seq.fetch_add(1);
+    d.ev.notify_all();
+}
+
 u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bool* ok, bool unless_hung) {
     if (ok) *ok = false;
     if (!w || w->dead) return 0;
+    if (msg == 0x4A /*WM_COPYDATA*/ && on_desktop()) watch_tray(w, msg, lp), watch_notify(w, msg, lp);
     u32 me = self(c);
     if (w->tid == me || w->tid == 0) {
         if (ok) *ok = true;
@@ -475,10 +592,19 @@ u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bo
     return r;
 }
 
-// The sender goes on before the message is looked at, so its text is copied: what settings have changed is told to all
-// windows in this way. Windows passes no other pointers like this (ERROR_MESSAGE_SYNC_ONLY): false.
+// The sender goes on before the message is looked at, so what it points to is copied: what settings have changed is told to all
+// windows in this way, and how the power is to those that asked for it. Windows passes no other pointers like this (ERROR_MESSAGE_SYNC_ONLY): false.
 static bool carry(Window* w, u32 msg, u64 wp, u64& lp, u64& text) {
     if (!lp || lp == ~0ull) return true;
+    if (msg == 0x218 && wp == 0x8013) {  // PBT_POWERSETTINGCHANGE: {GUID, u32 length, value}, which user32 frees when it has sent it
+        if (w->pid != current_pid() || !AddressSpace::get().readable(lp, 20)) return false;
+        const u64 size = 20 + u64{*gp<u32>(lp + 16)};
+        if (size > 0x10000 || !AddressSpace::get().readable(lp, size)) return false;
+        text = heap_alloc(size);
+        std::memcpy(gp<void>(text), gp<void>(lp), size);
+        lp = text;
+        return true;
+    }
     if (msg != 0x1A) return in_session(lp) || w->pid == current_pid() || !Marshal(msg, wp, lp, false).shm;
     if (!AddressSpace::get().readable(lp, 2)) return false;
     const bool ansi = w->f<u8>(wnd::state + 2) & 8;  // the text is already what the window wants
@@ -489,8 +615,9 @@ static bool carry(Window* w, u32 msg, u64 wp, u64& lp, u64& text) {
     return true;
 }
 
-static void push_sent(Queue& to, Sent::Kind kind, u64 hwnd, u32 msg, u64 wp, u64 lp, u64 text = 0) {
+static void push_sent(Queue& to, Sent::Kind kind, u64 hwnd, u32 msg, u64 wp, u64 lp, u64 text = 0, const Rect& at = {}) {
     auto* s = shm_new<Sent>();
+    s->at = at;
     s->text = text;
     s->kind = kind;
     s->hwnd = hwnd;
@@ -503,6 +630,12 @@ static void push_sent(Queue& to, Sent::Kind kind, u64 hwnd, u32 msg, u64 wp, u64
 
 void fit_later(Window* w) {
     if (Queue* q = w->tid ? find_queue(w->tid) : nullptr) push_sent(*q, Sent::Fit, w->hwnd, 0, 0, 0);
+}
+
+bool leave_to_thread(Call& c, Window* w, Sent::Kind kind, u32 what, u64 after, const Rect& at) {
+    Queue* q = w->tid != self(c) ? find_queue(w->tid) : nullptr;
+    if (q) push_sent(*q, kind, w->hwnd, what, after, 0, 0, at);
+    return q != nullptr;
 }
 
 void send_notify(Window* w, u32 msg, u64 wp, u64 lp) {
@@ -553,19 +686,23 @@ void send_callback(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u64 callback, u6
     q->notify(QS_SENDMESSAGE);
 }
 
-static void post(Queue& q, Msg m) {
-    m.time = static_cast<u32>(now_ms());
+Msg message_now(u64 hwnd, u32 msg, u64 wp, u64 lp) {
+    Msg m{hwnd, msg, wp, lp, static_cast<u32>(now_ms())};
     cursor_pos(m.x, m.y);
+    return m;
+}
+
+static void post(Queue& q, const Msg& m) {
     q.posted.push_back(m);
     q.notify(QS_POSTMESSAGE | QS_ALLPOSTMESSAGE);
 }
 
 void post_message(Window* w, u32 msg, u64 wp, u64 lp) {
-    if (w && w->tid) post(queue_of(w->tid), Msg{w->hwnd, msg, wp, lp});
+    if (w && w->tid) post(queue_of(w->tid), message_now(w->hwnd, msg, wp, lp));
 }
 
 void post_thread_message(u32 tid, u32 msg, u64 wp, u64 lp) {
-    if (Queue* q = find_queue(tid)) post(*q, Msg{0, msg, wp, lp});
+    if (Queue* q = find_queue(tid)) post(*q, message_now(0, msg, wp, lp));
 }
 
 // ---- input --------------------------------------------------------------------------------
@@ -597,6 +734,7 @@ void touch_does(Window* w, u64 hit, i32 x, i32 y) {
 // click activate the window, sets the cursor. False when the event goes nowhere.
 bool resolve_mouse(Call& c, Queue& q, Msg& m) {
     m.raw = false;
+    if (m.still && (m.x != input_state().x || m.y != input_state().y)) return false;  // the mouse has moved since, and that was told
     Window* w = q.capture ? window(q.capture) : window_from_point(m.x, m.y);
     bool captured = q.capture && w;
     if (!w) return false;
@@ -641,6 +779,7 @@ bool resolve_mouse(Call& c, Queue& q, Msg& m) {
             if (!behind) return false;
             w = behind;
         }
+        if (m.still) check_leave(m.x, m.y, w);
         // The frame is drawn here, not by the program: its buttons work even where the theme's own layout
         // of them says caption. Where the client area covers the frame, the program decides.
         const Rect& cr = w->client();
@@ -725,7 +864,15 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
             ++i;
             continue;
         }
-        m = q.input[i];
+        const Msg whole = q.input[i];
+        m = whole;
+        if (m.message >= 0x100 && m.message <= 0x101 && static_cast<u16>(m.wParam) == 0xE7 /*VK_PACKET*/) {
+            q.packet = static_cast<char16_t>(m.wParam >> 16);  // for TranslateMessage; the program sees the key alone
+            m.wParam = 0xE7;
+        } else if (m.message == 0x100 || m.message == 0x104) {
+            q.types[m.wParam & 0xFF] = static_cast<char16_t>(m.wParam >> 16);  // the same (key)
+            m.wParam &= 0xFFFF;
+        }
         const bool key = m.message >= 0x100 && m.message <= 0x105 && !(m.message & 2);
         const bool mouse = in_range(m.message, m.message, 0x200, 0x20E) || in_range(m.message, m.message, 0xA0, 0xAD);
         if ((key && hooked(c, WH_KEYBOARD)) || (mouse && hooked(c, WH_MOUSE))) {
@@ -748,12 +895,14 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
                 i = 0;
                 continue;
             }
-            q.input.insert(q.input.begin() + static_cast<ptrdiff_t>(i), m);
+            q.input.insert(q.input.begin() + static_cast<ptrdiff_t>(i), whole);
         }
         if (remove) {
             q.input.erase(q.input.begin() + static_cast<ptrdiff_t>(i));
             if (m.message >= 0x100 && m.message <= 0x105 && !(m.message & 2)) {
                 u8 vk = static_cast<u8>(m.wParam);
+                // WM_KEYDOWN carries VK_SHIFT for both sides. GetKeyState must reflect the scan code of this message.
+                if (vk == 0x10) vk = ((m.lParam >> 16) & 0xFF) == 0x36 ? 0xA1 : 0xA0;
                 if ((vk == 0x11 || vk == 0x12) && (m.lParam & (1 << 24))) vk = vk == 0x11 ? 0xA3 : 0xA5;
                 set_key(q.keys, vk, !(m.message & 1));
             }
@@ -775,8 +924,19 @@ bool take_input(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m
 
 bool next_message(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m) {
     receive_sent(c, q);
+    look_under_mouse();
     if (!q.events.empty()) deliver_events(c, q);
-    if (lo == 0 && hi == 0) looked_at(q, ~0u);
+    if (lo == 0 && hi == 0) {
+        looked_at(q, ~0u);
+    } else {  // only at what these numbers can be
+        auto among = [&](u32 a, u32 b) { return lo <= b && hi >= a; };
+        u32 bits = ~0u;
+        if (!among(0x100, 0x109)) bits &= ~1u;                         // QS_KEY
+        if (!among(0x200, 0x20E) && !among(0xA0, 0xAD)) bits &= ~6u;  // QS_MOUSE
+        if (!among(0x113, 0x118)) bits &= ~QS_TIMER;
+        if (!among(0x0F, 0x0F)) bits &= ~QS_PAINT;
+        looked_at(q, bits);
+    }
     for (auto it = q.posted.begin(); it != q.posted.end(); ++it) {
         if (!filter_ok(*it, hwnd, lo, hi)) continue;
         m = *it;
@@ -784,16 +944,17 @@ bool next_message(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg&
         return true;
     }
     if (q.quit) {
-        m = Msg{0, WM_QUIT, static_cast<u64>(static_cast<i64>(q.exit_code)), 0, static_cast<u32>(now_ms())};
+        m = message_now(0, WM_QUIT, static_cast<u64>(static_cast<i64>(q.exit_code)));
         if (remove) q.quit = false;
         return true;
     }
     if (take_input(c, q, hwnd, lo, hi, remove, m)) return true;
     receive_sent(c, q);
     if (q.paint_pending && in_range(lo, hi, WM_PAINT, WM_PAINT)) {
-        if (Window* w = window_to_paint(q.tid)) {
-            Msg pm{w->hwnd, WM_PAINT, 0, 0, static_cast<u32>(now_ms())};
+        if (Window* w = window_to_paint(c, q.tid)) {
+            const Msg pm = message_now(w->hwnd, WM_PAINT);
             if (filter_ok(pm, hwnd, lo, hi)) {
+                if (remove) w->internal_paint = false;  // told once
                 m = pm;
                 return true;
             }
@@ -815,10 +976,17 @@ bool next_message(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg&
     }
     for (auto& tm : q.timers) {
         if (tm.due > t) continue;
-        Msg tmsg{tm.hwnd, tm.system ? WM_SYSTIMER : WM_TIMER, tm.id, tm.proc, static_cast<u32>(t)};
+        const Msg tmsg = message_now(tm.hwnd, tm.system ? WM_SYSTIMER : WM_TIMER, tm.id, tm.proc);
         if (!filter_ok(tmsg, hwnd, lo, hi)) continue;
         m = tmsg;
         if (remove) tm.due = t + std::max<u32>(tm.elapse, 10);
+        return true;
+    }
+    for (auto it = q.idle.begin(); it != q.idle.end(); ++it) {  // tell_when_idle
+        const Msg im = message_now(*it, 0x60);
+        if (!filter_ok(im, hwnd, lo, hi)) continue;
+        m = im;
+        if (remove) q.idle.erase(it);
         return true;
     }
     return false;
@@ -833,7 +1001,10 @@ static u64 timer_wait(Queue& q, u64 max_ms, u64 after = 0) {
     return due <= t ? 0 : std::min(due - t, max_ms);
 }
 
-bool hung(const Queue& q) { return now_ms() - q.looked > 5000; }
+bool hung(const Queue& q) {
+    const u64 looked = q.looked;  // read once, before the time: its thread may look again just now
+    return now_ms() > looked + 5000;
+}
 
 void wait_for_message(Queue& q, u64 max_ms, u64 after) {
     q.looked = now_ms();
@@ -1013,21 +1184,31 @@ NTSYS(NtUserMsgWaitForMultipleObjectsEx) {
     u32 n = c.arg32(0), ms = c.arg32(2), mask = c.arg32(3), flags = c.arg32(4);
     if (n > 63) return 0xFFFFFFFF;
     const u64* hs = c.arg(1) ? gp<u64>(c.arg(1)) : nullptr;
+    std::vector<std::shared_ptr<Object>> objs;
+    if (n && (!hs || !resolve_wait_objects(hs, n, objs))) return 0xFFFFFFFF;
+    const bool wait_all = (flags & 1) != 0, alertable = (flags & 2) != 0;
     u64 end = ms == 0xFFFFFFFF ? ~0ull : now_ms() + ms;
-    ObjectWakeup listen(&q.ev.seq);
+    std::optional<ObjectWakeup> listen;
+    if (n || alertable) listen.emplace(&q.ev.seq, n ? &objs : nullptr, alertable ? c.th : nullptr);
+    static const std::vector<std::shared_ptr<Object>> kNone;
+    // A message that another thread sends ends the wait, too, though it is answered here. The shell's thread that is told which
+    // folders the desktop and Explorer show starts to watch them only then.
+    u32 sent = 0;
     for (;;) {
         u32 seen = q.ev.seq.load();
-        receive_sent(c, q);
-        u32 have = (flags & 4 /*MWMO_INPUTAVAILABLE*/) ? queue_bits(q) : fresh_bits(q);
+        if (receive_sent(c, q)) sent = QS_SENDMESSAGE;
+        u32 have = ((flags & 4 /*MWMO_INPUTAVAILABLE*/) ? queue_bits(q) : fresh_bits(q)) | sent;
         bool input = (have & mask) != 0;
-        if (n && !((flags & 1) && !input)) {
-            NTSTATUS r = poll_objects(c, hs, n, (flags & 1) != 0, (flags & 2) != 0);
+        if (n && !(wait_all && !input)) {
+            NTSTATUS r = poll_objects(c, objs, wait_all, alertable);
+            if (r != st::TIMEOUT) return r;
+        } else if (alertable) {
+            NTSTATUS r = poll_objects(c, kNone, false, true);
             if (r != st::TIMEOUT) return r;
         }
-        if (input && !((flags & 1) && n)) {
-            looked_at(q, mask);
-            return n;
-        }
+        // What is there stays new until somebody asks for messages: Lazarus' programs wait, and then ask by a second wait
+        // whether there is something to fetch.
+        if (input && !(wait_all && n)) return n;
         u64 t = now_ms();
         if (t >= end) return 258;
         u64 wait = std::min<u64>(end - t, 1000);
@@ -1046,12 +1227,21 @@ static bool points(Window* w, u32 msg, u64 lp) {
     return lp && !in_session(lp) && w->pid != current_pid() && (msg == 0x0C || msg == 0x0D || msg == 0x1A || msg == 0x4A);
 }
 
+static void post_to_all(u32 msg, u64 wp, u64 lp) {
+    for (Window* w = desktop()->first_child(); w; w = w->next())
+        if (!points(w, msg, lp)) post_message(w, msg, wp, lp);
+}
+void tell_of_devices() {
+    if (!session_has(SLOT_WINDOWS)) return;
+    UserGuard g;
+    post_to_all(0x219 /*WM_DEVICECHANGE*/, 7 /*DBT_DEVNODES_CHANGED*/, 0);
+}
+
 // NtUserPostMessage(hwnd, msg, wParam, lParam)
 NTSYS(NtUserPostMessage) {
     u64 h = c.arg(0);
     if (h == 0xFFFF) {  // HWND_BROADCAST
-        for (Window* w = desktop()->first_child(); w; w = w->next())
-            if (!points(w, c.arg32(1), c.arg(3))) post_message(w, c.arg32(1), c.arg(2), c.arg(3));
+        post_to_all(c.arg32(1), c.arg(2), c.arg(3));
         return 1;
     }
     if (!h) {
@@ -1071,9 +1261,18 @@ NTSYS(NtUserPostMessage) {
     return 1;
 }
 
-void post_dispatch(u64 h) {
+void tell_when_idle(u64 h) {
     UserGuard g;
-    if (Window* w = window(h)) post_message(w, 0x60, 1, 0);
+    Window* w = window(h);
+    if (!w) return;
+    Queue& q = queue_of(w->tid);
+    if (std::find(q.idle.begin(), q.idle.end(), w->hwnd) == q.idle.end()) q.idle.push_back(w->hwnd);
+    q.notify(QS_POSTMESSAGE);
+}
+// NtUserScheduleDispatchNotification(window): CoreMessaging has work that can wait. 2: the window will be told.
+NTSYS(NtUserScheduleDispatchNotification) {
+    tell_when_idle(c.arg(0));
+    return 2;
 }
 
 // NtUserPostThreadMessage(tid, msg, wParam, lParam)
@@ -1184,18 +1383,24 @@ void set_capture(Queue& q, u64 hwnd) {
     if (hwnd) in.capture = hwnd;
 }
 
-static u64 change_capture(Call& c, u64 hwnd) {
-    Queue& q = queue_of(w32(c).tid);
-    Window* w = hwnd ? window(hwnd) : nullptr;
-    if (hwnd && (!w || w->tid != q.tid)) return 0;
-    u64 old = q.capture;
-    set_capture(q, w ? w->hwnd : 0);
+// Windows tells the window that loses the mouse, also when Windows itself takes it: to move the window, for a menu, or because the
+// window is disabled. A program that does not hear of it believes that it still has the mouse. Edge gave none of it to its pages then.
+void change_capture(Call& c, Queue& q, u64 hwnd) {
+    const u64 old = q.capture;
+    set_capture(q, hwnd);
     if (Window* o = window(old); o && old != q.capture) send_message(c, o, 0x215 /*WM_CAPTURECHANGED*/, 0, q.capture);
+}
+
+NTSYS(NtUserSetCapture) {
+    Queue& q = queue_of(w32(c).tid);
+    Window* w = c.arg(0) ? window(c.arg(0)) : nullptr;
+    if (c.arg(0) && (!w || w->tid != q.tid)) return 0;
+    const u64 old = q.capture;
+    change_capture(c, q, w ? w->hwnd : 0);
     return old;
 }
-NTSYS(NtUserSetCapture) { return change_capture(c, c.arg(0)); }
 NTSYS(NtUserReleaseCapture) {
-    change_capture(c, 0);
+    change_capture(c, queue_of(w32(c).tid), 0);
     return 1;
 }
 
@@ -1320,6 +1525,20 @@ NTSYS(NtUserSetActiveWindow) {
     return old;
 }
 
+// NtUserZapActiveAndFocus(): the thread has neither an active window nor the focus any more
+NTSYS(NtUserZapActiveAndFocus) {
+    Queue& q = queue_of(w32(c).tid);
+    if (q.focus) set_focus(c, nullptr);
+    if (Window* w = window(q.active)) {
+        q.active = 0;
+        send_message(c, w, 0x86 /*WM_NCACTIVATE*/, 0, 0);
+        if (!w->dead) send_message(c, w, 0x06 /*WM_ACTIVATE*/, 0, 0);
+        publish_foreground();
+        sync_cti(c, q);
+    }
+    return 1;
+}
+
 NTSYS(NtUserGetForegroundWindow) { return *gp<u64>(server_info() + srv::ForegroundWindow); }
 
 NTSYS(NtUserSetForegroundWindow) {
@@ -1391,6 +1610,9 @@ NTSYS(NtUserGetMessagePos) {
 
 u64 dispatch(Call& c, const Msg& m) {
     Window* w = window(m.hwnd);
+    // A TIMERPROC is called instead of the window's procedure, and needs no window. In a program's own loop user32 does this,
+    // but not in ours, while a menu is open or a window is moved.
+    if (m.message == WM_TIMER && m.lParam && (w || !m.hwnd)) return call_client_proc(c, w, m.lParam, false, WM_TIMER, m.wParam, tick_count());
     if (!w) return 0;
     u64 r = send_message(c, w, m.message, m.wParam, m.lParam);
     if (m.message == WM_PAINT && !w->dead) {

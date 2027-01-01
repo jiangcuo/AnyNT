@@ -230,7 +230,7 @@ void raise_exception(TrapContext* uc, const ExceptionRecord& rec) {
     box64_cpu_set_regs(uc, &r);
 }
 
-bool deliver_apc(TrapContext* uc, u32 status_for_rax) {
+bool deliver_apc(TrapContext* uc, u64 status_for_rax) {
     Context ctx;
     context_from_uc(uc, ctx);
     u64 sp = 0;

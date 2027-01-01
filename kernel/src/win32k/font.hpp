@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../nt.hpp"
@@ -24,11 +25,15 @@ struct FontSignature {
     u32 csb[2];
 };
 
+// The path of a font that a program has in memory: this and a descriptor.
+constexpr std::string_view kFontInMemory = "/proc/self/fd/";
+
 class FontFile {
 public:
     struct Mapping {
         const u8* base = nullptr;
         size_t size = 0;
+        u64 written = 0;
         ~Mapping();
     };
     static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index, std::shared_ptr<Mapping> shared = nullptr);
@@ -45,6 +50,7 @@ public:
     FontSignature sig{};
     u32 os2 = 0, head = 0, hhea = 0, post = 0, directory = 0;  // table offsets
     std::string path;                             // on the host
+    u64 written = 0;                              // the file's time, as Windows counts it
     u32 index = 0;                                // face in a collection
     std::atomic<bool> removed{false};             // a program's own font that it took back
     std::u16string family, style, full;           // in the system's language, else English
@@ -57,7 +63,7 @@ public:
     // The glyph's contours in font units (y up).
     bool outline(u16 g, std::vector<std::vector<Point>>& contours, int depth = 0) const;
     i32 advance_units(u16 g) const;
-    // A table by its tag ('cmap' = 0x636d6170), or the whole file for 0.
+    // A table by its tag ('cmap' = 0x636d6170), or the whole file for 0, and for 'ttcf' in a collection.
     bool table(u32 tag, u32& offset, u32& length) const;
     // Runs of characters the font has: {first, count}.
     std::vector<std::pair<u32, u32>> coverage() const;
@@ -104,6 +110,7 @@ struct FontInstance {
     bool fixed_pitch = false;
     u8 charset = 1;
     std::u16string face;
+    float turn[4] = {1, 0, 0, 1};  // where a pixel right and a pixel down go: other than this for text that is turned
     std::map<u32, Glyph> cache;
 
     // 0 when no font has it. Without `any`, only the face and the language's font count: programs that ask which characters a font
@@ -119,6 +126,9 @@ struct FontInstance {
 // cell height, 0 = default).
 std::shared_ptr<FontInstance> font_instance(const std::u16string& face, i32 height, i32 weight, bool italic,
                                             bool underline, bool strikeout, u8 charset);
+
+// The same with its glyphs turned; their advance stays that along the line.
+std::shared_ptr<FontInstance> turned_font(const std::shared_ptr<FontInstance>& f, const float turn[4]);
 
 // Every face in C:\\Windows\\Fonts, and after them those the program added for itself. Its order stays, as programs know a face
 // by its place.

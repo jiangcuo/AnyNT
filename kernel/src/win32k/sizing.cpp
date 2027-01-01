@@ -14,16 +14,47 @@ static u64 send_rect(Call& c, Window* w, u32 msg, u64 wp, Rect& r) {
     return res;
 }
 
+static bool same(const Rect& a, const Rect& b) { return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom; }
+
+// A window that is let go with the pointer at the left or the right edge of the screen gets that half of it, and at the top all of it.
+// before: where it was when the drag began.
+static void snap(Call& c, Window* w, i32 x, i32 y, const Rect& before, const MinMaxInfo& mm) {
+    if (!w->top_level() || w->view_w) return;
+    const Rect work = work_area();
+    const i32 near = dp(8);  // a finger does not get to the last pixel
+    if (y < work.top + near) {
+        if (!(w->style() & WS_MAXIMIZEBOX)) return;
+        show_window(c, w, 3);
+        if (!w->dead && (w->style() & WS_MAXIMIZE)) w->normal = before;
+        return;
+    }
+    const bool left = x < work.left + near;
+    // Half of an upright screen is too narrow for most programs.
+    if ((!left && x < work.right - near) || !(w->style() & WS_THICKFRAME) || work.height() > work.width()) return;
+    const i32 edge = frame_width(w) - 1;  // the frame's part that cannot be seen
+    const i32 cx = std::clamp(work.width() / 2 + 2 * edge, mm.min_track[0], mm.max_track[0]);
+    const i32 at = left ? work.left - edge : work.right + edge - cx;
+    set_window_pos(c, w, 0, at, work.top, cx, work.height() + edge, 0x14);
+    if (w->dead) return;
+    w->snapped = w->rect();
+    w->before_snap = before;
+}
+
 // hit: HTCAPTION 2 moves; HTLEFT 10 ... HTBOTTOMRIGHT 17 size.
-void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard, u64 from) {
+void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard) {
     u64 h = w->hwnd;
     Queue& q = queue_of(w->tid);
+    // A program may ask for it when the button is up again, after a tap on the title bar that it draws. Windows does nothing
+    // then. Here the window would go along with the pointer, and have the mouse to itself, with no button to end it.
+    if (!keyboard && !(q.keys[1] & 0x80)) return;
     i32 sx, sy;
     if (keyboard) set_cursor_pos((w->rect().left + w->rect().right) / 2, w->rect().top + dp(12));
     cursor_pos(sx, sy);
-    if (!keyboard) {  // where the button went down; the pointer may be further by now
-        sx = static_cast<i16>(from);
-        sy = static_cast<i16>(from >> 16);
+    if (!keyboard && (q.last.x || q.last.y)) {
+        // Where the message that the program handles found the pointer, which may be further by now. The place in the command
+        // itself says nothing: programs that draw their own title bar give the command too, Qt with 0 for it and LINE with -1.
+        sx = q.last.x;
+        sy = q.last.y;
     }
     bool move = hit == 2;
     if (move && (w->style() & WS_MINIMIZE)) return;
@@ -33,11 +64,18 @@ void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard, u64 from) {
     bool top = hit == 12 || hit == 13 || hit == 14, bottom = hit == 15 || hit == 16 || hit == 17;
     MinMaxInfo mm = min_max_info(c, w);
     if (w->dead) return;
+    change_capture(c, q, h);
+    if (w->dead) return;
     Rect start = w->rect(), now = start;
-    set_capture(q, h);
     q.move_size = h;
     send_message(c, w, 0x231 /*WM_ENTERSIZEMOVE*/, 0, 0);
-    bool moved = false, cancelled = false;
+    bool moved = false, cancelled = false, dropped = false;
+    i32 drop_x = 0, drop_y = 0;
+    // A window of that size, where the pointer has its caption at the same part of the width.
+    auto held = [&](const Rect& size, i32 y) {
+        const i32 x = sx - static_cast<i32>(i64(sx - start.left) * size.width() / std::max(1, start.width()));
+        return Rect{x, y, x + size.width(), y + size.height()};
+    };
     while (window(h) && q.capture == h) {
         Msg m;
         if (!next_message(c, q, 0, 0, 0, true, m)) {
@@ -77,13 +115,16 @@ void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard, u64 from) {
                 // Dragging a maximized window takes it off the maximized size, under the pointer.
                 if (!moved && dy < 8 && std::abs(dx) < 24 && !done) continue;
                 if (done && !moved) break;
-                Rect n = w->have_normal ? w->normal : start;
-                i32 off = static_cast<i32>(i64(sx - start.left) * n.width() / std::max(1, start.width()));
-                w->normal = Rect{sx - off, start.top + 8, sx - off + n.width(), start.top + 8 + n.height()};
+                w->normal = held(w->have_normal ? w->normal : start, start.top + 8);
                 w->have_normal = true;
                 show_window(c, w, 9);
                 if (w->dead) return;
                 maximized = false;
+                start = now = w->rect();
+            } else if (move && !moved && !w->snapped.empty() && same(start, w->snapped)) {
+                const Rect r = held(w->before_snap, start.top);
+                set_window_pos(c, w, 0, r.left, r.top, r.width(), r.height(), 0x14);
+                if (w->dead) return;
                 start = now = w->rect();
             }
             moved = true;
@@ -116,19 +157,24 @@ void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard, u64 from) {
                 }
                 if (w->dead) return;
             }
-            if (done) break;
+            if (done) {
+                dropped = move;
+                drop_x = m.x, drop_y = m.y;
+                break;
+            }
             continue;
         }
         if (done) break;
         dispatch(c, m);
     }
-    Window* again = window(h);
     q.move_size = 0;
-    if (!again) return;
-    if (q.capture == h) set_capture(q, 0);
+    if (q.capture == h) change_capture(c, q, 0);
+    if (!window(h)) return;
     if (cancelled && moved) {
         const Rect at = to_parent(w, start);
         set_window_pos(c, w, 0, at.left, at.top, start.width(), start.height(), 0x14);
+    } else if (dropped) {
+        snap(c, w, drop_x, drop_y, start, mm);
     }
     if (!w->dead) send_message(c, w, 0x232 /*WM_EXITSIZEMOVE*/, 0, 0);
 }

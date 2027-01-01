@@ -47,6 +47,12 @@ static int bits(uint64_t m) {
     return n;
 }
 
+#ifdef _M_ARM64
+constexpr bool kArm = true;
+#else
+constexpr bool kArm = false;
+#endif
+
 static void cpu() {
     std::wstring name, ident, vendor;
     bool have_name = reg_sz(L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString", name);
@@ -54,7 +60,7 @@ static void cpu() {
     bool have_vendor = reg_sz(L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"VendorIdentifier", vendor);
     printf("cpu name: %s\n", have_name ? "present" : "missing");
     printf("cpu vendor: %s\n", have_vendor ? "present" : "missing");
-    printf("cpu identifier: %s\n", have_ident && wcsstr(ident.c_str(), L"Family 8 Model") ? "valid" : "invalid");
+    printf("cpu identifier: %s\n", have_ident && wcsstr(ident.c_str(), kArm ? L"Family 8 Model" : L" Family ") ? "valid" : "invalid");
 
     char brand[128] = {};
     ULONG got = 0;
@@ -282,6 +288,14 @@ static void graphics() {
     if (factory) factory->Release();
 }
 
+// A Windows for several sessions says so in two places of the page that every process shares, and services look at the second.
+static void sessions() {
+    const auto* shared = reinterpret_cast<const unsigned char*>(0x7ffe0000);
+    const bool suite = *reinterpret_cast<const DWORD*>(shared + 0x2d0) & VER_SUITE_SINGLEUSERTS;
+    const bool flag = *reinterpret_cast<const DWORD*>(shared + 0x2f0) & 0x100;  // DbgMultiSessionSku
+    printf("sessions: %s\n", suite && flag ? "consistent" : "inconsistent");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     cpu();
@@ -289,5 +303,6 @@ int main() {
     memory_and_storage();
     smbios();
     graphics();
+    sessions();
     return 0;
 }

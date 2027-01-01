@@ -203,9 +203,15 @@ bool is_local_v6_name(const std::string& lower_name) {
 
 bool cache_lookup(const std::string& lower_name, u32 type, CacheEntry& out) {
     DnsState& st = dns_state();
+    const u32 net_gen = networks_seen();
+    static std::atomic<u32> cached_net_gen{0};
     const std::string k = cache_key(lower_name, type);
     const auto now = Clock::now();
     std::lock_guard lk(st.cache_mu);
+    if (cached_net_gen.exchange(net_gen, std::memory_order_relaxed) != net_gen) {
+        st.cache.clear();
+        return false;
+    }
     auto it = st.cache.find(k);
     if (it == st.cache.end()) return false;
     if (now >= it->second.expires) {
@@ -394,10 +400,21 @@ u16 name_server_port() {
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         socklen_t len = sizeof a;
-        if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return u16{53};
-        getsockname(s, reinterpret_cast<sockaddr*>(&a), &len);
+        if (s < 0) return u16{53};
+        if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+            ::close(s);
+            return u16{53};
+        }
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            ::close(s);
+            return u16{53};
+        }
         pthread_t t;
-        if (pthread_create(&t, nullptr, serve, reinterpret_cast<void*>(static_cast<intptr_t>(s))) == 0) pthread_detach(t);
+        if (pthread_create(&t, nullptr, serve, reinterpret_cast<void*>(static_cast<intptr_t>(s))) != 0) {
+            ::close(s);
+            return u16{53};
+        }
+        pthread_detach(t);
         return ntohs(a.sin_port);
     }();
     return port;

@@ -287,8 +287,8 @@ L_ibtc_miss:
     eor  x1, x1, x1, lsr #32
     and  w1, w1, w4
 
-    /* Bounded linear probe (16 steps; load factor < 0.5 -> >99.99% hit in <=4) */
-    mov  w5, #16
+    /* Bounded linear probe (32 steps; load factor <= 0.66 -> >99.99% hit in <=8) */
+    mov  w5, #32
 L_vt_probe:
     add  x17, x3, x1, lsl #4
     ldr  x2,  [x17]

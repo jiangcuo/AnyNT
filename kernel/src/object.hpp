@@ -15,7 +15,7 @@ namespace pn {
 
 enum class ObjType : u8 {
     File, Directory, SymbolicLink, Event, Mutant, Semaphore, Timer, Section, Key, Process, Thread,
-    Token, IoCompletion, KeyedEvent, WorkerFactory, Job, Port, WaitCompletionPacket, Graphics, Other
+    Token, IoCompletion, KeyedEvent, WorkerFactory, Job, Port, WaitCompletionPacket, Graphics, Driver, Other
 };
 const char* type_name(ObjType t);
 
@@ -30,6 +30,7 @@ struct Object : std::enable_shared_from_this<Object> {
     std::u16string name;  // full NT path for named objects
     u32 grantable = ~0u;   // what its security descriptor lets a handle to it have, where that is looked at
     bool watched = false;  // a wait packet has or had it as its target (nt/iocp.cpp)
+    u32 waits = 0;         // how many waits of this process are for it, of those that wake_object looks through
     const char* kind = nullptr;  // tells objects of the type Other apart: a constant of who made it
 
     // Waiting. Callers hold wait_mutex().
@@ -51,14 +52,23 @@ struct Waiter {
     // Until something wakes it, or the deadline. wait_mutex() held. The caller looks for itself whether that was it.
     void wait(std::unique_lock<std::mutex>& lk, const std::chrono::steady_clock::time_point* deadline = nullptr);
 
+    // With `takes`, what is signaled goes to this wait at once, before the thread runs: who signals an object and then waits for it
+    // does not get it back. The wait has ended then, with `result`.
+    bool takes = false, all = false;
+    Thread* thread = nullptr;
+    bool taken = false;
+    NTSTATUS result = 0;
+
     std::condition_variable cv;
     Waiter *next = nullptr, *prev = nullptr;
     bool listed = false, woken = false;
 };
+// Whether a wait for these can end now. If so, it has what it waited for. wait_mutex() held.
+bool take_signaled(const std::vector<std::shared_ptr<Object>>& objects, bool all, Thread* thread, NTSTATUS& result);
 // All of these with wait_mutex() held, after the change.
 void wake_waiters();          // everyone: when it is not known whom a change is for
 void wake_shared();           // who waits for something that other processes change too
-void wake_object(Object& o);  // who waits for this object
+void wake_object(Object& o);  // who waits for this object, the longest first
 void wake_port(Object& port); // one thread that takes packets there, and who waits for the port itself
 void wake_alerted(Thread& t);
 // Waits that have no Waiter: only wake_waiters() ends them.
@@ -70,10 +80,13 @@ bool async_shared();  // whether a wait packet waits for an object of other proc
 // signal state also bumps the counter and wakes the futex on it.
 void signal_changed(Object& o);  // the same, for other processes as well if they have the object
 struct ObjectWakeup {
-    explicit ObjectWakeup(std::atomic<u32>* seq);
+    explicit ObjectWakeup(std::atomic<u32>* seq, const std::vector<std::shared_ptr<Object>>* objects = nullptr,
+                          Thread* alert = nullptr);
     ~ObjectWakeup();
     ObjectWakeup(const ObjectWakeup&) = delete;
     std::atomic<u32>* seq;
+    const std::vector<std::shared_ptr<Object>>* objects;
+    Thread* alert;
 };
 
 // Events, semaphores and mutants. Their state is here or in the cell; both under wait_mutex().
@@ -144,6 +157,8 @@ private:
 };
 
 HandleTable& handles();
+// Closes a handle a program has, with what that means for files (nt/sync.cpp). `moved`: another program has the object now.
+NTSTATUS close_handle(u64 handle, bool moved = false);
 
 // Looks up a handle and checks its type. Pseudo handles are resolved by the caller.
 template <typename T>

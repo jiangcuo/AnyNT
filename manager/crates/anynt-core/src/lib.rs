@@ -124,9 +124,16 @@ fn dir_has_flat_wow32_dlls(dir: &Path) -> bool {
     false
 }
 
-fn is_pe_file(path: &Path) -> bool {
+fn is_guest_overlay_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("pntvk.json"))
+    {
+        return true;
     }
     let ext = path
         .extension()
@@ -631,15 +638,15 @@ impl Manager {
             for entry in fs::read_dir(s32)? {
                 let entry = entry?;
                 let p = entry.path();
-                if !is_pe_file(&p) {
+                if !is_guest_overlay_file(&p) {
                     continue;
                 }
                 let fname = entry.file_name();
-                if fname
-                    .to_str()
-                    .is_some_and(|s| flat_wow32_target_name(s).is_some())
-                {
-                    // Flat ARM64 `pnt*32.dll` files belong exclusively in SysWOW64 (renamed without `32`).
+                if fname.to_str().is_some_and(|s| {
+                    flat_wow32_target_name(s).is_some() || s.eq_ignore_ascii_case("pntshell64.exe")
+                }) {
+                    // Flat ARM64 `pnt*32.dll` files belong exclusively in SysWOW64 (renamed without `32`);
+                    // `pntshell64.exe` is for standalone x64 Windows roots, not ARM64 System32.
                     continue;
                 }
                 fs::copy(&p, dst_dir.join(fname))?;
@@ -668,7 +675,7 @@ impl Manager {
                 for entry in fs::read_dir(wow)? {
                     let entry = entry?;
                     let p = entry.path();
-                    if !is_pe_file(&p) {
+                    if !is_guest_overlay_file(&p) {
                         continue;
                     }
                     let fname = entry.file_name();
@@ -677,6 +684,12 @@ impl Manager {
                             fname.to_str().and_then(flat_wow32_target_name)
                         {
                             fs::copy(&p, wow_dst.join(target_name))?;
+                            copied += 1;
+                        } else if fname
+                            .to_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("pntvk.json"))
+                        {
+                            fs::copy(&p, wow_dst.join(fname))?;
                             copied += 1;
                         }
                     } else {
@@ -785,8 +798,10 @@ mod tests {
 
         let guest = f.dir.join("build/guest");
         fs::create_dir_all(&guest).unwrap();
-        let bases = ["pntd3d", "pntaudio", "pntvk", "pntsxs", "pntwincredui"];
+        let bases = ["pntd3d", "pntaudio", "pntvk", "pntgl", "pntsxs", "pntui", "pntwincredui", "hevcdecoder"];
         fs::write(guest.join("pntshell.exe"), b"arm64-shell").unwrap();
+        fs::write(guest.join("pntshell64.exe"), b"x64-shell").unwrap();
+        fs::write(guest.join("pntvk.json"), b"{\"ICD\":{}}").unwrap();
         for base in bases {
             fs::write(guest.join(format!("{base}.dll")), format!("arm64-{base}")).unwrap();
             fs::write(guest.join(format!("{base}64.dll")), format!("x64-{base}")).unwrap();
@@ -799,18 +814,22 @@ mod tests {
         assert_eq!(f.mgr.bins.guest_syswow64.as_deref(), Some(guest.as_path()));
 
         let count = f.mgr.sync_guest_drivers(&f.id).unwrap();
-        assert_eq!(count, 16);
+        // System32: pntshell.exe + 8*2 DLLs + pntvk.json (18); SysWOW64: 8 DLLs + pntvk.json (9) = 27.
+        assert_eq!(count, 27);
 
-        // System32 gets ARM64 + x64 PEs (11 files) and NEVER any `*32.dll`.
+        // System32 gets ARM64 + x64 PEs + pntvk.json and NEVER any `*32.dll` or `pntshell64.exe`.
         assert_eq!(fs::read(sys32.join("pntshell.exe")).unwrap(), b"arm64-shell");
+        assert!(!sys32.join("pntshell64.exe").exists());
+        assert_eq!(fs::read(sys32.join("pntvk.json")).unwrap(), b"{\"ICD\":{}}");
         for base in bases {
             assert_eq!(fs::read(sys32.join(format!("{base}.dll"))).unwrap(), format!("arm64-{base}").as_bytes());
             assert_eq!(fs::read(sys32.join(format!("{base}64.dll"))).unwrap(), format!("x64-{base}").as_bytes());
             assert!(!sys32.join(format!("{base}32.dll")).exists(), "{base}32.dll must not enter System32");
         }
 
-        // SysWOW64 gets the 5 x86 DLLs renamed without the `32` suffix and nothing else.
+        // SysWOW64 gets the 8 x86 DLLs renamed without the `32` suffix + pntvk.json and nothing else.
         assert!(!wow64.join("pntshell.exe").exists());
+        assert_eq!(fs::read(wow64.join("pntvk.json")).unwrap(), b"{\"ICD\":{}}");
         for base in bases {
             assert_eq!(fs::read(wow64.join(format!("{base}.dll"))).unwrap(), format!("x86-{base}").as_bytes());
             assert!(!wow64.join(format!("{base}32.dll")).exists());

@@ -1,6 +1,7 @@
 // NT types, status codes and structure layouts used at the user/kernel boundary.
 // Layouts follow the public Windows SDK/DDK definitions for 64-bit processes.
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -60,6 +61,7 @@ constexpr NTSTATUS INVALID_SYSTEM_SERVICE = 0xC000001C;
 constexpr NTSTATUS ILLEGAL_INSTRUCTION = 0xC000001D;
 constexpr NTSTATUS INVALID_VIEW_SIZE = 0xC000001F;
 constexpr NTSTATUS SECTION_NOT_EXTENDED = 0xC0000087;
+constexpr NTSTATUS SECTION_TOO_BIG = 0xC0000040;
 constexpr NTSTATUS ALREADY_COMMITTED = 0xC0000021;
 constexpr NTSTATUS NOT_COMMITTED = 0xC000002D;
 constexpr NTSTATUS FREE_VM_NOT_AT_BASE = 0xC000009F;
@@ -91,6 +93,7 @@ constexpr NTSTATUS MEMORY_NOT_ALLOCATED = 0xC00000A0;
 constexpr NTSTATUS PIPE_DISCONNECTED = 0xC00000B0;
 constexpr NTSTATUS FILE_IS_A_DIRECTORY = 0xC00000BA;
 constexpr NTSTATUS NOT_SUPPORTED = 0xC00000BB;
+constexpr NTSTATUS NOT_SAME_DEVICE = 0xC00000D4;
 constexpr NTSTATUS INVALID_PARAMETER_1 = 0xC00000EF;
 constexpr NTSTATUS STACK_OVERFLOW = 0xC00000FD;
 constexpr NTSTATUS DIRECTORY_NOT_EMPTY = 0xC0000101;
@@ -182,6 +185,9 @@ struct ClientId {
 #endif
 
 #if defined(POCKETNT_X64_GUEST)
+inline constexpr bool kX64 = true;
+inline constexpr u16 kMachine = 0x8664;  // IMAGE_FILE_MACHINE_AMD64
+inline constexpr u16 kProcessorArchitecture = 9;
 // AMD64 CONTEXT (winnt.h).
 constexpr u32 CONTEXT_AMD64 = 0x00100000;
 constexpr u32 CONTEXT_CONTROL = CONTEXT_AMD64 | 0x1;
@@ -189,6 +195,7 @@ constexpr u32 CONTEXT_INTEGER = CONTEXT_AMD64 | 0x2;
 constexpr u32 CONTEXT_SEGMENTS = CONTEXT_AMD64 | 0x4;
 constexpr u32 CONTEXT_FLOATING_POINT = CONTEXT_AMD64 | 0x8;
 constexpr u32 CONTEXT_DEBUG_REGISTERS = CONTEXT_AMD64 | 0x10;
+constexpr u32 CONTEXT_XSTATE = CONTEXT_AMD64 | 0x40;
 constexpr u32 CONTEXT_FULL = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
 constexpr u32 CONTEXT_ALL = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS;
 
@@ -239,6 +246,9 @@ static_assert(offsetof(Context, ControlWord) == 0x100);
 static_assert(offsetof(Context, Xmm) == 0x1A0);
 static_assert(sizeof(Context) == 0x4D0);
 #else
+inline constexpr bool kX64 = false;
+inline constexpr u16 kMachine = 0xAA64;  // IMAGE_FILE_MACHINE_ARM64
+inline constexpr u16 kProcessorArchitecture = 12;
 // ARM64 CONTEXT (winnt.h).
 constexpr u32 CONTEXT_ARM64 = 0x00400000;
 constexpr u32 CONTEXT_CONTROL = CONTEXT_ARM64 | 0x1;
@@ -306,6 +316,16 @@ inline u64 align_down(u64 v, u64 a) { return v & ~(a - 1); }
 std::u16string read_ustr(u64 unicode_string_ptr);
 std::string narrow(const std::u16string& s);
 std::u16string widen(const std::string& s);
-std::u16string upcase(std::u16string s);
+std::u16string upcase(std::u16string s);  // a to z only, as Windows compares atoms and window classes
+// Names of files, pipes and in the registry are compared by Windows' own table of capital letters, l_intl.nls.
+bool read_case_table(const std::string& file);
+char16_t fold_beyond_ascii(char16_t c);
+inline char16_t fold(char16_t c) {
+    if (c < 0x80) return c >= u'a' && c <= u'z' ? static_cast<char16_t>(c - 32) : c;
+    return fold_beyond_ascii(c);
+}
+std::u16string fold(std::u16string s);
+using Guid = std::array<u32, 4>;  // as in memory
+bool parse_guid(const std::string& text, Guid& g);  // {xxxxxxxx-xxxx-...}
 
 }  // namespace pn

@@ -50,13 +50,17 @@ void display_init(int w, int h) {
     display().dirty = Rect{0, 0, w, h};
 }
 
-void resize_screen(i32 w, i32 h) {
+void resize_screen(i32 w, i32 h, u32 dpi) {
     Display& d = display();
-    if (w == d.w && h == d.h) return;
+    const bool resized = w != d.w || h != d.h;
+    const u32 before = system_dpi();
+    const bool scaled = dpi && dpi != before;
+    if (!resized && !scaled) return;
+    if (scaled) d.dpi = dpi;
     const Rect old{0, 0, d.w, d.h};
     d.w = w;
     d.h = h;
-    paint_background(w, h);
+    if (resized) paint_background(w, h);
     d.dirty = Rect{0, 0, w, h};
     if (!session_has(SLOT_SHARED) || !session_has(SLOT_WINDOWS) || !session_has(SLOT_QUEUES)) return;
     // What the taskbar takes stays as wide.
@@ -64,13 +68,20 @@ void resize_screen(i32 w, i32 h) {
     const Rect took{work.left, work.top, old.right - work.right, old.bottom - work.bottom};
     screen_in_monitor();
     work_area() = Rect{took.left, took.top, w - took.right, h - took.bottom};
-    fill_screen_metrics(server_info());
+    if (scaled) {
+        fill_server_metrics(server_info());
+        update_window_dpi();
+    } else {
+        fill_screen_metrics(server_info());
+    }
     desktop()->rect() = desktop()->client() = Rect{0, 0, w, h};
     set_cursor_pos(input_state().x, input_state().y);
     ++layout_generation();
     for (Window* k = desktop()->first_child(); k; k = k->next()) {
         if (k->server_proc) continue;
+        if (scaled && !k->previous_dpi) k->previous_dpi = before;
         fit_later(k);
+        if (scaled) post_message(k, 0x1A /*WM_SETTINGCHANGE*/, 0, 0);
         post_message(k, 0x7E /*WM_DISPLAYCHANGE*/, d.mode_bits, u64(u32(w & 0xFFFF) | u32(h) << 16));
     }
 }
@@ -84,9 +95,9 @@ std::vector<ScreenMode> screen_modes() {
     for (auto [mw, mh] : {std::pair{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1366, 768}, {1600, 900}, {1920, 1080}}) {
         // The first three always: there are programs that go no lower, and the picture can also be made smaller.
         if ((mw > 1024 && (mw > w || mh > h)) || (mw == w && mh == h)) continue;
-        for (u32 bits : {16u, 32u}) out.push_back({mw, mh, bits});
+        for (u32 bits : {8u, 16u, 32u}) out.push_back({mw, mh, bits});
     }
-    for (u32 bits : {16u, 32u}) out.push_back({w, h, bits});
+    for (u32 bits : {8u, 16u, 32u}) out.push_back({w, h, bits});
     return out;
 }
 
@@ -111,9 +122,10 @@ bool set_screen_mode(const ScreenMode* mode) {
     return true;
 }
 
-void own_screen(i32 w, i32 h) {
+void own_screen(i32 w, i32 h, u32 dpi) {
     Display& d = display();
-    if (!d.mode_pid) return resize_screen(w, h);
+    if (!d.mode_pid) return resize_screen(w, h, dpi);
+    if (dpi) resize_screen(d.w, d.h, dpi);
     d.own_w = w;
     d.own_h = h;
 }
@@ -128,7 +140,7 @@ namespace {
 
 Window* root_owner(Window* w) {
     w = w->top();
-    while (w && w->owner() && w->owner()->visible()) w = w->owner()->top();
+    for (int guard = 0; w && w->owner() && w->owner()->visible() && guard < 64; ++guard) w = w->owner()->top();  // it may lie in what it owns
     return w;
 }
 
@@ -164,6 +176,12 @@ u64 view_of(Window* w) {
     return same;
 }
 
+Window* dialog_of(Window* w) {
+    if (!display().views || !w->top_level() || w->server_proc) return nullptr;
+    Window* r = root_owner(w);
+    return r && r != w && r->view_w ? r : nullptr;
+}
+
 bool in_front_view(Window* w) { return !display().views || view_of(w) == display().front; }
 
 Rect screen_for(Window* w) {
@@ -173,6 +191,11 @@ Rect screen_for(Window* w) {
 
 // Puts a window where it belongs after its view or the screen has another size. On its own thread.
 void fit_window(Call& c, Window* w) {
+    if (u32 before = w->previous_dpi) {
+        w->previous_dpi = 0;
+        notify_window_dpi(c, w, before);
+        if (w->dead) return;
+    }
     const bool sizes = (w->style() & WS_THICKFRAME) != 0;
     if (w->view_w) {
         if (w->style() & WS_MINIMIZE) show_window(c, w, 9);
@@ -202,7 +225,7 @@ void fit_window(Call& c, Window* w) {
     if (w->style() & WS_MAXIMIZE) {
         MinMaxInfo mm = min_max_info(c, w);
         if (!w->dead) set_window_pos(c, w, 0, mm.max_pos[0], mm.max_pos[1], mm.max_size[0], mm.max_size[1], 0x14);
-    } else if (Rect to = w->rect(); main_window(w) && fit_screen(w, to)) {
+    } else if (Rect to = w->rect(); (main_window(w) || dialog_of(w)) && fit_screen(w, to)) {
         set_window_pos(c, w, 0, to.left, to.top, to.width(), to.height(), 0x14);
     } else if (main_window(w)) {  // its caption within reach
         const Rect r = w->rect(), work = work_area();
@@ -221,6 +244,8 @@ void set_view(Window* w, i32 cx, i32 cy) {
     w->view_h = cy;
     if (!cx && display().front == w->hwnd) display().front = 0;
     fit_later(w);
+    for (Window* k = desktop()->first_child(); k; k = k->next())
+        if (k->visible() && dialog_of(k) == w) fit_later(k);
 }
 
 void view_gone(Window* w) {
