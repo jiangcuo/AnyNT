@@ -116,7 +116,7 @@ jobs:
           dpkg-deb -I "$DEB"
           dpkg-deb -f "$DEB" Architecture | grep -qx "amd64"
           dpkg-deb -c "$DEB"
-          tar --zstd -tf "$TAR" | head -n 40
+          tar --zstd -tf "$TAR"
 
       - name: Upload Linux x86_64 packages
         uses: actions/upload-artifact@v7
@@ -221,7 +221,7 @@ jobs:
           dpkg-deb -I "$DEB"
           dpkg-deb -f "$DEB" Architecture | grep -qx "arm64"
           dpkg-deb -c "$DEB"
-          tar --zstd -tf "$TAR" | head -n 40
+          tar --zstd -tf "$TAR"
 
       - name: Upload Linux ARM64 packages
         uses: actions/upload-artifact@v7
@@ -247,9 +247,15 @@ jobs:
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
+          # Avoid Multi-Arch: same changelog.Debian.gz timestamp/binNMU mismatches between amd64 and loong64 packages
+          cat > /etc/dpkg/dpkg.cfg.d/01-nodoc <<'EOF'
+          path-exclude=/usr/share/doc/*
+          path-exclude=/usr/share/man/*
+          EOF
           dpkg --add-architecture loong64
           apt-get update -q
           apt-get install -yq --no-install-recommends \
+            -o Dpkg::Options::="--force-overwrite" \
             ca-certificates curl git xz-utils zstd file dpkg-dev python3 \
             cmake ninja-build pkg-config \
             gcc g++ \
@@ -381,7 +387,7 @@ jobs:
           dpkg-deb -I "$DEB"
           dpkg-deb -f "$DEB" Architecture | grep -qx "loong64"
           dpkg-deb -c "$DEB"
-          tar --zstd -tf "$TAR" | head -n 40
+          tar --zstd -tf "$TAR"
 
       - name: Upload Linux LoongArch64 packages
         uses: actions/upload-artifact@v7
