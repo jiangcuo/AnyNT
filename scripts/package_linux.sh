@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assemble complete Linux distribution packages (.tar.zst and .deb) for AnyNT
+# Assemble complete Linux distribution packages (.tar.zst, .deb, and .rpm) for AnyNT
 # containing ALL components:
 #
 #   /usr/ (or portable root)
@@ -24,7 +24,7 @@
 #
 # Usage:
 #   scripts/package_linux.sh [--version 0.1.0] [--arch x86_64|aarch64|loongarch64]
-#                            [--skip-build] [--no-deb] [--no-tar] [--require-gpu]
+#                            [--skip-build] [--no-deb] [--no-rpm] [--no-tar] [--require-gpu]
 #
 # Environment overrides:
 #   TARGET_ARCH            Target Linux arch: x86_64 | aarch64 | loongarch64 (default: uname -m)
@@ -46,6 +46,7 @@ VERSION=""
 TARGET_ARCH="${TARGET_ARCH:-}"
 SKIP_BUILD=0
 BUILD_DEB=1
+BUILD_RPM=1
 BUILD_TAR=1
 REQUIRE_GPU=0
 
@@ -55,6 +56,7 @@ while [ $# -gt 0 ]; do
     --arch) TARGET_ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --no-deb) BUILD_DEB=0; shift ;;
+    --no-rpm) BUILD_RPM=0; shift ;;
     --no-tar) BUILD_TAR=0; shift ;;
     --require-gpu) REQUIRE_GPU=1; shift ;;
     -h|--help)
@@ -80,13 +82,13 @@ ZIG="${ZIG:-zig}"
 
 RAW_ARCH="${TARGET_ARCH:-$(uname -m)}"
 case "$RAW_ARCH" in
-  x86_64|amd64)        DEB_ARCH="amd64";   TAR_ARCH="x86_64" ;;
-  loongarch64|loong64) DEB_ARCH="loong64"; TAR_ARCH="loongarch64" ;;
-  aarch64|arm64)       DEB_ARCH="arm64";   TAR_ARCH="aarch64" ;;
-  *)                   DEB_ARCH="$RAW_ARCH"; TAR_ARCH="$RAW_ARCH" ;;
+  x86_64|amd64)        DEB_ARCH="amd64";   RPM_ARCH="x86_64";      TAR_ARCH="x86_64" ;;
+  loongarch64|loong64) DEB_ARCH="loong64"; RPM_ARCH="loongarch64"; TAR_ARCH="loongarch64" ;;
+  aarch64|arm64)       DEB_ARCH="arm64";   RPM_ARCH="aarch64";     TAR_ARCH="aarch64" ;;
+  *)                   DEB_ARCH="$RAW_ARCH"; RPM_ARCH="$RAW_ARCH"; TAR_ARCH="$RAW_ARCH" ;;
 esac
 
-echo "[pkg] AnyNT v${VERSION} (${TAR_ARCH} / deb:${DEB_ARCH})"
+echo "[pkg] AnyNT v${VERSION} (${TAR_ARCH} / deb:${DEB_ARCH} / rpm:${RPM_ARCH})"
 
 # 1. Build all three layers unless --skip-build is requested.
 if [ "$SKIP_BUILD" -eq 0 ]; then
@@ -338,6 +340,114 @@ EOF
     dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DEB_OUT" >/dev/null
     rm -rf "$DEB_ROOT"
     echo "[pkg] Debian package:   ${DEB_OUT} ($(du -h "$DEB_OUT" | cut -f1))"
+  fi
+fi
+
+# 5. Native RPM .rpm package (openEuler, Fedora, RHEL, openSUSE, etc.)
+if [ "$BUILD_RPM" -eq 1 ]; then
+  if ! command -v rpmbuild >/dev/null 2>&1; then
+    echo "[pkg] WARNING: rpmbuild not found, skipping .rpm package" >&2
+  else
+    RPM_VERSION="${VERSION//-/.}"
+    RPM_TOPDIR="$(mkdir -p "${DIST_DIR}/rpmbuild-${RPM_VERSION}-${RPM_ARCH}" && cd "${DIST_DIR}/rpmbuild-${RPM_VERSION}-${RPM_ARCH}" && pwd)"
+    STAGE_ABS="$(cd "$STAGE_ROOT" && pwd)"
+    rm -rf "$RPM_TOPDIR"
+    mkdir -p "$RPM_TOPDIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+
+    RPM_VULKAN_REQ=""
+    if [ -f "$STAGE_ROOT/libexec/anynt/pntgpu" ] || [ -f "$STAGE_ROOT/libexec/anynt/pntvk" ]; then
+      RPM_VULKAN_REQ="Requires:       libvulkan.so.1()(64bit)"
+    fi
+
+    cat > "$RPM_TOPDIR/SPECS/anynt.spec" <<EOF
+%global debug_package %{nil}
+%global _build_id_links none
+%global __os_install_post %{nil}
+%global __strip /bin/true
+%global __objdump /bin/true
+%global __brp_strip %{nil}
+%global __brp_strip_comment_note %{nil}
+%global __brp_strip_static_archive %{nil}
+%global __brp_check_rpaths %{nil}
+%define _binary_payload w2.xzdio
+
+Name:           anynt
+Version:        ${RPM_VERSION}
+Release:        1
+Summary:        Run unmodified Windows 11 apps natively on Linux (x86_64, ARM64, LoongArch64)
+License:        GPL-3.0-only
+URL:            https://github.com/jiangcuo/AnyNT
+AutoReqProv:    no
+Requires:       libc.so.6()(64bit)
+Requires:       libstdc++.so.6()(64bit)
+Requires:       libSDL2-2.0.so.0()(64bit)
+${RPM_VULKAN_REQ}
+Requires:       libgtk-3.so.0()(64bit)
+Requires:       libfontconfig.so.1()(64bit)
+Requires:       libxkbcommon.so.0()(64bit)
+Requires:       libX11.so.6()(64bit)
+Recommends:     libpipewire-0.3.so.0()(64bit)
+Recommends:     libasound.so.2()(64bit)
+
+%description
+AnyNT provides a user-mode Windows NT compatibility runtime (x86_64 SUD,
+ARM64 seccomp, and LoongArch64 Box64+LBT), Windows Guest driver DLLs & desktop
+shell, the anyntctl CLI, and the native Rust + Slint desktop manager.
+
+%install
+mkdir -p %{buildroot}/usr
+cp -a "${STAGE_ABS}/." %{buildroot}/usr/
+sed -i 's|^Exec=anynt-manager|Exec=/usr/bin/anynt-manager|' \
+  %{buildroot}/usr/share/applications/anynt-manager.desktop
+
+%post
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+exit 0
+
+%files
+%defattr(-,root,root,-)
+/usr/bin/anynt-manager
+/usr/bin/anyntctl
+%dir /usr/libexec/anynt
+/usr/libexec/anynt/*
+%dir /usr/share/anynt
+/usr/share/anynt/*
+/usr/share/applications/anynt-manager.desktop
+/usr/share/icons/hicolor/scalable/apps/anynt.svg
+EOF
+
+    rpmbuild_args=(
+      --define "_topdir ${RPM_TOPDIR}"
+      --define "_rpmdir ${RPM_TOPDIR}/RPMS"
+      --target "${RPM_ARCH}-linux"
+    )
+    if [ "$RPM_ARCH" = "loongarch64" ] && ! rpm --showrc 2>/dev/null | grep -q 'loongarch64'; then
+      cat > "$RPM_TOPDIR/rpmrc" <<'EOF'
+arch_canon: loongarch64: loongarch64 23
+buildarchtranslate: loongarch64: loongarch64
+arch_compat: loongarch64: noarch
+buildarch_compat: loongarch64: noarch
+optflags: loongarch64: -O2 -g
+EOF
+      rpmbuild_args=(--rcfile "/usr/lib/rpm/rpmrc:${RPM_TOPDIR}/rpmrc" "${rpmbuild_args[@]}")
+    fi
+
+    rpmbuild "${rpmbuild_args[@]}" -bb "$RPM_TOPDIR/SPECS/anynt.spec" >/dev/null
+    RPM_BUILT="$(find "$RPM_TOPDIR/RPMS" -name "anynt-${RPM_VERSION}-1.${RPM_ARCH}.rpm" -type f | head -n 1)"
+    if [ -z "$RPM_BUILT" ] || [ ! -f "$RPM_BUILT" ]; then
+      echo "[pkg] ERROR: rpmbuild succeeded but expected RPM was not found under $RPM_TOPDIR/RPMS" >&2
+      find "$RPM_TOPDIR/RPMS" -type f >&2 || true
+      exit 1
+    fi
+    RPM_OUT="${DIST_DIR}/anynt-${RPM_VERSION}-1.${RPM_ARCH}.rpm"
+    cp -f "$RPM_BUILT" "$RPM_OUT"
+    rm -rf "$RPM_TOPDIR"
+    echo "[pkg] RPM package:      ${RPM_OUT} ($(du -h "$RPM_OUT" | cut -f1))"
   fi
 fi
 

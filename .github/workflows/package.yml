@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
-            g++ cmake ninja-build pkg-config zstd dpkg-dev file xz-utils \
+            g++ cmake ninja-build pkg-config zstd dpkg-dev rpm file xz-utils \
             libvulkan-dev libsdl2-dev libpipewire-0.3-dev libasound2-dev \
             libgtk-3-dev libfontconfig-dev libxkbcommon-dev libx11-dev
 
@@ -85,12 +85,13 @@ jobs:
           set -euo pipefail
           TOOL=zig ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --require-gpu
 
-      - name: Verify packaged binaries, guest PEs, and .deb/.tar.zst
+      - name: Verify packaged binaries, guest PEs, and .deb/.rpm/.tar.zst
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/anynt-${PACKAGE_VERSION}-linux-x86_64"
           DEB="dist/anynt_${PACKAGE_VERSION}_amd64.deb"
+          RPM="dist/anynt-${PACKAGE_VERSION//-/.}-1.x86_64.rpm"
           TAR="dist/anynt-${PACKAGE_VERSION}-linux-x86_64.tar.zst"
 
           for bin in bin/anynt-manager bin/anyntctl libexec/anynt/anynt libexec/anynt/pntsetup \
@@ -119,6 +120,10 @@ jobs:
           dpkg-deb -I "$DEB"
           dpkg-deb -f "$DEB" Architecture | grep -qx "amd64"
           dpkg-deb -c "$DEB"
+          rpm -qip "$RPM"
+          rpm -qp --qf '%{ARCH}\n' "$RPM" | grep -qx "x86_64"
+          rpm -qpR "$RPM"
+          rpm -qlp "$RPM"
           tar --zstd -tf "$TAR"
 
       - name: Upload Linux x86_64 packages
@@ -128,6 +133,7 @@ jobs:
           path: |
             dist/anynt-*-linux-x86_64.tar.zst
             dist/anynt_*_amd64.deb
+            dist/anynt-*.x86_64.rpm
           if-no-files-found: error
           retention-days: 30
 
@@ -160,7 +166,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
-            g++ cmake ninja-build pkg-config zstd dpkg-dev file xz-utils \
+            g++ cmake ninja-build pkg-config zstd dpkg-dev rpm file xz-utils \
             libvulkan-dev libsdl2-dev libpipewire-0.3-dev libasound2-dev \
             libgtk-3-dev libfontconfig-dev libxkbcommon-dev libx11-dev
 
@@ -187,12 +193,13 @@ jobs:
           set -euo pipefail
           ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --require-gpu
 
-      - name: Verify packaged binaries, guest PEs, and .deb/.tar.zst
+      - name: Verify packaged binaries, guest PEs, and .deb/.rpm/.tar.zst
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/anynt-${PACKAGE_VERSION}-linux-aarch64"
           DEB="dist/anynt_${PACKAGE_VERSION}_arm64.deb"
+          RPM="dist/anynt-${PACKAGE_VERSION//-/.}-1.aarch64.rpm"
           TAR="dist/anynt-${PACKAGE_VERSION}-linux-aarch64.tar.zst"
 
           for bin in bin/anynt-manager bin/anyntctl libexec/anynt/anynt libexec/anynt/pntsetup \
@@ -224,6 +231,10 @@ jobs:
           dpkg-deb -I "$DEB"
           dpkg-deb -f "$DEB" Architecture | grep -qx "arm64"
           dpkg-deb -c "$DEB"
+          rpm -qip "$RPM"
+          rpm -qp --qf '%{ARCH}\n' "$RPM" | grep -qx "aarch64"
+          rpm -qpR "$RPM"
+          rpm -qlp "$RPM"
           tar --zstd -tf "$TAR"
 
       - name: Upload Linux ARM64 packages
@@ -233,6 +244,7 @@ jobs:
           path: |
             dist/anynt-*-linux-aarch64.tar.zst
             dist/anynt_*_arm64.deb
+            dist/anynt-*.aarch64.rpm
           if-no-files-found: error
           retention-days: 30
 
@@ -265,7 +277,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
-            gcc g++ cmake ninja-build pkg-config zstd dpkg-dev file xz-utils
+            gcc g++ cmake ninja-build pkg-config zstd dpkg-dev rpm file xz-utils
 
       - name: Cache openEuler 24.03 LTS SP3 loongarch64 sysroot
         id: oe-sysroot-cache
@@ -525,12 +537,13 @@ jobs:
           TOOL=zig \
           ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --require-gpu
 
-      - name: Verify LoongArch64 ELF binaries, openEuler 24.03 ABI caps, Windows x64/x86 PEs, and .deb/.tar.zst
+      - name: Verify LoongArch64 ELF binaries, openEuler 24.03 ABI caps, Windows x64/x86 PEs, and .deb/.rpm/.tar.zst
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/anynt-${PACKAGE_VERSION}-linux-loongarch64"
           DEB="dist/anynt_${PACKAGE_VERSION}_loong64.deb"
+          RPM="dist/anynt-${PACKAGE_VERSION//-/.}-1.loongarch64.rpm"
           TAR="dist/anynt-${PACKAGE_VERSION}-linux-loongarch64.tar.zst"
           READELF="${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-readelf"
 
@@ -618,6 +631,10 @@ jobs:
           dpkg-deb -I "$DEB"
           dpkg-deb -f "$DEB" Architecture | grep -qx "loong64"
           dpkg-deb -c "$DEB"
+          rpm -qip "$RPM"
+          rpm -qp --qf '%{ARCH}\n' "$RPM" | grep -qx "loongarch64"
+          rpm -qpR "$RPM"
+          rpm -qlp "$RPM"
           tar --zstd -tf "$TAR"
 
       - name: Upload Linux LoongArch64 packages
@@ -627,5 +644,6 @@ jobs:
           path: |
             dist/anynt-*-linux-loongarch64.tar.zst
             dist/anynt_*_loong64.deb
+            dist/anynt-*.loongarch64.rpm
           if-no-files-found: error
           retention-days: 30
