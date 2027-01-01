@@ -109,7 +109,7 @@ jobs:
             out="$(file "$f")"
             echo "$out"
             echo "$out" | grep -q "PE32 "
-            echo "$out" | grep -q "Intel 80386"
+            echo "$out" | grep -Eq "Intel (80386|i386)"
           done
           test -f "${STAGE}/share/anynt/guest/SysWOW64/pntvk.json"
 
@@ -214,7 +214,7 @@ jobs:
             out="$(file "$f")"
             echo "$out"
             echo "$out" | grep -q "PE32 "
-            echo "$out" | grep -q "Intel 80386"
+            echo "$out" | grep -Eq "Intel (80386|i386)"
           done
           test -f "${STAGE}/share/anynt/guest/SysWOW64/pntvk.json"
 
@@ -386,7 +386,7 @@ jobs:
             out="$(file "$f")"
             echo "$out"
             echo "$out" | grep -q "PE32 "
-            echo "$out" | grep -q "Intel 80386"
+            echo "$out" | grep -Eq "Intel (80386|i386)"
           done
           test -f "${STAGE}/share/anynt/guest/SysWOW64/pntvk.json"
 
