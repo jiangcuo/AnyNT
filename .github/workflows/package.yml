@@ -267,24 +267,34 @@ jobs:
           sudo apt-get install -yq --no-install-recommends \
             gcc g++ cmake ninja-build pkg-config zstd dpkg-dev file xz-utils
 
+      - name: Cache openEuler 24.03 LTS SP3 loongarch64 sysroot
+        id: oe-sysroot-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/oe2403-sysroot
+          key: oe2403-la64-sysroot-${{ env.OPENEULER_RELEASE }}-v1
+
       - name: Build openEuler 24.03 LTS SP3 loongarch64 sysroot
         shell: bash
         run: |
           set -euo pipefail
           OE_SYSROOT="$RUNNER_TEMP/oe2403-sysroot"
-          rm -rf "$OE_SYSROOT"
-          mkdir -p "$OE_SYSROOT"
+          if [ "${{ steps.oe-sysroot-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf "$OE_SYSROOT"
+            mkdir -p "$OE_SYSROOT"
 
-          docker run --rm \
-            -e "OPENEULER_RELEASE=${OPENEULER_RELEASE}" \
-            -v "${OE_SYSROOT}:/sysroot" \
-            "${OPENEULER_IMAGE}" \
-            bash -euxo pipefail -c '
-              dnf install -yq --setopt=install_weak_deps=False --setopt=retries=5 --setopt=timeout=60 \
-                dnf-plugins-core cpio python3
+            docker run --rm \
+              -e "OPENEULER_RELEASE=${OPENEULER_RELEASE}" \
+              -e "HOST_UID=$(id -u)" \
+              -e "HOST_GID=$(id -g)" \
+              -v "${OE_SYSROOT}:/sysroot" \
+              "${OPENEULER_IMAGE}" \
+              bash -euxo pipefail -c '
+                dnf install -yq --setopt=install_weak_deps=False --setopt=retries=5 --setopt=timeout=60 --setopt=max_parallel_downloads=10 \
+                  dnf-plugins-core cpio python3
 
-              mkdir -p /tmp/empty-root/etc/yum.repos.d /tmp/rpms /tmp/dnf-cache
-              cat > /tmp/empty-root/etc/yum.repos.d/oe2403-la64.repo <<EOF
+                mkdir -p /tmp/empty-root/etc/yum.repos.d /tmp/rpms /tmp/dnf-cache
+                cat > /tmp/empty-root/etc/yum.repos.d/oe2403-la64.repo <<EOF
           [oe2403-OS]
           name=${OPENEULER_RELEASE} OS loongarch64
           baseurl=https://repo.openeuler.org/${OPENEULER_RELEASE}/OS/loongarch64/
@@ -310,56 +320,57 @@ jobs:
           gpgcheck=0
           EOF
 
-              dnf -y \
-                --installroot=/tmp/empty-root \
-                --releasever=24.03LTS_SP3 \
-                --forcearch=loongarch64 \
-                --disablerepo="*" \
-                --enablerepo="oe2403-*" \
-                --setopt=cachedir=/tmp/dnf-cache \
-                --setopt=install_weak_deps=False \
-                --setopt=retries=5 \
-                --setopt=timeout=60 \
-                download --resolve --alldeps --destdir=/tmp/rpms \
-                filesystem \
-                glibc glibc-devel kernel-headers \
-                libgcc libstdc++ libstdc++-devel \
-                vulkan-headers vulkan-loader vulkan-loader-devel \
-                SDL2 SDL2-devel \
-                pipewire-libs pipewire-devel \
-                alsa-lib alsa-lib-devel \
-                gtk3 gtk3-devel \
-                fontconfig fontconfig-devel \
-                libxkbcommon libxkbcommon-devel \
-                libX11 libX11-devel \
-                wayland-devel
+                dnf -y \
+                  --installroot=/tmp/empty-root \
+                  --releasever=24.03LTS_SP3 \
+                  --forcearch=loongarch64 \
+                  --disablerepo="*" \
+                  --enablerepo="oe2403-*" \
+                  --setopt=cachedir=/tmp/dnf-cache \
+                  --setopt=install_weak_deps=False \
+                  --setopt=retries=5 \
+                  --setopt=timeout=60 \
+                  --setopt=max_parallel_downloads=10 \
+                  download --resolve --alldeps --destdir=/tmp/rpms \
+                  filesystem \
+                  glibc glibc-devel kernel-headers \
+                  libgcc libstdc++ libstdc++-devel \
+                  vulkan-headers vulkan-loader vulkan-loader-devel \
+                  SDL2 SDL2-devel \
+                  pipewire-libs pipewire-devel \
+                  alsa-lib alsa-lib-devel \
+                  gtk3 gtk3-devel \
+                  fontconfig fontconfig-devel \
+                  libxkbcommon libxkbcommon-devel \
+                  libX11 libX11-devel \
+                  wayland-devel
 
-              echo "Downloaded $(ls -1 /tmp/rpms/*.rpm | wc -l) RPMs"
-              if ls /tmp/rpms/*.x86_64.rpm >/dev/null 2>&1; then
-                echo "ERROR: unexpected x86_64 RPMs downloaded into loongarch64 sysroot!" >&2
-                ls -la /tmp/rpms/*.x86_64.rpm >&2
-                exit 1
-              fi
+                echo "Downloaded $(ls -1 /tmp/rpms/*.rpm | wc -l) RPMs"
+                if ls /tmp/rpms/*.x86_64.rpm >/dev/null 2>&1; then
+                  echo "ERROR: unexpected x86_64 RPMs downloaded into loongarch64 sysroot!" >&2
+                  ls -la /tmp/rpms/*.x86_64.rpm >&2
+                  exit 1
+                fi
 
-              cd /sysroot
-              # Unpack filesystem first so merged-usr symlinks (/lib64 -> usr/lib64, /lib -> usr/lib) are created cleanly
-              for rpm in /tmp/rpms/filesystem-*.rpm; do
-                [ -f "$rpm" ] || continue
-                rpm2cpio "$rpm" | cpio -idmu --quiet --no-absolute-filenames
-              done
-              mkdir -p usr/lib64 usr/lib usr/include usr/bin usr/sbin
-              [ -e lib64 ] || ln -s usr/lib64 lib64
-              [ -e lib ]   || ln -s usr/lib   lib
+                cd /sysroot
+                # Unpack filesystem first so merged-usr symlinks (/lib64 -> usr/lib64, /lib -> usr/lib) are created cleanly
+                for rpm in /tmp/rpms/filesystem-*.rpm; do
+                  [ -f "$rpm" ] || continue
+                  rpm2cpio "$rpm" | cpio -idmu --quiet --no-absolute-filenames
+                done
+                mkdir -p usr/lib64 usr/lib usr/include usr/bin usr/sbin
+                [ -e lib64 ] || ln -s usr/lib64 lib64
+                [ -e lib ]   || ln -s usr/lib   lib
 
-              for rpm in /tmp/rpms/*.rpm; do
-                case "$(basename "$rpm")" in
-                  filesystem-*.rpm) continue ;;
-                esac
-                rpm2cpio "$rpm" | cpio -idmu --quiet --no-absolute-filenames
-              done
+                for rpm in /tmp/rpms/*.rpm; do
+                  case "$(basename "$rpm")" in
+                    filesystem-*.rpm) continue ;;
+                  esac
+                  rpm2cpio "$rpm" | cpio -idmu --quiet --no-absolute-filenames
+                done
 
-              # Rewrite all absolute symlinks inside /sysroot to relative symlinks so nothing ever points at host /usr/lib64
-              python3 - <<"PY"
+                # Rewrite all absolute symlinks inside /sysroot to relative symlinks so nothing ever points at host /usr/lib64
+                python3 - <<"PY"
           import os, pathlib
           root = pathlib.Path("/sysroot").resolve()
           rewritten = 0
@@ -376,8 +387,12 @@ jobs:
                           rewritten += 1
           print(f"Rewrote {rewritten} absolute symlinks in /sysroot to relative paths")
           PY
-              chmod -R a+rX /sysroot
-            '
+                chmod -R a+rX /sysroot
+                chown -R "${HOST_UID}:${HOST_GID}" /sysroot
+              '
+          else
+            echo "Reusing cached openEuler 24.03 LTS SP3 loongarch64 sysroot at ${OE_SYSROOT}"
+          fi
 
           echo "OE_SYSROOT=${OE_SYSROOT}" >> "$GITHUB_ENV"
           ls -la "${OE_SYSROOT}/usr/lib64/libc.so.6" "${OE_SYSROOT}/usr/lib64/libstdc++.so.6"
@@ -399,6 +414,16 @@ jobs:
           LA64_BIN="$(dirname "$(find "$TC_DIR" -name 'loongarch64-unknown-linux-gnu-gcc' -type f | head -n 1)")"
           test -x "${LA64_BIN}/loongarch64-unknown-linux-gnu-gcc"
           test -x "${LA64_BIN}/loongarch64-unknown-linux-gnu-g++"
+          # Remove stale build-time fixincludes OS headers (e.g. pthread.h from stock glibc 2.38)
+          # so GCC reads openEuler 24.03 SP3's own matching glibc headers from --sysroot.
+          echo "Pruning stale fixincludes headers from cross-toolchain:"
+          find "$TC_DIR" -path '*/include-fixed/*' -type f \
+            ! -name 'limits.h' ! -name 'syslimits.h' ! -name 'README' -print -delete
+          echo "Smoke-testing C++20 <mutex>/<condition_variable> against openEuler 24.03 sysroot:"
+          printf '#include <mutex>\n#include <condition_variable>\n#include <iostream>\nint main(){ std::mutex m; std::condition_variable cv; std::cout << "ok\\n"; return 0; }\n' \
+            | "${LA64_BIN}/loongarch64-unknown-linux-gnu-g++" --sysroot="${OE_SYSROOT}" -std=gnu++20 -x c++ - -o "$RUNNER_TEMP/la64-smoke" -lpthread
+          file "$RUNNER_TEMP/la64-smoke"
+          rm -f "$RUNNER_TEMP/la64-smoke"
           echo "LA64_TOOLCHAIN_BIN=${LA64_BIN}" >> "$GITHUB_ENV"
           echo "${LA64_BIN}" >> "$GITHUB_PATH"
           "${LA64_BIN}/loongarch64-unknown-linux-gnu-gcc" --version
