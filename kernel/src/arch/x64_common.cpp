@@ -16,6 +16,7 @@
 #include "../boot.hpp"
 #include "../console.hpp"
 #include "../debug.hpp"
+#include "../hostinfo.hpp"
 #include "../image.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
@@ -489,12 +490,25 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
 }
 
 void x64_cleanup_thread_common(Thread* th) {
+    {
+        std::unique_lock lk(wait_mutex());
+        wait_cv().wait(lk, [&] { return th->suspend_count == 0 || th->ending; });
+        th->ending = true;
+    }
     if (th->win32) win32k::thread_gone(static_cast<u32>(th->tid));
     power_thread_gone(*th);
     unregister_thread(th);
     ke::thread_ended(th->tid);
+    HostThread used;
+    host_thread(getpid(), th->tid, used);
+    // Free the current DeallocationStack (not stale th->stack_alloc, which Cygwin/MSYS2 may have
+    // already VirtualFree'd and another thread's TEB may now occupy) plus TEB and WOW64 stack
+    // BEFORE waking waiters.
+    free_thread_memory(th);
     {
         std::lock_guard lk(wait_mutex());
+        th->used = used;
+        th->ended = std::max(shown_time_100ns(), used.created);
         th->exited = true;
         wake_waiters();
     }
@@ -559,7 +573,10 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     th->param = param;
     th->suspend_count = suspended ? 1 : 0;
     NTSTATUS s = setup_thread_memory(th.get(), reserve, commit);
-    if (!nt_success(s)) return s;
+    if (!nt_success(s)) {
+        free_thread_memory(th.get());
+        return s;
+    }
 
     StartInfo si;
     si.th = th;
@@ -583,6 +600,7 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         sem_destroy(&si.started);
+        free_thread_memory(th.get());
         return st::INSUFFICIENT_RESOURCES;
     }
     sem_wait(&si.started);

@@ -545,7 +545,11 @@ void pw_on_process(void* userdata) {
     }
     if (!s->recording) {
         uint32_t max_frames = d.maxsize / sizeof(Frame);
+#if PW_CHECK_VERSION(0, 3, 49)
         uint32_t n = b->requested ? static_cast<uint32_t>(b->requested) : kPeriod;
+#else
+        uint32_t n = kPeriod;
+#endif
         n = std::min(n, max_frames);
         if (n > 0) {
             mix(static_cast<Frame*>(d.data), n);

@@ -10,6 +10,9 @@
 #if defined(__aarch64__) && defined(__linux__)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
+#ifndef HWCAP2_EBF16
+#define HWCAP2_EBF16 (1UL << 32)
+#endif
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -971,6 +974,9 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     *gp<u16>(p + peb::UseCaseMapping) = 0x6A5;  // as on Windows; with 0, ntdll does not ask for l_intl.nls
 
     if (spec.child && spec.console_windows) console_off();
+    // Remember whether a real interactive terminal console was requested before creating a hidden console,
+    // so --no-console keeps host pipes/PTYs as Device::Pipe instead of routing stdout/stderr to /dev/null.
+    const bool real_console = console_enabled();
     // A console program without a terminal still has a console, and so do the programs it starts.
     if (!console_enabled() && !spec.console_windows && (spec.child || exe->img.subsystem == 3)) {
         ConsoleState cs = spec.child ? spec.console_state() : ConsoleState{};
@@ -984,12 +990,22 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     };
     // A terminal becomes a Windows console: the process gets a console reference and console handles.
     auto std_file = [&](int fd) {
-        if (console_enabled() && (isatty(fd) || console_forced())) {
-            auto f = console_file(fd == 0 ? ConKind::Input : ConKind::Output);
+        std::shared_ptr<File> f;
+        if (real_console && (isatty(fd) || console_forced())) {
+            f = console_file(fd == 0 ? ConKind::Input : ConKind::Output);
             f->fd = fd;
-            return f;
+        } else {
+            f = make_fd_file(fd, false, dev_of(fd));
         }
-        return make_fd_file(fd, false, dev_of(fd));
+        // Populate File::access to match the handle entry so NtQueryInformationFile(FileAccessInformation)
+        // reports valid rights for Cygwin/MSYS2 processes spawned directly without cmd.exe.
+        f->access = 0x12019F;
+        return f;
+    };
+    auto con_ref_file = []() {
+        auto f = console_file(ConKind::Reference);
+        f->access = 0x12019F;
+        return f;
     };
     u64 hin, hout, herr, hcon;
     if (spec.child) {
@@ -1005,14 +1021,14 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         // Where consoles are windows, kernelbase makes one itself (nt/condrv.cpp).
         g_config.console_windows = spec.console_windows;
         if ((hcon == 0 || hcon == ~0ull - 1 || hcon == ~0ull - 2) && (console_enabled() || !g_config.console_windows))
-            hcon = console_enabled() ? handles().insert(console_file(ConKind::Reference), 0x12019F) : ~0ull;
+            hcon = console_enabled() ? handles().insert(con_ref_file(), 0x12019F) : ~0ull;
     } else {
         hin = handles().insert(std_file(0), 0x12019F);
         hout = handles().insert(std_file(1), 0x12019F);
         herr = handles().insert(std_file(2), 0x12019F);
         // A program with windows, started without a terminal: the console programs it starts get windows too.
         g_config.console_windows = !console_enabled() && exe->img.subsystem == 2;
-        hcon = console_enabled() ? handles().insert(console_file(ConKind::Reference), 0x12019F) : g_config.console_windows ? 0 : ~0ull;
+        hcon = console_enabled() ? handles().insert(con_ref_file(), 0x12019F) : g_config.console_windows ? 0 : ~0ull;
     }
 
     // Current directory.

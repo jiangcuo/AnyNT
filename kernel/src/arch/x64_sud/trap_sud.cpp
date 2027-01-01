@@ -1209,6 +1209,7 @@ void trap_thread_init(Thread* th) {
     x64_write_initial_context(ctx, ctx_addr, entry_rsp);
 
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
+        if (th->ending) exit_current_thread(th->ending_status);
         auto* tls = static_cast<SignalTls*>(th->altstack);
         EnterX64 enter{};
         enter.rcx = ctx_addr;
@@ -1250,8 +1251,7 @@ void trap_thread_init(Thread* th) {
     th->altstack = nullptr;
     for (void* s : th->callout_stacks) free_signal_slot(s);
     th->callout_stacks.clear();
-    u64 b = th->stack_alloc, z = 0;
-    if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
+    t_self = nullptr;
     while (main_thread) pause();
     pthread_exit(nullptr);
 }

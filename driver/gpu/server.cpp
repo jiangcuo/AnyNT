@@ -46,6 +46,25 @@ struct VkPhysicalDeviceMaintenance5FeaturesKHR {
     VkBool32 maintenance5;
 };
 #endif
+#ifndef VK_EXT_image_compression_control
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT static_cast<VkStructureType>(1000338000)
+#define VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT static_cast<VkStructureType>(1000338001)
+typedef VkFlags VkImageCompressionFlagsEXT;
+typedef VkFlags VkImageCompressionFixedRateFlagsEXT;
+constexpr VkImageCompressionFlagsEXT VK_IMAGE_COMPRESSION_DISABLED_EXT = 0x00000004;
+struct VkPhysicalDeviceImageCompressionControlFeaturesEXT {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 imageCompressionControl;
+};
+struct VkImageCompressionControlEXT {
+    VkStructureType sType;
+    const void* pNext;
+    VkImageCompressionFlagsEXT flags;
+    uint32_t compressionControlPlaneCount;
+    VkImageCompressionFixedRateFlagsEXT* pFixedRateFlags;
+};
+#endif
 
 #include <algorithm>
 #include <atomic>

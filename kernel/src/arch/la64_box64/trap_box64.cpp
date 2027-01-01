@@ -620,6 +620,7 @@ void trap_thread_init(Thread* th) {
     if (g_wow) box64_cpu_set_fs_base(emu, th->teb + kWowTeb);
 
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
+        if (th->ending) exit_current_thread(th->ending_status);
         box64_cpu_run(emu);
     }
 
@@ -638,8 +639,7 @@ void trap_thread_init(Thread* th) {
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, nullptr);
     }
-    u64 b = th->stack_alloc, z = 0;
-    if (b) AddressSpace::get().free(b, z, MEM_RELEASE);
+    t_self = nullptr;
     while (main_thread) pause();
     pthread_exit(nullptr);
 }
