@@ -24,6 +24,9 @@ env:
   RUST_VERSION: "1.101.0"
   ZIG_VERSION: "0.17.1"
   BOX64_COMMIT: "e2738036495d00516e805ff6430075d83ec78b87"
+  LA64_TOOLCHAIN_TAG: "20261124"
+  OPENEULER_RELEASE: "openEuler-24.03-LTS-SP3"
+  OPENEULER_IMAGE: "openeuler/openeuler:24.03-lts-sp3"
 
 jobs:
   linux-x86_64:
@@ -234,51 +237,17 @@ jobs:
           retention-days: 30
 
   linux-loongarch64:
-    name: Linux LoongArch64 Cross (ubuntu-24.04 / debian-testing)
+    name: Linux LoongArch64 Cross (openEuler 24.03 LTS SP3 sysroot)
     runs-on: ubuntu-24.04
-    container:
-      image: debian:testing
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install LoongArch64 cross-toolchain & multiarch dev sysroot
+      - name: Check repository tree & resolve version
         shell: bash
         run: |
           set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          # Avoid Multi-Arch: same changelog.Debian.gz timestamp/binNMU mismatches between amd64 and loong64 packages
-          cat > /etc/dpkg/dpkg.cfg.d/01-nodoc <<'EOF'
-          path-exclude=/usr/share/doc/*
-          path-exclude=/usr/share/man/*
-          EOF
-          dpkg --add-architecture loong64
-          apt-get update -q
-          apt-get install -yq --no-install-recommends \
-            -o Dpkg::Options::="--force-overwrite" \
-            ca-certificates curl git xz-utils zstd file dpkg-dev python3 \
-            cmake ninja-build pkg-config \
-            gcc g++ \
-            crossbuild-essential-loong64 \
-            binutils-loongarch64-linux-gnu \
-            libvulkan-dev:loong64 \
-            libsdl2-dev:loong64 \
-            libpipewire-0.3-dev:loong64 \
-            libasound2-dev:loong64 \
-            libgtk-3-dev:loong64 \
-            libfontconfig-dev:loong64 \
-            libxkbcommon-dev:loong64 \
-            libx11-dev:loong64
-
-          loongarch64-linux-gnu-gcc --version
-          loongarch64-linux-gnu-g++ --version
-          PKG_CONFIG_LIBDIR=/usr/lib/loongarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig \
-            pkg-config --modversion vulkan sdl2 libpipewire-0.3 alsa gtk+-3.0 fontconfig xkbcommon x11
-
-      - name: Resolve package version
-        shell: bash
-        run: |
-          set -euo pipefail
+          python3 scripts/check_tree.py
           VERSION="${{ inputs.version }}"
           if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
@@ -290,22 +259,156 @@ jobs:
           echo "PACKAGE_VERSION=${VERSION:-0.1.0}" >> "$GITHUB_ENV"
           echo "Package version: ${VERSION:-0.1.0}"
 
-      - name: Install Rust (loongarch64 target) & Zig (for Windows x64/x86 guest PEs)
+      - name: Install host build tools
         shell: bash
         run: |
           set -euo pipefail
-          export RUSTUP_HOME="$HOME/.rustup"
-          export CARGO_HOME="$HOME/.cargo"
-          {
-            echo "RUSTUP_HOME=${RUSTUP_HOME}"
-            echo "CARGO_HOME=${CARGO_HOME}"
-          } >> "$GITHUB_ENV"
-          curl -fsSL --retry 5 --retry-all-errors https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" --no-modify-path
-          echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
-          "${CARGO_HOME}/bin/rustup" target add loongarch64-unknown-linux-gnu
-          "${CARGO_HOME}/bin/rustc" --version
-          "${CARGO_HOME}/bin/cargo" --version
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            gcc g++ cmake ninja-build pkg-config zstd dpkg-dev file xz-utils
+
+      - name: Build openEuler 24.03 LTS SP3 loongarch64 sysroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          OE_SYSROOT="$RUNNER_TEMP/oe2403-sysroot"
+          rm -rf "$OE_SYSROOT"
+          mkdir -p "$OE_SYSROOT"
+
+          docker run --rm \
+            -e "OPENEULER_RELEASE=${OPENEULER_RELEASE}" \
+            -v "${OE_SYSROOT}:/sysroot" \
+            "${OPENEULER_IMAGE}" \
+            bash -euxo pipefail -c '
+              dnf install -yq --setopt=install_weak_deps=False --setopt=retries=5 --setopt=timeout=60 \
+                dnf-plugins-core cpio python3
+
+              mkdir -p /tmp/empty-root/etc/yum.repos.d /tmp/rpms /tmp/dnf-cache
+              cat > /tmp/empty-root/etc/yum.repos.d/oe2403-la64.repo <<EOF
+          [oe2403-OS]
+          name=${OPENEULER_RELEASE} OS loongarch64
+          baseurl=https://repo.openeuler.org/${OPENEULER_RELEASE}/OS/loongarch64/
+          enabled=1
+          gpgcheck=0
+
+          [oe2403-everything]
+          name=${OPENEULER_RELEASE} everything loongarch64
+          baseurl=https://repo.openeuler.org/${OPENEULER_RELEASE}/everything/loongarch64/
+          enabled=1
+          gpgcheck=0
+
+          [oe2403-EPOL]
+          name=${OPENEULER_RELEASE} EPOL loongarch64
+          baseurl=https://repo.openeuler.org/${OPENEULER_RELEASE}/EPOL/main/loongarch64/
+          enabled=1
+          gpgcheck=0
+
+          [oe2403-update]
+          name=${OPENEULER_RELEASE} update loongarch64
+          baseurl=https://repo.openeuler.org/${OPENEULER_RELEASE}/update/loongarch64/
+          enabled=1
+          gpgcheck=0
+          EOF
+
+              dnf -y \
+                --installroot=/tmp/empty-root \
+                --releasever=24.03LTS_SP3 \
+                --forcearch=loongarch64 \
+                --disablerepo="*" \
+                --enablerepo="oe2403-*" \
+                --setopt=cachedir=/tmp/dnf-cache \
+                --setopt=install_weak_deps=False \
+                --setopt=retries=5 \
+                --setopt=timeout=60 \
+                download --resolve --alldeps --destdir=/tmp/rpms \
+                filesystem \
+                glibc glibc-devel kernel-headers \
+                libgcc libstdc++ libstdc++-devel \
+                vulkan-headers vulkan-loader vulkan-loader-devel \
+                SDL2 SDL2-devel \
+                pipewire-libs pipewire-devel \
+                alsa-lib alsa-lib-devel \
+                gtk3 gtk3-devel \
+                fontconfig fontconfig-devel \
+                libxkbcommon libxkbcommon-devel \
+                libX11 libX11-devel \
+                wayland-devel
+
+              echo "Downloaded $(ls -1 /tmp/rpms/*.rpm | wc -l) RPMs"
+              if ls /tmp/rpms/*.x86_64.rpm >/dev/null 2>&1; then
+                echo "ERROR: unexpected x86_64 RPMs downloaded into loongarch64 sysroot!" >&2
+                ls -la /tmp/rpms/*.x86_64.rpm >&2
+                exit 1
+              fi
+
+              cd /sysroot
+              # Unpack filesystem first so merged-usr symlinks (/lib64 -> usr/lib64, /lib -> usr/lib) are created cleanly
+              for rpm in /tmp/rpms/filesystem-*.rpm; do
+                [ -f "$rpm" ] || continue
+                rpm2cpio "$rpm" | cpio -idmu --quiet --no-absolute-filenames
+              done
+              mkdir -p usr/lib64 usr/lib usr/include usr/bin usr/sbin
+              [ -e lib64 ] || ln -s usr/lib64 lib64
+              [ -e lib ]   || ln -s usr/lib   lib
+
+              for rpm in /tmp/rpms/*.rpm; do
+                case "$(basename "$rpm")" in
+                  filesystem-*.rpm) continue ;;
+                esac
+                rpm2cpio "$rpm" | cpio -idmu --quiet --no-absolute-filenames
+              done
+
+              # Rewrite all absolute symlinks inside /sysroot to relative symlinks so nothing ever points at host /usr/lib64
+              python3 - <<"PY"
+          import os, pathlib
+          root = pathlib.Path("/sysroot").resolve()
+          rewritten = 0
+          for dirpath, dirnames, filenames in os.walk(root):
+              for name in list(dirnames) + list(filenames):
+                  p = pathlib.Path(dirpath) / name
+                  if p.is_symlink():
+                      target = os.readlink(p)
+                      if target.startswith("/"):
+                          abs_target = root / target.lstrip("/")
+                          rel = os.path.relpath(abs_target, p.parent)
+                          p.unlink()
+                          p.symlink_to(rel)
+                          rewritten += 1
+          print(f"Rewrote {rewritten} absolute symlinks in /sysroot to relative paths")
+          PY
+              chmod -R a+rX /sysroot
+            '
+
+          echo "OE_SYSROOT=${OE_SYSROOT}" >> "$GITHUB_ENV"
+          ls -la "${OE_SYSROOT}/usr/lib64/libc.so.6" "${OE_SYSROOT}/usr/lib64/libstdc++.so.6"
+          file "${OE_SYSROOT}/usr/lib64/libc.so.6"
+          PKG_CONFIG_SYSROOT_DIR="${OE_SYSROOT}" \
+          PKG_CONFIG_LIBDIR="${OE_SYSROOT}/usr/lib64/pkgconfig:${OE_SYSROOT}/usr/share/pkgconfig" \
+          PKG_CONFIG_PATH="" \
+            pkg-config --modversion vulkan sdl2 libpipewire-0.3 alsa gtk+-3.0 fontconfig xkbcommon x11
+
+      - name: Install LoongArch64 GCC 12.3/glibc 2.38 cross-toolchain, Rust & Zig
+        shell: bash
+        run: |
+          set -euo pipefail
+          TC_DIR="$RUNNER_TEMP/la64-toolchain"
+          mkdir -p "$TC_DIR"
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://github.com/loong64/cross-tools/releases/download/${LA64_TOOLCHAIN_TAG}/x86_64-cross-tools-loongarch64-unknown-linux-gnu-baseline.tar.xz" \
+            | tar -xJf - -C "$TC_DIR"
+          LA64_BIN="$(dirname "$(find "$TC_DIR" -name 'loongarch64-unknown-linux-gnu-gcc' -type f | head -n 1)")"
+          test -x "${LA64_BIN}/loongarch64-unknown-linux-gnu-gcc"
+          test -x "${LA64_BIN}/loongarch64-unknown-linux-gnu-g++"
+          echo "LA64_TOOLCHAIN_BIN=${LA64_BIN}" >> "$GITHUB_ENV"
+          echo "${LA64_BIN}" >> "$GITHUB_PATH"
+          "${LA64_BIN}/loongarch64-unknown-linux-gnu-gcc" --version
+          "${LA64_BIN}/loongarch64-unknown-linux-gnu-g++" --version
+
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --no-self-update
+          rustup default "${RUST_VERSION}"
+          rustup target add loongarch64-unknown-linux-gnu
+          rustc --version
+          cargo --version
 
           ZIG_DIR="$RUNNER_TEMP/zig"
           mkdir -p "$ZIG_DIR"
@@ -328,28 +431,67 @@ jobs:
           git -C "$BOX64_DIR" apply "$GITHUB_WORKSPACE/kernel/src/arch/la64_box64/patches/box64-pocketnt-embed.patch"
           echo "BOX64_ROOT=${BOX64_DIR}" >> "$GITHUB_ENV"
 
-      - name: Cross-compile & package AnyNT for Linux LoongArch64
+      - name: Cross-compile & package AnyNT for Linux LoongArch64 (openEuler 24.03)
         shell: bash
         run: |
           set -euo pipefail
+          OE_GCC_LIBDIR=""
+          for d in "${OE_SYSROOT}"/usr/lib/gcc/loongarch64-openEuler-linux/* "${OE_SYSROOT}"/usr/lib/gcc/loongarch64-linux-gnu/*; do
+            if [ -d "$d" ]; then
+              OE_GCC_LIBDIR="$d"
+              break
+            fi
+          done
+          EXTRA_LINK_FLAGS="-Wl,-rpath-link,${OE_SYSROOT}/usr/lib64 -Wl,-rpath-link,${OE_SYSROOT}/lib64"
+          if [ -n "$OE_GCC_LIBDIR" ]; then
+            echo "Found openEuler GCC libdir: ${OE_GCC_LIBDIR}"
+            EXTRA_LINK_FLAGS="-L${OE_GCC_LIBDIR} ${EXTRA_LINK_FLAGS}"
+          fi
+
+          # Wrapper scripts for Cargo linker (with -rpath-link) and cc-rs compiler (with --sysroot only)
+          cat > "$RUNNER_TEMP/la64-linker" <<EOF
+          #!/usr/bin/env bash
+          exec "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-gcc" --sysroot="${OE_SYSROOT}" ${EXTRA_LINK_FLAGS} "\$@"
+          EOF
+          cat > "$RUNNER_TEMP/la64-cc" <<EOF
+          #!/usr/bin/env bash
+          exec "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-gcc" --sysroot="${OE_SYSROOT}" "\$@"
+          EOF
+          cat > "$RUNNER_TEMP/la64-cxx" <<EOF
+          #!/usr/bin/env bash
+          exec "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-g++" --sysroot="${OE_SYSROOT}" "\$@"
+          EOF
+          chmod 0755 "$RUNNER_TEMP/la64-linker" "$RUNNER_TEMP/la64-cc" "$RUNNER_TEMP/la64-cxx"
+
           TOOLCHAIN="$RUNNER_TEMP/loongarch64-toolchain.cmake"
-          cat > "$TOOLCHAIN" <<'EOF'
+          cat > "$TOOLCHAIN" <<EOF
           set(CMAKE_SYSTEM_NAME Linux)
           set(CMAKE_SYSTEM_PROCESSOR loongarch64)
-          set(CMAKE_C_COMPILER loongarch64-linux-gnu-gcc)
-          set(CMAKE_CXX_COMPILER loongarch64-linux-gnu-g++)
-          set(CMAKE_ASM_COMPILER loongarch64-linux-gnu-gcc)
-          set(CMAKE_LIBRARY_ARCHITECTURE loongarch64-linux-gnu)
+          set(CMAKE_SYSROOT "${OE_SYSROOT}")
+          set(CMAKE_C_COMPILER "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-gcc")
+          set(CMAKE_CXX_COMPILER "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-g++")
+          set(CMAKE_ASM_COMPILER "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-gcc")
+          set(CMAKE_AR "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-ar")
+          set(CMAKE_RANLIB "${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-ranlib")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "${EXTRA_LINK_FLAGS}")
+          set(CMAKE_SHARED_LINKER_FLAGS_INIT "${EXTRA_LINK_FLAGS}")
+          set(CMAKE_FIND_ROOT_PATH "${OE_SYSROOT}")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
           EOF
 
           export PKG_CONFIG_ALLOW_CROSS=1
-          export PKG_CONFIG_LIBDIR=/usr/lib/loongarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
-          export PKG_CONFIG_LIBDIR_loongarch64_unknown_linux_gnu=/usr/lib/loongarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+          export PKG_CONFIG_SYSROOT_DIR="${OE_SYSROOT}"
+          export PKG_CONFIG_LIBDIR="${OE_SYSROOT}/usr/lib64/pkgconfig:${OE_SYSROOT}/usr/share/pkgconfig"
           export PKG_CONFIG_PATH=""
-          export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=loongarch64-linux-gnu-gcc
-          export CC_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-gcc
-          export CXX_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-g++
-          export AR_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-ar
+          export PKG_CONFIG_SYSROOT_DIR_loongarch64_unknown_linux_gnu="${OE_SYSROOT}"
+          export PKG_CONFIG_LIBDIR_loongarch64_unknown_linux_gnu="${OE_SYSROOT}/usr/lib64/pkgconfig:${OE_SYSROOT}/usr/share/pkgconfig"
+          export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER="$RUNNER_TEMP/la64-linker"
+          export CC_loongarch64_unknown_linux_gnu="$RUNNER_TEMP/la64-cc"
+          export CXX_loongarch64_unknown_linux_gnu="$RUNNER_TEMP/la64-cxx"
+          export AR_loongarch64_unknown_linux_gnu="${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-ar"
 
           TARGET_ARCH=loongarch64 \
           CARGO_TARGET=loongarch64-unknown-linux-gnu \
@@ -358,21 +500,79 @@ jobs:
           TOOL=zig \
           ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --require-gpu
 
-      - name: Verify LoongArch64 ELF binaries, Windows x64/x86 PEs, and .deb/.tar.zst
+      - name: Verify LoongArch64 ELF binaries, openEuler 24.03 ABI caps, Windows x64/x86 PEs, and .deb/.tar.zst
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/anynt-${PACKAGE_VERSION}-linux-loongarch64"
           DEB="dist/anynt_${PACKAGE_VERSION}_loong64.deb"
           TAR="dist/anynt-${PACKAGE_VERSION}-linux-loongarch64.tar.zst"
+          READELF="${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-readelf"
 
-          for bin in bin/anynt-manager bin/anyntctl libexec/anynt/anynt libexec/anynt/pntsetup \
-                     libexec/anynt/pntview libexec/anynt/pntgpu libexec/anynt/pntvk libexec/anynt/pntsound; do
-            file "${STAGE}/${bin}"
-            loongarch64-linux-gnu-readelf -h "${STAGE}/${bin}" | grep -E "Class:|Machine:"
-            loongarch64-linux-gnu-readelf -h "${STAGE}/${bin}" | grep -qi "LoongArch"
-            loongarch64-linux-gnu-readelf -d "${STAGE}/${bin}" | grep "NEEDED" || true
-          done
+          python3 - "$STAGE" "$READELF" <<'PY'
+          import pathlib, re, subprocess, sys
+
+          stage = pathlib.Path(sys.argv[1])
+          readelf = sys.argv[2]
+          bins = [
+              "bin/anynt-manager",
+              "bin/anyntctl",
+              "libexec/anynt/anynt",
+              "libexec/anynt/pntsetup",
+              "libexec/anynt/pntview",
+              "libexec/anynt/pntgpu",
+              "libexec/anynt/pntvk",
+              "libexec/anynt/pntsound",
+          ]
+          MAX_GLIBC = (2, 38)
+          MAX_GLIBCXX = (3, 4, 30)
+          MAX_CXXABI = (1, 3, 13)
+
+          def parse_ver(s):
+              return tuple(int(x) for x in s.split("."))
+
+          failures = []
+          for rel in bins:
+              p = stage / rel
+              assert p.is_file(), f"Missing binary: {p}"
+              fout = subprocess.check_output(["file", str(p)], text=True).strip()
+              hdr = subprocess.check_output([readelf, "-h", str(p)], text=True)
+              dyn = subprocess.check_output([readelf, "-d", str(p)], text=True)
+              ver = subprocess.check_output([readelf, "--version-info", str(p)], text=True)
+
+              print(f"=== {rel} ===")
+              print(" ", fout)
+              for line in hdr.splitlines():
+                  if "Class:" in line or "Machine:" in line:
+                      print(" ", line.strip())
+              if "LoongArch" not in hdr or "ELF64" not in hdr:
+                  failures.append(f"{rel}: not ELF64 LoongArch")
+
+              needed = re.findall(r"Shared library: \[([^\]]+)\]", dyn)
+              print("  NEEDED:", ", ".join(needed))
+
+              # Parse Version needs section (`Name: GLIBC_2.38`, `Name: GLIBCXX_3.4.30`, etc.)
+              ver_section = ver.split("Version needs section", 1)[1] if "Version needs section" in ver else ""
+              syms = sorted(set(re.findall(r"Name:\s+((?:GLIBC|GLIBCXX|CXXABI|GCC)_[0-9.]+)", ver_section)))
+              print("  VERSIONS:", ", ".join(syms) if syms else "(none)")
+
+              for s in syms:
+                  prefix, num = s.split("_", 1)
+                  v = parse_ver(num)
+                  if prefix == "GLIBC" and v > MAX_GLIBC:
+                      failures.append(f"{rel}: requires {s} > GLIBC_2.38 (incompatible with openEuler 24.03)")
+                  elif prefix == "GLIBCXX" and v > MAX_GLIBCXX:
+                      failures.append(f"{rel}: requires {s} > GLIBCXX_3.4.30 (incompatible with openEuler 24.03 GCC 12.3)")
+                  elif prefix == "CXXABI" and v > MAX_CXXABI:
+                      failures.append(f"{rel}: requires {s} > CXXABI_1.3.13 (incompatible with openEuler 24.03 GCC 12.3)")
+
+          if failures:
+              print("ABI VERIFICATION FAILED:", file=sys.stderr)
+              for f in failures:
+                  print("  -", f, file=sys.stderr)
+              sys.exit(1)
+          print("ALL 8 LoongArch64 ELF binaries passed openEuler 24.03 ABI checks (GLIBC <= 2.38, GLIBCXX <= 3.4.30, CXXABI <= 1.3.13)!")
+          PY
 
           for f in "${STAGE}"/share/anynt/guest/System32/*.exe "${STAGE}"/share/anynt/guest/System32/*.dll; do
             out="$(file "$f")"
