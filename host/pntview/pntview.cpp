@@ -67,7 +67,7 @@ struct Config {
     i32 width = 1280;
     i32 height = 720;
     u32 dpi = 0;
-    std::string title = "PocketNT";
+    std::string title = "AnyNT";
     u64 view_hwnd = 0;
     std::vector<std::string> run_cmd;
     int connect_timeout_ms = 30000;
@@ -596,13 +596,6 @@ public:
         return true;
     }
 
-    bool take_title_locked(std::string& title) {
-        if (!title_dirty_) return false;
-        title_dirty_ = false;
-        title = dynamic_title_;
-        return true;
-    }
-
     bool take_caret_locked(Rect& r) {
         if (!caret_dirty_) return false;
         caret_dirty_ = false;
@@ -801,10 +794,6 @@ private:
                         fprintf(stderr, "[pntview] window hwnd=%llu min=%d prog='%s' title='%s'\n",
                                 hwnd, minimized, prog.c_str(), title.c_str());
                     }
-                    if (hwnd == front_hwnd_ && !title.empty()) {
-                        dynamic_title_ = title + " - " + cfg_.title;
-                        title_dirty_ = true;
-                    }
                 }
             }
             wake_ui();
@@ -825,13 +814,6 @@ private:
             if (std::sscanf(a, "%llu", &hwnd) == 1) {
                 std::lock_guard lk(mu_);
                 front_hwnd_ = hwnd;
-                auto it = windows_.find(hwnd);
-                if (it != windows_.end() && !it->second.title.empty()) {
-                    dynamic_title_ = it->second.title + " - " + cfg_.title;
-                } else {
-                    dynamic_title_ = cfg_.title;
-                }
-                title_dirty_ = true;
             }
             wake_ui();
             break;
@@ -939,8 +921,6 @@ private:
     bool clip_dirty_ = false;
     std::map<u64, WindowInfo> windows_;
     u64 front_hwnd_ = 0;
-    std::string dynamic_title_;
-    bool title_dirty_ = false;
     Rect caret_{};
     bool caret_dirty_ = false;
     bool mouse_held_ = false;
@@ -1078,7 +1058,7 @@ void usage(const char* prog) {
             "  -s, --session <name>       Abstract Unix socket name or /path (default: pocketnt)\n"
             "  -W, --width <px>           Initial desktop width (default: 1280)\n"
             "  -H, --height <px>          Initial desktop height (default: 720)\n"
-            "  -t, --title <text>         Window title (default: PocketNT)\n"
+            "  -t, --title <text>         Window title (default: AnyNT)\n"
             "  -r, --run <prog>           Startup program to run in session\n"
             "  --view <hwnd>              Attach single-window view (v <hwnd> w h)\n"
             "  --connect-timeout <ms>     Socket connect timeout ms (default: 30000, 0=forever)\n"
@@ -1143,6 +1123,12 @@ bool is_ime_composing_key(SDL_Scancode sc, SDL_Keycode sym) {
 }
 
 int run_sdl(const Config& cfg, SessionClient& client) {
+#ifdef SDL_HINT_APP_NAME
+    SDL_SetHint(SDL_HINT_APP_NAME, "AnyNT");
+#endif
+#ifdef SDL_HINT_VIDEO_X11_WMCLASS
+    SDL_SetHint(SDL_HINT_VIDEO_X11_WMCLASS, "anynt-manager");
+#endif
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, cfg.linear_scale ? "1" : "0");
     // Render native macOS/system Chinese & CJK IME candidate UI anchored at SDL_SetTextInputRect.
     SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
@@ -1506,8 +1492,6 @@ int run_sdl(const Config& cfg, SessionClient& client) {
         bool has_cursor = false;
         std::string new_clip;
         bool has_clip = false;
-        std::string new_title;
-        bool has_title = false;
         Rect new_caret{};
         bool has_caret = false;
         bool new_mouse_held = false;
@@ -1587,7 +1571,6 @@ int run_sdl(const Config& cfg, SessionClient& client) {
 
             has_cursor = client.take_cursor_locked(cursor_shape);
             has_clip = client.take_clipboard_locked(new_clip);
-            has_title = client.take_title_locked(new_title);
             has_caret = client.take_caret_locked(new_caret);
             has_mouse_held = client.take_mouse_held_locked(new_mouse_held);
             has_keep_awake = client.take_keep_awake_locked(new_keep_awake);
@@ -1610,7 +1593,6 @@ int run_sdl(const Config& cfg, SessionClient& client) {
                 SDL_SetClipboardText(new_clip.c_str());
             }
         }
-        if (has_title) SDL_SetWindowTitle(win, new_title.c_str());
 
         if (need_present) {
             if (tex) {

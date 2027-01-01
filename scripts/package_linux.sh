@@ -23,11 +23,12 @@
 #       └── icons/hicolor/scalable/apps/anynt.svg
 #
 # Usage:
-#   scripts/package_linux.sh [--version 0.1.0] [--arch x86_64|aarch64|loongarch64]
+#   scripts/package_linux.sh [--version 1.0.0] [--release 1] [--arch x86_64|aarch64|loongarch64]
 #                            [--skip-build] [--no-deb] [--no-rpm] [--no-tar] [--require-gpu]
 #
 # Environment overrides:
 #   TARGET_ARCH            Target Linux arch: x86_64 | aarch64 | loongarch64 (default: uname -m)
+#   PKG_RELEASE            Package revision number for .deb and .rpm (default: 1)
 #   BUILD_DIR              CMake build dir (default: build)
 #   GUEST_DIR              Optional prebuilt Windows guest PE root (supports System32/SysWOW64, guest64/guest32, or flat build/guest)
 #   MANAGER_DIR            Rust workspace dir (default: manager)
@@ -43,6 +44,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION=""
+PKG_RELEASE="${PKG_RELEASE:-1}"
 TARGET_ARCH="${TARGET_ARCH:-}"
 SKIP_BUILD=0
 BUILD_DEB=1
@@ -53,6 +55,7 @@ REQUIRE_GPU=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
+    --release) PKG_RELEASE="$2"; shift 2 ;;
     --arch) TARGET_ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --no-deb) BUILD_DEB=0; shift ;;
@@ -60,7 +63,7 @@ while [ $# -gt 0 ]; do
     --no-tar) BUILD_TAR=0; shift ;;
     --require-gpu) REQUIRE_GPU=1; shift ;;
     -h|--help)
-      sed -n '2,42p' "$0"
+      sed -n '2,43p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -69,9 +72,26 @@ done
 
 if [ -z "$VERSION" ]; then
   VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' manager/Cargo.toml | head -n 1)"
-  VERSION="${VERSION:-0.1.0}"
+  VERSION="${VERSION:-1.0.0}"
 fi
 VERSION="${VERSION#v}"
+
+# Derive Debian- and RPM-compliant version/revision pairs so prereleases (~rc1, ~beta1, ~dev.*)
+# always sort strictly lower than the final release (e.g. 0.6.0~rc1-1 < 0.6.0-1).
+if [[ "$VERSION" =~ ^([0-9][0-9.]*)-([0-9]+)$ ]]; then
+  UPSTREAM_VER="${BASH_REMATCH[1]}"
+  PKG_RELEASE="${BASH_REMATCH[2]}"
+  DEB_VERSION="${UPSTREAM_VER}-${PKG_RELEASE}"
+  RPM_VERSION="${UPSTREAM_VER}"
+elif [[ "$VERSION" =~ ^([0-9][0-9.]*)-([A-Za-z][A-Za-z0-9.+~-]*)$ ]]; then
+  UPSTREAM_VER="${BASH_REMATCH[1]}"
+  PRERELEASE="${BASH_REMATCH[2]//-/.}"
+  DEB_VERSION="${UPSTREAM_VER}~${PRERELEASE}-${PKG_RELEASE}"
+  RPM_VERSION="${UPSTREAM_VER}~${PRERELEASE}"
+else
+  DEB_VERSION="${VERSION}-${PKG_RELEASE}"
+  RPM_VERSION="${VERSION//-/\~}"
+fi
 
 BUILD_DIR="${BUILD_DIR:-build}"
 GUEST_DIR="${GUEST_DIR:-}"
@@ -88,7 +108,7 @@ case "$RAW_ARCH" in
   *)                   DEB_ARCH="$RAW_ARCH"; RPM_ARCH="$RAW_ARCH"; TAR_ARCH="$RAW_ARCH" ;;
 esac
 
-echo "[pkg] AnyNT v${VERSION} (${TAR_ARCH} / deb:${DEB_ARCH} / rpm:${RPM_ARCH})"
+echo "[pkg] AnyNT v${VERSION} (${TAR_ARCH} / deb:${DEB_VERSION}_${DEB_ARCH} / rpm:${RPM_VERSION}-${PKG_RELEASE}.${RPM_ARCH})"
 
 # 1. Build all three layers unless --skip-build is requested.
 if [ "$SKIP_BUILD" -eq 0 ]; then
@@ -297,7 +317,7 @@ if [ "$BUILD_DEB" -eq 1 ]; then
   if ! command -v dpkg-deb >/dev/null 2>&1; then
     echo "[pkg] WARNING: dpkg-deb not found, skipping .deb package" >&2
   else
-    DEB_ROOT="${DIST_DIR}/deb-${VERSION}-${DEB_ARCH}"
+    DEB_ROOT="${DIST_DIR}/deb-${DEB_VERSION}-${DEB_ARCH}"
     rm -rf "$DEB_ROOT"
     mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr"
     cp -a "$STAGE_ROOT/." "$DEB_ROOT/usr/"
@@ -308,7 +328,7 @@ if [ "$BUILD_DEB" -eq 1 ]; then
     INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | cut -f1)"
     cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: anynt
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
@@ -336,7 +356,7 @@ exit 0
 EOF
     chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
 
-    DEB_OUT="${DIST_DIR}/anynt_${VERSION}_${DEB_ARCH}.deb"
+    DEB_OUT="${DIST_DIR}/anynt_${DEB_VERSION}_${DEB_ARCH}.deb"
     dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DEB_OUT" >/dev/null
     rm -rf "$DEB_ROOT"
     echo "[pkg] Debian package:   ${DEB_OUT} ($(du -h "$DEB_OUT" | cut -f1))"
@@ -348,8 +368,7 @@ if [ "$BUILD_RPM" -eq 1 ]; then
   if ! command -v rpmbuild >/dev/null 2>&1; then
     echo "[pkg] WARNING: rpmbuild not found, skipping .rpm package" >&2
   else
-    RPM_VERSION="${VERSION//-/.}"
-    RPM_TOPDIR="$(mkdir -p "${DIST_DIR}/rpmbuild-${RPM_VERSION}-${RPM_ARCH}" && cd "${DIST_DIR}/rpmbuild-${RPM_VERSION}-${RPM_ARCH}" && pwd)"
+    RPM_TOPDIR="$(mkdir -p "${DIST_DIR}/rpmbuild-${RPM_VERSION}-${PKG_RELEASE}-${RPM_ARCH}" && cd "${DIST_DIR}/rpmbuild-${RPM_VERSION}-${PKG_RELEASE}-${RPM_ARCH}" && pwd)"
     STAGE_ABS="$(cd "$STAGE_ROOT" && pwd)"
     rm -rf "$RPM_TOPDIR"
     mkdir -p "$RPM_TOPDIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
@@ -373,7 +392,7 @@ if [ "$BUILD_RPM" -eq 1 ]; then
 
 Name:           anynt
 Version:        ${RPM_VERSION}
-Release:        1
+Release:        ${PKG_RELEASE}
 Summary:        Run unmodified Windows 11 apps natively on Linux (x86_64, ARM64, LoongArch64)
 License:        GPL-3.0-only
 URL:            https://github.com/jiangcuo/AnyNT
@@ -438,13 +457,13 @@ EOF
     fi
 
     rpmbuild "${rpmbuild_args[@]}" -bb "$RPM_TOPDIR/SPECS/anynt.spec" >/dev/null
-    RPM_BUILT="$(find "$RPM_TOPDIR/RPMS" -name "anynt-${RPM_VERSION}-1.${RPM_ARCH}.rpm" -type f | head -n 1)"
+    RPM_BUILT="$(find "$RPM_TOPDIR/RPMS" -name "anynt-${RPM_VERSION}-${PKG_RELEASE}.${RPM_ARCH}.rpm" -type f | head -n 1)"
     if [ -z "$RPM_BUILT" ] || [ ! -f "$RPM_BUILT" ]; then
       echo "[pkg] ERROR: rpmbuild succeeded but expected RPM was not found under $RPM_TOPDIR/RPMS" >&2
       find "$RPM_TOPDIR/RPMS" -type f >&2 || true
       exit 1
     fi
-    RPM_OUT="${DIST_DIR}/anynt-${RPM_VERSION}-1.${RPM_ARCH}.rpm"
+    RPM_OUT="${DIST_DIR}/anynt-${RPM_VERSION}-${PKG_RELEASE}.${RPM_ARCH}.rpm"
     cp -f "$RPM_BUILT" "$RPM_OUT"
     rm -rf "$RPM_TOPDIR"
     echo "[pkg] RPM package:      ${RPM_OUT} ($(du -h "$RPM_OUT" | cut -f1))"

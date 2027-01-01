@@ -38,7 +38,7 @@
 #               └── guest/{System32/*, SysWOW64/*}
 #
 # Usage:
-#   scripts/package_macos.sh [--version 0.1.0] [--skip-build] [--no-app] [--no-tar] [--require-gpu]
+#   scripts/package_macos.sh [--version 1.0.0] [--skip-build] [--no-app] [--no-tar] [--require-gpu]
 #
 # Environment overrides:
 #   BUILD_DIR              CMake build dir (default: build)
@@ -74,7 +74,7 @@ done
 
 if [ -z "$VERSION" ]; then
   VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' manager/Cargo.toml | head -n 1)"
-  VERSION="${VERSION:-0.1.0}"
+  VERSION="${VERSION:-1.0.0}"
 fi
 
 BUILD_DIR="${BUILD_DIR:-build}"

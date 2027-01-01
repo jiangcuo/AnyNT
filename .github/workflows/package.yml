@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional version override (defaults to git tag without leading 'v' or manager/Cargo.toml)"
+        description: "Optional version override (e.g. 1.0.0 or 1.0.0-rc1; defaults to git tag or dev snapshot)"
         required: false
         default: ""
+        type: string
+      release:
+        description: "Optional package revision number for .deb and .rpm (default: 1)"
+        required: false
+        default: "1"
         type: string
 
 permissions:
@@ -29,28 +34,99 @@ env:
   OPENEULER_IMAGE: "openeuler/openeuler:24.03-lts-sp3"
 
 jobs:
-  linux-x86_64:
-    name: Linux x86_64 (ubuntu-24.04)
+  meta:
+    name: Check Tree & Resolve Package Versions
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
+    outputs:
+      package_version: ${{ steps.ver.outputs.package_version }}
+      deb_version: ${{ steps.ver.outputs.deb_version }}
+      rpm_version: ${{ steps.ver.outputs.rpm_version }}
+      pkg_release: ${{ steps.ver.outputs.pkg_release }}
+      is_tag: ${{ steps.ver.outputs.is_tag }}
+      is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
+      tag_name: ${{ steps.ver.outputs.tag_name }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check repository tree & resolve version
+      - name: Check repository tree & compute package versions
+        id: ver
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/check_tree.py
+
+          IS_TAG="false"
+          TAG_NAME=""
           VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
+          PKG_RELEASE="${{ inputs.release || '1' }}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            IS_TAG="true"
+            TAG_NAME="${GITHUB_REF_NAME}"
+            if [ -z "$VERSION" ]; then
+              VERSION="${GITHUB_REF_NAME#v}"
+            fi
           fi
+
           if [ -z "$VERSION" ]; then
-            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' manager/Cargo.toml | head -n 1)"
+            BASE_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' manager/Cargo.toml | head -n 1)"
+            BASE_VER="${BASE_VER:-1.0.0}"
+            STAMP="$(date -u +%Y%m%d)"
+            SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+            VERSION="${BASE_VER}~0.dev.${STAMP}.${SHORT_SHA}"
           fi
           VERSION="${VERSION#v}"
-          echo "PACKAGE_VERSION=${VERSION:-0.1.0}" >> "$GITHUB_ENV"
-          echo "Package version: ${VERSION:-0.1.0}"
+
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" =~ -(alpha|beta|rc|pre|dev) ]] || [[ "$VERSION" == *"~"* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          if [[ "$VERSION" =~ ^([0-9][0-9.]*)-([0-9]+)$ ]]; then
+            UPSTREAM_VER="${BASH_REMATCH[1]}"
+            PKG_RELEASE="${BASH_REMATCH[2]}"
+            DEB_VERSION="${UPSTREAM_VER}-${PKG_RELEASE}"
+            RPM_VERSION="${UPSTREAM_VER}"
+          elif [[ "$VERSION" =~ ^([0-9][0-9.]*)-([A-Za-z][A-Za-z0-9.+~-]*)$ ]]; then
+            UPSTREAM_VER="${BASH_REMATCH[1]}"
+            PRERELEASE="${BASH_REMATCH[2]//-/.}"
+            DEB_VERSION="${UPSTREAM_VER}~${PRERELEASE}-${PKG_RELEASE}"
+            RPM_VERSION="${UPSTREAM_VER}~${PRERELEASE}"
+          else
+            DEB_VERSION="${VERSION}-${PKG_RELEASE}"
+            RPM_VERSION="${VERSION//-/\~}"
+          fi
+
+          {
+            echo "package_version=${VERSION}"
+            echo "deb_version=${DEB_VERSION}"
+            echo "rpm_version=${RPM_VERSION}"
+            echo "pkg_release=${PKG_RELEASE}"
+            echo "is_tag=${IS_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "tag_name=${TAG_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved versions:"
+          echo "  tag_name        = ${TAG_NAME:-<none>}"
+          echo "  package_version = ${VERSION}"
+          echo "  deb_version     = ${DEB_VERSION}"
+          echo "  rpm_version     = ${RPM_VERSION}-${PKG_RELEASE}"
+          echo "  is_prerelease   = ${IS_PRERELEASE}"
+
+  linux-x86_64:
+    name: Linux x86_64 (ubuntu-24.04)
+    needs: [meta]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PACKAGE_VERSION: ${{ needs.meta.outputs.package_version }}
+      DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+      RPM_VERSION: ${{ needs.meta.outputs.rpm_version }}
+      PKG_RELEASE: ${{ needs.meta.outputs.pkg_release }}
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Install host build dependencies
         shell: bash
@@ -83,15 +159,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TOOL=zig ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --require-gpu
+          TOOL=zig ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --release "${PKG_RELEASE}" --require-gpu
 
       - name: Verify packaged binaries, guest PEs, and .deb/.rpm/.tar.zst
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/anynt-${PACKAGE_VERSION}-linux-x86_64"
-          DEB="dist/anynt_${PACKAGE_VERSION}_amd64.deb"
-          RPM="dist/anynt-${PACKAGE_VERSION//-/.}-1.x86_64.rpm"
+          DEB="dist/anynt_${DEB_VERSION}_amd64.deb"
+          RPM="dist/anynt-${RPM_VERSION}-${PKG_RELEASE}.x86_64.rpm"
           TAR="dist/anynt-${PACKAGE_VERSION}-linux-x86_64.tar.zst"
 
           for bin in bin/anynt-manager bin/anyntctl libexec/anynt/anynt libexec/anynt/pntsetup \
@@ -118,6 +194,7 @@ jobs:
           test -f "${STAGE}/share/anynt/guest/SysWOW64/pntvk.json"
 
           dpkg-deb -I "$DEB"
+          dpkg-deb -f "$DEB" Version | grep -qx "${DEB_VERSION}"
           dpkg-deb -f "$DEB" Architecture | grep -qx "amd64"
           dpkg-deb -c "$DEB"
           rpm -qip "$RPM"
@@ -139,26 +216,16 @@ jobs:
 
   linux-aarch64:
     name: Linux ARM64 (ubuntu-24.04-arm)
+    needs: [meta]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
+    env:
+      PACKAGE_VERSION: ${{ needs.meta.outputs.package_version }}
+      DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+      RPM_VERSION: ${{ needs.meta.outputs.rpm_version }}
+      PKG_RELEASE: ${{ needs.meta.outputs.pkg_release }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Check repository tree & resolve version
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/check_tree.py
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          fi
-          if [ -z "$VERSION" ]; then
-            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' manager/Cargo.toml | head -n 1)"
-          fi
-          VERSION="${VERSION#v}"
-          echo "PACKAGE_VERSION=${VERSION:-0.1.0}" >> "$GITHUB_ENV"
-          echo "Package version: ${VERSION:-0.1.0}"
 
       - name: Install host build dependencies
         shell: bash
@@ -191,15 +258,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --require-gpu
+          ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --release "${PKG_RELEASE}" --require-gpu
 
       - name: Verify packaged binaries, guest PEs, and .deb/.rpm/.tar.zst
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/anynt-${PACKAGE_VERSION}-linux-aarch64"
-          DEB="dist/anynt_${PACKAGE_VERSION}_arm64.deb"
-          RPM="dist/anynt-${PACKAGE_VERSION//-/.}-1.aarch64.rpm"
+          DEB="dist/anynt_${DEB_VERSION}_arm64.deb"
+          RPM="dist/anynt-${RPM_VERSION}-${PKG_RELEASE}.aarch64.rpm"
           TAR="dist/anynt-${PACKAGE_VERSION}-linux-aarch64.tar.zst"
 
           for bin in bin/anynt-manager bin/anyntctl libexec/anynt/anynt libexec/anynt/pntsetup \
@@ -229,6 +296,7 @@ jobs:
           test -f "${STAGE}/share/anynt/guest/SysWOW64/pntvk.json"
 
           dpkg-deb -I "$DEB"
+          dpkg-deb -f "$DEB" Version | grep -qx "${DEB_VERSION}"
           dpkg-deb -f "$DEB" Architecture | grep -qx "arm64"
           dpkg-deb -c "$DEB"
           rpm -qip "$RPM"
@@ -250,26 +318,16 @@ jobs:
 
   linux-loongarch64:
     name: Linux LoongArch64 Cross (openEuler 24.03 LTS SP3 sysroot)
+    needs: [meta]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      PACKAGE_VERSION: ${{ needs.meta.outputs.package_version }}
+      DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+      RPM_VERSION: ${{ needs.meta.outputs.rpm_version }}
+      PKG_RELEASE: ${{ needs.meta.outputs.pkg_release }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Check repository tree & resolve version
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/check_tree.py
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          fi
-          if [ -z "$VERSION" ]; then
-            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' manager/Cargo.toml | head -n 1)"
-          fi
-          VERSION="${VERSION#v}"
-          echo "PACKAGE_VERSION=${VERSION:-0.1.0}" >> "$GITHUB_ENV"
-          echo "Package version: ${VERSION:-0.1.0}"
 
       - name: Install host build tools
         shell: bash
@@ -535,15 +593,15 @@ jobs:
           CMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
           BUILD_DIR=build-la64 \
           TOOL=zig \
-          ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --require-gpu
+          ./scripts/package_linux.sh --version "${PACKAGE_VERSION}" --release "${PKG_RELEASE}" --require-gpu
 
       - name: Verify LoongArch64 ELF binaries, openEuler 24.03 ABI caps, Windows x64/x86 PEs, and .deb/.rpm/.tar.zst
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/anynt-${PACKAGE_VERSION}-linux-loongarch64"
-          DEB="dist/anynt_${PACKAGE_VERSION}_loong64.deb"
-          RPM="dist/anynt-${PACKAGE_VERSION//-/.}-1.loongarch64.rpm"
+          DEB="dist/anynt_${DEB_VERSION}_loong64.deb"
+          RPM="dist/anynt-${RPM_VERSION}-${PKG_RELEASE}.loongarch64.rpm"
           TAR="dist/anynt-${PACKAGE_VERSION}-linux-loongarch64.tar.zst"
           READELF="${LA64_TOOLCHAIN_BIN}/loongarch64-unknown-linux-gnu-readelf"
 
@@ -629,6 +687,7 @@ jobs:
           test -f "${STAGE}/share/anynt/guest/SysWOW64/pntvk.json"
 
           dpkg-deb -I "$DEB"
+          dpkg-deb -f "$DEB" Version | grep -qx "${DEB_VERSION}"
           dpkg-deb -f "$DEB" Architecture | grep -qx "loong64"
           dpkg-deb -c "$DEB"
           rpm -qip "$RPM"
@@ -647,3 +706,83 @@ jobs:
             dist/anynt-*.loongarch64.rpm
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, linux-x86_64, linux-aarch64, linux-loongarch64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG_NAME: ${{ needs.meta.outputs.tag_name }}
+      PACKAGE_VERSION: ${{ needs.meta.outputs.package_version }}
+      DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+      RPM_VERSION: ${{ needs.meta.outputs.rpm_version }}
+      PKG_RELEASE: ${{ needs.meta.outputs.pkg_release }}
+      IS_PRERELEASE: ${{ needs.meta.outputs.is_prerelease }}
+    steps:
+      - name: Download all Linux package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: anynt-linux-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify release assets & generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          expected=(
+            "anynt_${DEB_VERSION}_amd64.deb"
+            "anynt_${DEB_VERSION}_arm64.deb"
+            "anynt_${DEB_VERSION}_loong64.deb"
+            "anynt-${RPM_VERSION}-${PKG_RELEASE}.x86_64.rpm"
+            "anynt-${RPM_VERSION}-${PKG_RELEASE}.aarch64.rpm"
+            "anynt-${RPM_VERSION}-${PKG_RELEASE}.loongarch64.rpm"
+            "anynt-${PACKAGE_VERSION}-linux-x86_64.tar.zst"
+            "anynt-${PACKAGE_VERSION}-linux-aarch64.tar.zst"
+            "anynt-${PACKAGE_VERSION}-linux-loongarch64.tar.zst"
+          )
+          for f in "${expected[@]}"; do
+            test -f "$f" || { echo "Missing expected release asset: $f" >&2; exit 1; }
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
+          ls -lh "${expected[@]}" SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release and upload packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Linux Packages (${TAG_NAME})
+
+          | Architecture | Debian / Ubuntu (\`.deb\`) | openEuler / Fedora / RHEL (\`.rpm\`) | Portable Archive (\`.tar.zst\`) |
+          | --- | --- | --- | --- |
+          | **x86_64** | \`anynt_${DEB_VERSION}_amd64.deb\` | \`anynt-${RPM_VERSION}-${PKG_RELEASE}.x86_64.rpm\` | \`anynt-${PACKAGE_VERSION}-linux-x86_64.tar.zst\` |
+          | **ARM64 (4K)** | \`anynt_${DEB_VERSION}_arm64.deb\` | \`anynt-${RPM_VERSION}-${PKG_RELEASE}.aarch64.rpm\` | \`anynt-${PACKAGE_VERSION}-linux-aarch64.tar.zst\` |
+          | **LoongArch64 (4K, openEuler 24.03 ABI)** | \`anynt_${DEB_VERSION}_loong64.deb\` | \`anynt-${RPM_VERSION}-${PKG_RELEASE}.loongarch64.rpm\` | \`anynt-${PACKAGE_VERSION}-linux-loongarch64.tar.zst\` |
+
+          - Checksums: \`SHA256SUMS.txt\`
+          - LoongArch64 packages are cross-compiled against the **openEuler 24.03 LTS SP3** sysroot (\`GLIBC <= 2.38\`, \`GLIBCXX <= 3.4.30\`) and bundle x64/x86 Windows guest drivers.
+          EOF
+
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            extra_args=()
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "${TAG_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "AnyNT ${TAG_NAME}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes \
+              "${extra_args[@]}"
+          fi
