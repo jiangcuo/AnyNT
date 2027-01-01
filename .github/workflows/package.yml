@@ -294,12 +294,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export RUSTUP_HOME="$HOME/.rustup"
+          export CARGO_HOME="$HOME/.cargo"
+          {
+            echo "RUSTUP_HOME=${RUSTUP_HOME}"
+            echo "CARGO_HOME=${CARGO_HOME}"
+          } >> "$GITHUB_ENV"
           curl -fsSL --retry 5 --retry-all-errors https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" --no-modify-path
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" target add loongarch64-unknown-linux-gnu
-          "$HOME/.cargo/bin/rustc" --version
-          "$HOME/.cargo/bin/cargo" --version
+          echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+          "${CARGO_HOME}/bin/rustup" target add loongarch64-unknown-linux-gnu
+          "${CARGO_HOME}/bin/rustc" --version
+          "${CARGO_HOME}/bin/cargo" --version
 
           ZIG_DIR="$RUNNER_TEMP/zig"
           mkdir -p "$ZIG_DIR"
