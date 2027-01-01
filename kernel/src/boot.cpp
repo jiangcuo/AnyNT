@@ -606,6 +606,12 @@ NTSTATUS setup_thread_memory(Thread* th, u64 reserve, u64 commit) {
     us->Buffer = t + teb::StaticUnicodeBuffer;
     *gp<u64>(t + teb::DeallocationStack) = sb;
     *gp<u32>(t + teb::ClientDpiContext) = win32k::thread_dpi_context();
+    u16 same_teb = 0;
+    if (th->create_flags & 0x02) same_teb |= 0x0008;  // THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH -> SkipThreadAttach
+    if (th->create_flags & 0x10) same_teb |= 0x2000;  // THREAD_CREATE_FLAGS_LOADER_WORKER      -> LoaderWorker
+    if (th->create_flags & 0x20) same_teb |= 0x4000;  // THREAD_CREATE_FLAGS_SKIP_LOADER_INIT   -> SkipLoaderInit
+    if (same_teb) *gp<u16>(t + teb::SameTebFlags) |= same_teb;
+    if (th->create_flags & 0x04) th->hidden = true;   // THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER
     if (g_wow && !wow_thread(th, reserve32)) return st::NO_MEMORY;
     if (g_ec) {  // CHPEV2_CPUAREA_INFO, the x64 context, the doorbell, and the translator's own stack
         const u64 area = alloc_guest(0x43000), stack = area + 0x3000;
@@ -834,7 +840,11 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     if (exe && exe->img.runs() && !exe->img.reloc_rva && !nt_success(map_image(exe, eb))) eb = 0;
     if (g_ec) {
         proc.peb = alloc_guest(0x1000);
-        *gp<u64>(proc.peb + kPebEcCodeBitMap) = alloc_guest(AddressSpace::get().limit() >> 15);  // a bit for every page; only what is written takes memory
+        u64 ec_map = 0, ec_sz = AddressSpace::get().limit() >> 15;  // a bit for every page; only what is written takes memory
+        // Place at top of user VA so on 48-bit VA Linux (4 GiB bitmap) it does not occupy low PE bases (0x100400000 / 0x180040000).
+        if (!nt_success(AddressSpace::get().allocate(ec_map, ec_sz, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE)))
+            fatal("out of memory");
+        *gp<u64>(proc.peb + kPebEcCodeBitMap) = ec_map;
         const u64 info = alloc_guest(0x1000);
         *gp<u16>(info + 4) = IMAGE_FILE_MACHINE_ARM64, *gp<u16>(info + 6) = IMAGE_FILE_MACHINE_AMD64;
         *gp<u64>(proc.peb + kPebChpeV2ProcessInfo) = info;

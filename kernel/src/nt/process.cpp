@@ -911,7 +911,7 @@ NTSYS(NtCreateThreadEx) {
     u32 flags = c.arg32(6);
     u64 reserve = c.arg(9);
     std::shared_ptr<Thread> th;
-    NTSTATUS s = create_thread(start, param, flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED, reserve, c.arg(8), th);
+    NTSTATUS s = create_thread(start, param, flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED, reserve, c.arg(8), th, flags);
     if (!nt_success(s)) return s;
     put_word(c.arg(0), handles().insert(th, c.arg32(1) ? c.arg32(1) : 0x1FFFFF, handle_attributes(c.arg(2))));
     // PS_ATTRIBUTE_LIST: report the client id and TEB when asked.

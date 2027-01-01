@@ -104,6 +104,7 @@ struct Thread : Object {
     int rings = 0;                              // how often it was asked to come out of x64 code (trap.cpp)
     std::chrono::steady_clock::time_point rung{};  // since when it is asked to come out of x64 code (trap.cpp)
     bool started = true;                        // false until a thread created here first runs
+    u32 create_flags = 0;                       // NtCreateThreadEx CreateFlags
     Context first{};                            // what it starts with
     sigjmp_buf exit_jmp;
     void* altstack = nullptr;
@@ -231,7 +232,7 @@ void trap_thread_init(Thread* th);
 [[noreturn]] void run_initial_thread(Thread* th, const Context& ctx);
 // Creates a host thread for a Windows thread.
 NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 stack_reserve, u64 stack_commit,
-                       std::shared_ptr<Thread>& out);
+                       std::shared_ptr<Thread>& out, u32 create_flags = 0);
 // Ends the calling Windows thread. Called from a system call.
 [[noreturn]] void exit_current_thread(u32 status);
 // Threads of this process, by another one of its threads. A suspended thread stops in its program, or

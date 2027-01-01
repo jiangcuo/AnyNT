@@ -1511,11 +1511,12 @@ static void* host_thread_main(void* p) {
 }
 
 NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 commit,
-                       std::shared_ptr<Thread>& out) {
+                       std::shared_ptr<Thread>& out, u32 create_flags) {
     auto th = std::make_shared<Thread>();
     th->start = start;
     th->param = param;
     th->suspend_count = suspended ? 1 : 0;
+    th->create_flags = create_flags;
     if (NTSTATUS s = setup_thread_memory(th.get(), reserve, commit); !nt_success(s)) {
         free_thread_memory(th.get());
         return s;

@@ -567,11 +567,12 @@ static void* host_thread_main(void* p) {
     run_initial_thread(th.get(), ctx);
 }
 
-NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 commit, std::shared_ptr<Thread>& out) {
+NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 commit, std::shared_ptr<Thread>& out, u32 create_flags) {
     auto th = std::make_shared<Thread>();
     th->start = start;
     th->param = param;
     th->suspend_count = suspended ? 1 : 0;
+    th->create_flags = create_flags;
     NTSTATUS s = setup_thread_memory(th.get(), reserve, commit);
     if (!nt_success(s)) {
         free_thread_memory(th.get());
